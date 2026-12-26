@@ -216,6 +216,7 @@ pub struct MaskTelemetry {
 }
 
 /// Projects a `SemanticVM`'s live frontier onto a `TokenTrie` in sub-millisecond time.
+#[derive(Clone)]
 pub struct MaskEngine {
     pub config: MaskConfig,
 }

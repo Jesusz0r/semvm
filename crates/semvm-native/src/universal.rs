@@ -670,6 +670,8 @@ pub struct ToolGenOutcome {
     pub kv_corrupted: bool,
     /// Relay T0: number of `current_full_logits()` head evaluations in this call.
     pub head_calls: usize,
+    /// Relay T1.3: tokens materialized via certified forced bursts.
+    pub burst_tokens: usize,
     pub search_stats: SearchStats,
 }
 
@@ -6386,17 +6388,50 @@ impl UniversalEngine {
         if std::env::var_os("SEMVM_OBSERVE_SEMANTIC").is_some_and(|v| v == "1") {
             cfg.observe_semantic_decisions = true;
         }
+        // Relay T1.3: opt-in forced-head-skip via env (still gated in-core by
+        // friction-backtracking state and VM exact-slot certification).
+        if std::env::var_os("SEMVM_SKIP_FORCED_HEAD").is_some_and(|v| v == "1") {
+            cfg.skip_head_for_forced = true;
+        }
 
         let mut ctrl = SearchController::new(vm, self.spec.vocab_size, cfg);
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
         let mut forward_calls = 0usize;
-        let burst_tokens = 0usize;
+        let mut burst_tokens = 0usize;
         let mut backtracks = 0usize;
         let mut head_calls = 0usize;
         let mut sparse_head_calls = 0usize;
         let mut full_head_calls = 0usize;
 
         while generated.len() < max_tokens {
+            // Relay T1.3: certified forced burst first. Materialize the burst
+            // in the backbone BEFORE committing controller state; on backbone
+            // error nothing is published (whole call returns Err, like the
+            // existing forward_one `?` paths, and the next call resets).
+            let room_ctx = self.opts.max_seq.saturating_sub(self.kv_len);
+            let room_tok = max_tokens - generated.len();
+            if let Some(burst) = ctrl.plan_forced_burst(trie, room_tok.min(room_ctx)) {
+                if !burst.tokens.is_empty() {
+                    self.prefill_with_progress(&burst.tokens, |_, _| true)?;
+                    forward_calls += burst.tokens.len();
+                }
+                match ctrl.commit_forced_burst(&burst, trie) {
+                    StepDecision::Emit { .. } => {
+                        burst_tokens += burst.tokens.len();
+                        generated.extend_from_slice(&burst.tokens);
+                        continue;
+                    }
+                    StepDecision::Finish { .. } => {
+                        burst_tokens += burst.tokens.len();
+                        generated.extend_from_slice(&burst.tokens);
+                        break;
+                    }
+                    StepDecision::Failed { reason } => return Err(reason),
+                    StepDecision::Backtrack { .. } => {
+                        return Err("forced burst produced a backtrack (invariant violated)".into());
+                    }
+                }
+            }
             let n_sparse = ctrl.prepare_sparse_mask(trie);
             let decision = if n_sparse > 0 && n_sparse <= 4096 {
                 let allowed: Vec<u32> = ctrl.current_allowed_ids().to_vec();
@@ -6501,9 +6536,13 @@ impl UniversalEngine {
         if std::env::var_os("SEMVM_OBSERVE_SEMANTIC").is_some_and(|v| v == "1") {
             cfg.observe_semantic_decisions = true;
         }
+        if std::env::var_os("SEMVM_SKIP_FORCED_HEAD").is_some_and(|v| v == "1") {
+            cfg.skip_head_for_forced = true;
+        }
         let mut ctrl = SearchController::new(vm, self.spec.vocab_size, cfg);
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
         let mut backtracks = 0usize;
+        let mut burst_tokens = 0usize;
         let mut head_calls = 0usize;
         let mut status = ToolGenStatus::BudgetExhausted;
         let mut kv_corrupted = false;
@@ -6512,6 +6551,41 @@ impl UniversalEngine {
             if ctrl.vm.is_complete() {
                 status = ToolGenStatus::Complete;
                 break;
+            }
+            // Relay T1.3: shared certified-burst planner (ToolCallVM does not
+            // declare exact slots yet, so this is a no-op until it does).
+            let room_ctx = self.opts.max_seq.saturating_sub(self.kv_len);
+            let room_tok = max_tokens - generated.len();
+            if let Some(burst) = ctrl.plan_forced_burst(trie, room_tok.min(room_ctx)) {
+                if !burst.tokens.is_empty() {
+                    self.prefill_with_progress(&burst.tokens, |_, _| true)?;
+                }
+                match ctrl.commit_forced_burst(&burst, trie) {
+                    StepDecision::Emit { .. } => {
+                        burst_tokens += burst.tokens.len();
+                        generated.extend_from_slice(&burst.tokens);
+                        if ctrl.vm.is_complete() {
+                            status = ToolGenStatus::Complete;
+                            break;
+                        }
+                        continue;
+                    }
+                    StepDecision::Finish { .. } => {
+                        burst_tokens += burst.tokens.len();
+                        generated.extend_from_slice(&burst.tokens);
+                        status = if ctrl.vm.is_complete() {
+                            ToolGenStatus::Complete
+                        } else {
+                            ToolGenStatus::Failed
+                        };
+                        break;
+                    }
+                    StepDecision::Failed { .. } | StepDecision::Backtrack { .. } => {
+                        status = ToolGenStatus::Failed;
+                        kv_corrupted = true;
+                        break;
+                    }
+                }
             }
             head_calls += 1;
             let logits = self.current_full_logits()?;
@@ -6570,6 +6644,7 @@ impl UniversalEngine {
             status,
             kv_corrupted,
             head_calls,
+            burst_tokens,
             search_stats: ctrl.stats.clone(),
         })
     }
@@ -6637,5 +6712,100 @@ mod kv02_tests {
         assert_eq!(eng.kv_len, 0);
         eng.prefill(&seq[..300]).unwrap();
         assert!(eng.can_rewind_to(255), "after reset and only 300 tokens (< 319), 255 is resident");
+    }
+}
+
+#[cfg(test)]
+mod relay_t13_tests {
+    use super::*;
+    use crate::json::Json;
+    use crate::tokenizer::BpeTokenizer;
+    use semvm_core::sql_vm::{SqlSchema, SqlVM};
+
+    /// Relay T1.3 end-to-end differential: certified forced-skip must emit
+    /// bit-identical tokens to the conventional head-evaluating path, and
+    /// every skipped head must be accounted in `forced_accepted_steps`.
+    /// Skips silently when the GGUF fixture or a Metal device is unavailable
+    /// (same convention as `kv02_tests`); the mechanism itself is pinned by
+    /// CPU tests in `semvm-core`.
+    #[test]
+    fn relay_t13_forced_skip_matches_logits_path_on_gguf_sql() {
+        let gguf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/gguf/Qwen3-1.7B-Q4_K_M.gguf");
+        if !gguf_path.exists() || MetalCtx::new().is_err() {
+            return;
+        }
+        let tok = BpeTokenizer::from_path(&gguf_path).unwrap();
+        let mut eng = UniversalEngine::load(
+            &gguf_path,
+            UniversalOptions {
+                max_seq: 1024,
+                sparse_alpha: 0.0,
+                use_spectral_head: false,
+                slab_manifest: None,
+                kv_mode: KvCacheMode::Fp16,
+                profile: "auto".into(),
+                ram_budget_gb: None,
+                io_threads: 2,
+            },
+        )
+        .unwrap();
+        let trie = tok.build_trie(eng.spec.vocab_size);
+        let schema = SqlSchema::parse(
+            "TABLE users id:INT name:TEXT country:TEXT active:INT\n\
+             TABLE orders id:INT user_id:INT amount:REAL status:TEXT",
+        )
+        .unwrap();
+        let msgs = vec![
+            Json::parse("{\"role\":\"system\",\"content\":\"Output ONLY a single valid SQLite SELECT query ending with ';'. No markdown.\"}").unwrap(),
+            Json::parse("{\"role\":\"user\",\"content\":\"List name and country of users from US.\"}").unwrap(),
+        ];
+        let prompt = tok.apply_chat_template(&msgs, None, true, false).unwrap();
+        let pids = tok.encode(&prompt);
+
+        let mut cfg_a = SearchConfig::default();
+        cfg_a.observe_semantic_decisions = true;
+        cfg_a.max_backtracks = 0; // isolate the single variable: skip flag only
+        let (toks_a, st_a) = eng
+            .generate_constrained(&pids, SqlVM::new(schema.clone()), &trie, 96, cfg_a)
+            .unwrap();
+
+        let mut cfg_b = SearchConfig::default();
+        cfg_b.observe_semantic_decisions = true;
+        cfg_b.skip_head_for_forced = true;
+        cfg_b.max_backtracks = 0; // friction gate: mass-dependent policy off
+        let (toks_b, st_b) = eng
+            .generate_constrained(&pids, SqlVM::new(schema.clone()), &trie, 96, cfg_b)
+            .unwrap();
+
+        eprintln!(
+            "[relay-t1.3] tokens={} complete={} | head A={} B={} | forced_accepted={} burst_tokens={} | obs_forced={}/{} max_streak={}",
+            toks_b.len(),
+            st_b.complete,
+            st_a.head_calls,
+            st_b.head_calls,
+            st_b.search_stats.forced_accepted_steps,
+            st_b.burst_tokens,
+            st_b.search_stats.obs_forced_steps,
+            st_b.search_stats.obs_steps,
+            st_b.search_stats.obs_forced_max_streak
+        );
+        assert_eq!(toks_a, toks_b, "forced-skip must not change emitted tokens");
+        assert_eq!(st_a.complete, st_b.complete);
+        assert_eq!(
+            st_a.search_stats.steps_executed, st_b.search_stats.steps_executed,
+            "both paths execute the same number of steps"
+        );
+        assert_eq!(
+            st_a.head_calls,
+            st_b.head_calls + st_b.search_stats.forced_accepted_steps,
+            "every skipped head must be accounted (a={} b={} forced={})",
+            st_a.head_calls,
+            st_b.head_calls,
+            st_b.search_stats.forced_accepted_steps
+        );
+        assert_eq!(st_logits_forced(&st_a), 0);
+        fn st_logits_forced(st: &ConstrainedStats) -> usize {
+            st.search_stats.forced_accepted_steps
+        }
     }
 }

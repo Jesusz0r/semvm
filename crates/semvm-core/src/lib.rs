@@ -1077,6 +1077,141 @@ return concat(user.name, ":" + tag);"#;
     }
 
     #[test]
+    fn relay_t1_forced_skip_matches_logits_path_and_respects_gates() {
+        // T1.3 (Relay §2 pasos 4-5): certified ForcedToken steps must produce
+        // the SAME emitted sequence / VM state / termination as the logits
+        // path, with head evaluations skipped and counted.
+        let vocab: Vec<&[u8]> = vec![
+            b"<eos>", // 0
+            b"return", b" ", b"user", b" user", b"user.", b"order", b"or", b"g.",
+            b"name", b"name;", b"age", b"age;", b";", b".", // 1..=14
+        ];
+        let pairs: Vec<(&[u8], u32)> =
+            vocab.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+        let schema = parse_schema_spec(sample_schema_spec()).unwrap();
+        let uniform = vec![0.0f32; vocab.len()];
+
+        let drive = |skip: bool| {
+            let mut cfg = SearchConfig::default();
+            cfg.skip_head_for_forced = skip;
+            cfg.max_backtracks = 0; // friction gate: no mass-dependent backtracking
+            cfg.observe_semantic_decisions = true;
+            let mut vm = TypedPipeVM::new(schema.clone());
+            vm.advance_bytes(b"return user.or").unwrap();
+            let mut ctrl = SearchController::new(vm, vocab.len(), cfg);
+            let mut finished = false;
+            for _ in 0..16 {
+                let mut progressed = false;
+                if skip {
+                    if let Some(burst) = ctrl.plan_forced_burst(&trie, 8) {
+                        match ctrl.commit_forced_burst(&burst, &trie) {
+                            StepDecision::Emit { .. } => progressed = true,
+                            StepDecision::Finish { .. } => {
+                                finished = true;
+                                progressed = true;
+                            }
+                            other => panic!("unexpected burst decision: {other:?}"),
+                        }
+                    }
+                }
+                if finished {
+                    break;
+                }
+                if !progressed {
+                    match ctrl.step_logits(&uniform, &trie) {
+                        StepDecision::Emit { .. } => {}
+                        StepDecision::Finish { .. } => {
+                            finished = true;
+                            break;
+                        }
+                        other => panic!("unexpected logits decision: {other:?}"),
+                    }
+                }
+            }
+            (ctrl.emitted_tokens().to_vec(), ctrl.vm.is_complete(), finished, ctrl.stats)
+        };
+
+        let (toks_skip, done_skip, fin_skip, st_skip) = drive(true);
+        let (toks_logits, done_logits, fin_logits, st_logits) = drive(false);
+        assert!(fin_skip && fin_logits, "both paths must finish");
+        assert_eq!(toks_skip, toks_logits, "forced-skip must emit identical tokens");
+        assert_eq!(done_skip, done_logits);
+        assert!(done_skip, "program must be complete");
+        assert_eq!(toks_skip[0], 8, "first token is the forced overshoot `g.`");
+        assert!(st_skip.forced_accepted_steps >= 1, "at least the `g.` step was skipped: {:?}", st_skip.forced_accepted_steps);
+        assert!(st_skip.forced_burst_tokens >= 1 && st_skip.forced_burst_tokens <= toks_skip.len());
+        assert!(st_skip.forced_accepted_steps >= st_skip.forced_burst_tokens);
+        assert_eq!(st_logits.forced_accepted_steps, 0);
+
+        // Gates: flag off -> no burst; friction backtracking on -> no burst.
+        let mut vm = TypedPipeVM::new(schema.clone());
+        vm.advance_bytes(b"return user.or").unwrap();
+        let mut ctrl = SearchController::new(vm, vocab.len(), SearchConfig::default());
+        assert!(ctrl.plan_forced_burst(&trie, 8).is_none(), "flag off must not plan bursts");
+        let mut cfg = SearchConfig::default();
+        cfg.skip_head_for_forced = true; // max_backtracks default 6 -> friction on
+        let mut vm = TypedPipeVM::new(schema.clone());
+        vm.advance_bytes(b"return user.or").unwrap();
+        let mut ctrl = SearchController::new(vm, vocab.len(), cfg);
+        assert!(ctrl.plan_forced_burst(&trie, 8).is_none(), "friction gate must block bursts");
+        assert!(ctrl.try_forced_step(&trie).is_none(), "friction gate must block single steps");
+    }
+
+    #[test]
+    fn relay_t1_forced_burst_streak_and_eos() {
+        use crate::search::ForcedBurst;
+
+        let schema = parse_schema_spec(sample_schema_spec()).unwrap();
+
+        // Streak of 2: partial `els` -> forced `e`, then forced `{`.
+        let vocab: Vec<&[u8]> = vec![b"<eos>", b"e", b"{", b"x"];
+        let pairs: Vec<(&[u8], u32)> =
+            vocab.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+        let prog = "let is_adult: Bool = user.active;\nlet tag: Str = if is_adult { user.org.plan } els";
+        let mut vm = TypedPipeVM::new(schema.clone());
+        vm.advance_bytes(prog.as_bytes()).unwrap();
+        let mut cfg = SearchConfig::default();
+        cfg.skip_head_for_forced = true;
+        cfg.max_backtracks = 0;
+        let mut ctrl = SearchController::new(vm, vocab.len(), cfg);
+        let burst = ctrl.plan_forced_burst(&trie, 8).expect("else streak must be certified");
+        assert_eq!(burst, ForcedBurst { tokens: vec![1, 2], ends_with_forced_eos: false });
+        // Planning must not have mutated the real controller.
+        assert!(ctrl.emitted_tokens().is_empty());
+        let dec = ctrl.commit_forced_burst(&burst, &trie);
+        assert!(matches!(dec, StepDecision::Emit { token_id: 2, .. }));
+        assert_eq!(ctrl.emitted_tokens(), &[1, 2]);
+        assert_eq!(ctrl.stats.forced_burst_tokens, 2);
+        assert_eq!(ctrl.stats.forced_accepted_steps, 2);
+
+        // EOS-only burst at Done in a vocab without whitespace tokens.
+        let vocab_f: Vec<&[u8]> = vec![b"<eos>", b"return", b"user.", b"name", b"name;", b";", b"."];
+        let pairs_f: Vec<(&[u8], u32)> =
+            vocab_f.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie_f = TokenTrie::build(vocab_f.len(), 0, &pairs_f);
+        let mut vm = TypedPipeVM::new(schema.clone());
+        vm.advance_bytes(b"return user.name;").unwrap();
+        let mut ctrl = SearchController::new(vm, vocab_f.len(), cfg);
+        let burst = ctrl.plan_forced_burst(&trie_f, 8).expect("EOS must be certified at Done");
+        assert_eq!(burst, ForcedBurst { tokens: vec![], ends_with_forced_eos: true });
+        assert!(matches!(
+            ctrl.commit_forced_burst(&burst, &trie_f),
+            StepDecision::Finish { eos_token_id: 0, .. }
+        ));
+        assert!(ctrl.emitted_tokens().is_empty(), "EOS is never emitted into the token stream");
+
+        // max_steps respected: at the step limit no burst is planned.
+        let mut cfg_lim = cfg;
+        cfg_lim.max_steps = 0;
+        let mut vm = TypedPipeVM::new(schema);
+        vm.advance_bytes(b"return user.name;").unwrap();
+        let mut ctrl = SearchController::new(vm, vocab_f.len(), cfg_lim);
+        assert!(ctrl.plan_forced_burst(&trie_f, 8).is_none());
+    }
+
+    #[test]
     fn blood_effects_capabilities_refinements_and_def_cache() {
         use crate::effects::{CapabilityPolicy, DefCache, EffectSet, ParamRefinement, ToolInvariant};
         use crate::tool_vm::{ParamType, ToolCallVM, ToolParam, ToolSpec};

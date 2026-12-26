@@ -817,12 +817,13 @@ fn cmd_tool_bench(args: &[String]) -> Result<(), String> {
         };
         if ok_v { vm_ok += 1; }
         println!(
-            "  Task {}: free={} | SemVM-ToolVM={} (bt={}, head={}, tier2_masks={}) -> {}",
+            "  Task {}: free={} | SemVM-ToolVM={} (bt={}, head={}, burst={}, tier2_masks={}) -> {}",
             idx + 1,
             if ok_f { "PASS" } else { "FAIL" },
             if ok_v { "PASS" } else { "FAIL" },
             bt,
             outcome.head_calls,
+            outcome.burst_tokens,
             outcome.search_stats.tier2_mask_steps,
             detail
         );

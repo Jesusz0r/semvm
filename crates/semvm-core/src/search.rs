@@ -37,6 +37,11 @@ pub struct SearchConfig {
     /// slot on a scratch mask (exact slots only) and counts would-be forced
     /// steps. Measurement only: decisions are never changed by observing.
     pub observe_semantic_decisions: bool,
+    /// Relay T1.3: when true, certified `ForcedToken` steps may skip the
+    /// `lm_head` evaluation entirely (see `plan_forced_burst`). Still gated
+    /// by the friction-backtracking check in the controller: policies that
+    /// need the discarded probability mass never skip.
+    pub skip_head_for_forced: bool,
 }
 
 impl Default for SearchConfig {
@@ -52,6 +57,7 @@ impl Default for SearchConfig {
             max_steps: 256,
             mask_config: MaskConfig::default(),
             observe_semantic_decisions: false,
+            skip_head_for_forced: false,
         }
     }
 }
@@ -129,8 +135,21 @@ pub struct SearchStats {
     pub obs_impossible_steps: usize,
     pub obs_forced_current_streak: usize,
     pub obs_forced_max_streak: usize,
+    // Relay T1.3: head evaluations avoided on certified forced steps.
+    pub forced_accepted_steps: usize,
+    pub forced_burst_tokens: usize,
 }
 
+/// Relay T1.3: a certified run of forced tokens planned on a controller clone.
+/// `ends_with_forced_eos` means the token after `tokens` is a forced EOS
+/// finish (never materialized into the backbone / emitted stream).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForcedBurst {
+    pub tokens: Vec<u32>,
+    pub ends_with_forced_eos: bool,
+}
+
+#[derive(Clone)]
 pub struct SearchController<V: SemanticVM> {
     pub vm: V,
     pub config: SearchConfig,
@@ -230,6 +249,168 @@ impl<V: SemanticVM> SearchController<V> {
             _ => {
                 self.stats.obs_forced_current_streak = 0;
             }
+        }
+    }
+
+    /// Relay T1.3 gates shared by single-step and burst planning. Fail-closed:
+    /// any gate closed means "use the conventional logits path".
+    fn forced_skip_allowed(&self) -> bool {
+        self.config.skip_head_for_forced
+            && !self.friction_backtrack_enabled
+            && self.emitted_tokens.len() < self.config.max_steps
+    }
+
+    /// Accept one certified forced token without any logits input. Mirrors the
+    /// `decide_from_candidates` observable effects for a singleton candidate
+    /// set: EOS -> `Finish` (token never emitted), otherwise advance the VM,
+    /// append to `emitted_tokens`, return `Emit`. Unknown base log-prob (no
+    /// head was evaluated) is recorded as `0.0`; callers must not enable this
+    /// when accumulated log-probs or friction mass drive the search (gated by
+    /// `forced_skip_allowed`).
+    pub fn accept_forced(&mut self, token_id: u32, trie: &TokenTrie) -> StepDecision {
+        if self.emitted_tokens.len() >= self.config.max_steps {
+            return StepDecision::Failed {
+                reason: "max_steps reached before valid program completion".into(),
+            };
+        }
+        self.stats.steps_executed += 1;
+        if token_id == trie.eos_token_id() {
+            if !self.vm.is_complete() {
+                return StepDecision::Failed {
+                    reason: "forced EOS rejected: VM is not complete".into(),
+                };
+            }
+            self.stats.forced_accepted_steps += 1;
+            let avg_friction = if self.stats.steps_executed > 0 {
+                self.stats.sum_friction / self.stats.steps_executed as f32
+            } else {
+                0.0
+            };
+            return StepDecision::Finish {
+                eos_token_id: token_id,
+                total_base_logprob: self.cumulative_base_logprob,
+                avg_friction,
+                backtracks: self.stats.backtracks,
+            };
+        }
+        let bytes = trie.token_bytes(token_id);
+        if bytes.is_empty() {
+            return StepDecision::Failed {
+                reason: format!("forced token {} has empty bytes", token_id),
+            };
+        }
+        if let Err(e) = self.vm.advance_bytes(bytes) {
+            return StepDecision::Failed {
+                reason: format!("VM advance invariant violated on forced token {}: {}", token_id, e),
+            };
+        }
+        self.emitted_tokens.push(token_id);
+        self.stats.forced_accepted_steps += 1;
+        StepDecision::Emit {
+            token_id,
+            base_logprob: 0.0,
+            friction_r: 0.0,
+            entropy_h: 0.0,
+            telemetry: MaskTelemetry::default(),
+        }
+    }
+
+    /// Single certified forced step, or `None` when any gate is closed or the
+    /// current slot is not a certified singleton. Counts as one observed step
+    /// when observation is enabled (exactly like the logits entry points).
+    pub fn try_forced_step(&mut self, trie: &TokenTrie) -> Option<StepDecision> {
+        if !self.forced_skip_allowed() {
+            return None;
+        }
+        self.observe_current(trie);
+        match self.plan_semantic_decision(trie) {
+            SemanticDecision::ForcedToken(k) => Some(self.accept_forced(k, trie)),
+            _ => None,
+        }
+    }
+
+    /// Plan a certified forced burst on a clone of this controller (Relay §2
+    /// paso 4): repeatedly accept forced tokens on the probe until a
+    /// non-forced slot, the step/burst budget, or a forced EOS. The real
+    /// controller is untouched; call `commit_forced_burst` only AFTER the
+    /// backbone has materialized `tokens` successfully. Returns `None` when
+    /// no certified step exists (caller uses the conventional path).
+    pub fn plan_forced_burst(&mut self, trie: &TokenTrie, max_tokens: usize) -> Option<ForcedBurst> {
+        if !self.forced_skip_allowed() {
+            return None;
+        }
+        let mut probe = self.clone();
+        let mut tokens: Vec<u32> = Vec::new();
+        let mut ends_with_forced_eos = false;
+        loop {
+            if probe.emitted_tokens.len() >= probe.config.max_steps {
+                break;
+            }
+            match probe.plan_semantic_decision(trie) {
+                SemanticDecision::ForcedToken(k) if k == trie.eos_token_id() => {
+                    if probe.vm.is_complete() {
+                        ends_with_forced_eos = true;
+                    }
+                    break;
+                }
+                SemanticDecision::ForcedToken(k) => {
+                    if tokens.len() >= max_tokens {
+                        break;
+                    }
+                    match probe.accept_forced(k, trie) {
+                        StepDecision::Emit { .. } => tokens.push(k),
+                        // Invariant broke on the probe: fail closed to logits path.
+                        _ => return None,
+                    }
+                }
+                _ => break,
+            }
+        }
+        if tokens.is_empty() && !ends_with_forced_eos {
+            return None;
+        }
+        Some(ForcedBurst {
+            tokens,
+            ends_with_forced_eos,
+        })
+    }
+
+    /// Commit a previously planned burst after backbone success. Re-verifies
+    /// every token against the live controller (divergence -> `Failed`),
+    /// replays `accept_forced`, and returns the last `Emit` (or `Finish` for
+    /// a forced-EOS burst). Partial-cancellation recovery is the caller's
+    /// responsibility: on backbone error the burst must NOT be committed
+    /// (Relay §2 paso 5; recurrent state is not restored by `kv_rewind`).
+    pub fn commit_forced_burst(&mut self, burst: &ForcedBurst, trie: &TokenTrie) -> StepDecision {
+        let mut last: Option<StepDecision> = None;
+        for &tok in &burst.tokens {
+            if self.plan_semantic_decision(trie) != SemanticDecision::ForcedToken(tok) {
+                return StepDecision::Failed {
+                    reason: format!("forced burst diverged at token {}", tok),
+                };
+            }
+            match self.accept_forced(tok, trie) {
+                d @ StepDecision::Emit { .. } => {
+                    self.stats.forced_burst_tokens += 1;
+                    last = Some(d);
+                }
+                other => return other,
+            }
+        }
+        if burst.ends_with_forced_eos {
+            let eos = trie.eos_token_id();
+            if self.plan_semantic_decision(trie) != SemanticDecision::ForcedToken(eos) {
+                return StepDecision::Failed {
+                    reason: "forced burst diverged at EOS".into(),
+                };
+            }
+            return self.accept_forced(eos, trie);
+        }
+        match last {
+            Some(d) => d,
+            None => StepDecision::Failed {
+                reason: "empty forced burst".into(),
+            },
         }
     }
 
