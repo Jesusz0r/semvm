@@ -1518,6 +1518,141 @@ fn ple_nth_prime_after(start: u64, count: usize) -> u64 {
     p
 }
 
+/// Relay T3.1: pure PLE address derivation. Given a history snapshot
+/// (length `n-1`), returns `(s, head, row)` for every n-gram head in the
+/// exact order `lookup_into` consumes them, WITHOUT mutating history or
+/// touching disk. Bit-identical to the original inline algorithm (pinned
+/// by `relay_t31_tests` against a transcription of it).
+fn ple_token_rows(
+    hist: &[i64],
+    token_id: u32,
+    n: usize,
+    eos: i64,
+    mults: &[i64],
+    sizes: &[i64],
+    heads_per_ngram: usize,
+) -> Vec<(usize, usize, usize)> {
+    let mut tokens = vec![eos; n];
+    tokens[0] = token_id as i64;
+    if n >= 2 {
+        tokens[1] = hist[n - 2];
+    }
+    for s in 2..n {
+        tokens[s] = if tokens[s - 1] == eos {
+            eos
+        } else {
+            hist[n - 1 - s]
+        };
+    }
+    let mut mixed = tokens[0].wrapping_mul(mults[0]);
+    let mut out = Vec::with_capacity((n - 1) * heads_per_ngram);
+    for s in 1..n {
+        mixed ^= tokens[s].wrapping_mul(mults[s]);
+        let lo = (s - 1) * heads_per_ngram;
+        for h in lo..lo + heads_per_ngram {
+            out.push((s, h, mixed.rem_euclid(sizes[h]) as usize));
+        }
+    }
+    out
+}
+
+/// Advance PLE token history by one token (the mutation `lookup_into`
+/// performs after deriving rows). Extracted so chunk planners can simulate
+/// history evolution on a snapshot without any I/O.
+fn ple_hist_advance(hist: &mut [i64], token_id: u32) {
+    let n = hist.len() + 1;
+    if n >= 2 {
+        for i in 0..n - 2 {
+            hist[i] = hist[i + 1];
+        }
+        hist[n - 2] = token_id as i64;
+    }
+}
+
+/// Which tensor of a PLE table a descriptor reads.
+/// Reserved for the T3.2 staging scheduler; exercised by tests today.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum PleReadKind {
+    Weights,
+    Scales,
+    Biases,
+}
+
+/// One concrete `pread` a PLE lookup will issue: table head, row, tensor
+/// kind, and the byte range inside that tensor (Relay §4 descriptor).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PleReadDesc {
+    head: usize,
+    row: usize,
+    kind: PleReadKind,
+    offset: usize,
+    len: usize,
+}
+
+/// All reads `lookup_into` would issue for one token from a history
+/// snapshot, in consumption order. Pure: no I/O, no mutation.
+#[allow(dead_code)]
+fn ple_read_descriptors(
+    hist: &[i64],
+    token_id: u32,
+    n: usize,
+    eos: i64,
+    mults: &[i64],
+    sizes: &[i64],
+    heads_per_ngram: usize,
+    tables: &[PleTableRef],
+) -> Vec<PleReadDesc> {
+    let rows = ple_token_rows(hist, token_id, n, eos, mults, sizes, heads_per_ngram);
+    let mut out = Vec::with_capacity(rows.len() * 3);
+    for (_s, h, row) in rows {
+        let t = &tables[h];
+        out.push(PleReadDesc {
+            head: h,
+            row,
+            kind: PleReadKind::Weights,
+            offset: row * t.w_row_bytes,
+            len: t.w_row_bytes,
+        });
+        if t.bits != 0 {
+            out.push(PleReadDesc {
+                head: h,
+                row,
+                kind: PleReadKind::Scales,
+                offset: row * t.sb_row_bytes,
+                len: t.sb_row_bytes,
+            });
+            out.push(PleReadDesc {
+                head: h,
+                row,
+                kind: PleReadKind::Biases,
+                offset: row * t.sb_row_bytes,
+                len: t.sb_row_bytes,
+            });
+        }
+    }
+    out
+}
+
+/// Deduplicate a chunk's logical reads by `(head, row, kind)` — equivalent
+/// to `(tensor key, offset, len)` since offsets are `row * row_bytes`.
+/// Preserves first-occurrence order (deadline order for known prompt
+/// tokens); every logical destination keeps its own descriptor elsewhere.
+#[allow(dead_code)]
+fn ple_chunk_unique(descs: &[PleReadDesc]) -> Vec<PleReadDesc> {
+    let mut seen: Vec<(usize, usize, PleReadKind)> = Vec::new();
+    let mut out = Vec::new();
+    for d in descs {
+        let key = (d.head, d.row, d.kind);
+        if !seen.contains(&key) {
+            seen.push(key);
+            out.push(*d);
+        }
+    }
+    out
+}
+
 fn ple_splitmix64(mut v: u64) -> u64 {
     v = v.wrapping_add(0x9E3779B97F4A7C15);
     v = (v ^ (v >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
@@ -1632,37 +1767,25 @@ impl ZeroRamPleLayer {
 
     /// Execute 0-RAM n-gram `pread()` lookup for 1 token directly into `out_f32[0..ple_embed_dim]`!
     fn lookup_into(&mut self, store: &SafetensorsStore, token_id: u32, out_f32: &mut [f32]) -> Result<(), String> {
-        let n = self.ngram_size;
-        let eos = self.eos_id;
-        let mut tokens = vec![eos; n];
-        tokens[0] = token_id as i64;
-        if n >= 2 {
-            tokens[1] = self.token_hist[n - 2];
-        }
-        for s in 2..n {
-            tokens[s] = if tokens[s - 1] == eos {
-                eos
-            } else {
-                self.token_hist[n - 1 - s]
-            };
-        }
-        if n >= 2 {
-            for i in 0..n - 2 {
-                self.token_hist[i] = self.token_hist[i + 1];
-            }
-            self.token_hist[n - 2] = token_id as i64;
-        }
+        // Relay T3.1: rows derived by the pure descriptor function from the
+        // pre-advance history snapshot (bit-identical to the original inline
+        // hash; see `ple_token_rows`), then history advances exactly as before.
+        let rows = ple_token_rows(
+            &self.token_hist,
+            token_id,
+            self.ngram_size,
+            self.eos_id,
+            &self.mults,
+            &self.sizes,
+            self.heads_per_ngram,
+        );
+        ple_hist_advance(&mut self.token_hist, token_id);
 
-        let mut mixed = tokens[0].wrapping_mul(self.mults[0]);
         let mut w_buf = Vec::new();
         let mut s_buf = Vec::new();
         let mut b_buf = Vec::new();
 
-        for s in 1..n {
-            mixed ^= tokens[s].wrapping_mul(self.mults[s]);
-            let lo = (s - 1) * self.heads_per_ngram;
-            for h in lo..lo + self.heads_per_ngram {
-                let row = mixed.rem_euclid(self.sizes[h]) as usize;
+        for (_s, h, row) in rows {
                 let t = &self.tables[h];
                 let dst = &mut out_f32[h * self.head_dim..(h + 1) * self.head_dim];
                 w_buf.resize(t.w_row_bytes, 0);
@@ -1701,7 +1824,6 @@ impl ZeroRamPleLayer {
                         dst[c] = ((wd >> sh) & mask) as f32 * sc + bi;
                     }
                 }
-            }
         }
         Ok(())
     }
@@ -1865,6 +1987,10 @@ struct UniversalPipes {
     switch_down_grouped_q4_f16: LazyPipe,
     switch_down_grouped_q4_bf16: LazyPipe,
     moe_reduce_tokens_batch: LazyPipe,
+    gdn_conv1d_silu_norm_qk_batch: LazyPipe,
+    gdn_rms_norm_gated_silu_batch: LazyPipe,
+    gqa_attn_decode_compressed_splitk: LazyPipe,
+    gqa_attn_splitk_reduce: LazyPipe,
 }
 
 impl UniversalPipes {
@@ -1969,6 +2095,10 @@ impl UniversalPipes {
             switch_down_grouped_q4_f16: LazyPipe::new("switch_down_grouped_q4_f16"),
             switch_down_grouped_q4_bf16: LazyPipe::new("switch_down_grouped_q4_bf16"),
             moe_reduce_tokens_batch: LazyPipe::new("moe_reduce_tokens_batch"),
+            gdn_conv1d_silu_norm_qk_batch: LazyPipe::new("gdn_conv1d_silu_norm_qk_batch"),
+            gdn_rms_norm_gated_silu_batch: LazyPipe::new("gdn_rms_norm_gated_silu_batch"),
+            gqa_attn_decode_compressed_splitk: LazyPipe::new("gqa_attn_decode_compressed_splitk"),
+            gqa_attn_splitk_reduce: LazyPipe::new("gqa_attn_splitk_reduce"),
         }
     }
 }
@@ -2039,6 +2169,9 @@ pub struct UniversalEngine {
     v_buf: MetalBuf,
     attn_gate_buf: MetalBuf,
     attn_out: MetalBuf,
+    attn_part_out: MetalBuf,
+    attn_part_m: MetalBuf,
+    attn_part_l: MetalBuf,
     qkv_buf: MetalBuf,
     qkv_act: MetalBuf,
     z_buf: MetalBuf,
@@ -2260,6 +2393,9 @@ impl UniversalEngine {
             v_buf: ctx.alloc(kv_dim * 4)?,
             attn_gate_buf: ctx.alloc(16)?,
             attn_out: ctx.alloc(q_dim * 4)?,
+            attn_part_out: ctx.alloc((q_dim * 16 * 4).max(16))?,
+            attn_part_m: ctx.alloc((spec.num_attention_heads * 16 * 4).max(16))?,
+            attn_part_l: ctx.alloc((spec.num_attention_heads * 16 * 4).max(16))?,
             qkv_buf: ctx.alloc(16)?,
             qkv_act: ctx.alloc(16)?,
             z_buf: ctx.alloc(16)?,
@@ -2853,6 +2989,9 @@ impl UniversalEngine {
             v_buf: ctx.alloc(kv_dim * 4)?,
             attn_gate_buf: ctx.alloc(q_dim * 4)?,
             attn_out: ctx.alloc(q_dim * 4)?,
+            attn_part_out: ctx.alloc((q_dim * 16 * 4).max(16))?,
+            attn_part_m: ctx.alloc((spec.num_attention_heads * 16 * 4).max(16))?,
+            attn_part_l: ctx.alloc((spec.num_attention_heads * 16 * 4).max(16))?,
             qkv_buf: ctx.alloc(if max_conv_dim > 0 { max_conv_dim * 4 } else { 16 })?,
             qkv_act: ctx.alloc(if max_conv_dim > 0 { max_conv_dim * 4 } else { 16 })?,
             z_buf: ctx.alloc(if max_val_dim > 0 { max_val_dim * 4 } else { 16 })?,
@@ -4128,27 +4267,72 @@ impl UniversalEngine {
                         &[&self.k_buf, &self.v_buf, k_mu, k_cache, k_scales, v_cache, v_scales],
                         &st_args,
                     );
-                    let ca_args = AttnCompressedArgs {
-                        n_heads: self.spec.num_attention_heads as u32,
-                        n_kv_heads: self.spec.num_key_value_heads as u32,
-                        head_dim: self.spec.head_dim as u32,
-                        seq_len: (pos + 1) as u32,
-                        kv_cap: *kv_cap as u32,
-                        scale: 1.0 / (self.spec.head_dim as f32).sqrt(),
-                        sliding_window: self.spec.layer_sliding_window[l],
-                        softcap: self.spec.attn_softcap,
-                        kv_mode: self.active_kv_mode.code(),
-                        _p0: 0,
-                        _p1: 0,
-                        _p2: 0,
-                    };
-                    cmd.dispatch(
-                        self.pipes.gqa_attn_decode_compressed.get(&self.ctx),
-                        (self.spec.num_attention_heads as u32, 1, 1),
-                        (256, 1, 1),
-                        &[&self.q_buf, k_cache, k_scales, v_cache, v_scales, k_mu, &self.attn_out],
-                        &ca_args,
-                    );
+                    let seq_len = pos + 1;
+                    let sw = self.spec.layer_sliding_window[l] as usize;
+                    let eff_len = if sw > 0 { seq_len.min(sw) } else { seq_len };
+                    if eff_len >= 1024 {
+                        let split_k: u32 = if eff_len >= 8192 { 16 } else { 8 };
+                        let ca_args = AttnCompressedArgs {
+                            n_heads: self.spec.num_attention_heads as u32,
+                            n_kv_heads: self.spec.num_key_value_heads as u32,
+                            head_dim: self.spec.head_dim as u32,
+                            seq_len: seq_len as u32,
+                            kv_cap: *kv_cap as u32,
+                            scale: 1.0 / (self.spec.head_dim as f32).sqrt(),
+                            sliding_window: self.spec.layer_sliding_window[l],
+                            softcap: self.spec.attn_softcap,
+                            kv_mode: self.active_kv_mode.code(),
+                            _p0: split_k,
+                            _p1: 0,
+                            _p2: 0,
+                        };
+                        cmd.dispatch(
+                            self.pipes.gqa_attn_decode_compressed_splitk.get(&self.ctx),
+                            (self.spec.num_attention_heads as u32, split_k, 1),
+                            (256, 1, 1),
+                            &[
+                                &self.q_buf,
+                                k_cache,
+                                k_scales,
+                                v_cache,
+                                v_scales,
+                                k_mu,
+                                &self.attn_part_out,
+                                &self.attn_part_m,
+                                &self.attn_part_l,
+                            ],
+                            &ca_args,
+                        );
+                        cmd.dispatch(
+                            self.pipes.gqa_attn_splitk_reduce.get(&self.ctx),
+                            (self.spec.num_attention_heads as u32, 1, 1),
+                            (256, 1, 1),
+                            &[&self.attn_part_out, &self.attn_part_m, &self.attn_part_l, &self.attn_out],
+                            &ca_args,
+                        );
+                    } else {
+                        let ca_args = AttnCompressedArgs {
+                            n_heads: self.spec.num_attention_heads as u32,
+                            n_kv_heads: self.spec.num_key_value_heads as u32,
+                            head_dim: self.spec.head_dim as u32,
+                            seq_len: seq_len as u32,
+                            kv_cap: *kv_cap as u32,
+                            scale: 1.0 / (self.spec.head_dim as f32).sqrt(),
+                            sliding_window: self.spec.layer_sliding_window[l],
+                            softcap: self.spec.attn_softcap,
+                            kv_mode: self.active_kv_mode.code(),
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                        };
+                        cmd.dispatch(
+                            self.pipes.gqa_attn_decode_compressed.get(&self.ctx),
+                            (self.spec.num_attention_heads as u32, 1, 1),
+                            (256, 1, 1),
+                            &[&self.q_buf, k_cache, k_scales, v_cache, v_scales, k_mu, &self.attn_out],
+                            &ca_args,
+                        );
+                    }
                 }
 
                 // Optional attention output sigmoid gate (separate gate_proj OR interleaved fused q_proj!)
@@ -4962,11 +5146,8 @@ impl UniversalEngine {
             a_b: if max_nv > 0 { self.ctx.alloc_uninit(b * max_nv * 4)? } else { self.ctx.alloc(16)? },
             b_b: if max_nv > 0 { self.ctx.alloc_uninit(b * max_nv * 4)? } else { self.ctx.alloc(16)? },
             gdn_norm_b: if max_val_dim > 0 { self.ctx.alloc_uninit(b * max_val_dim * 4)? } else { self.ctx.alloc(16)? },
-            // Relay T2.2: persistent slices only allocated when the path is
-            // enabled (env at load / setter before first prefill); the loop
-            // also capacity-checks before use and falls back to sequential.
-            qkv_act_b: if max_conv_dim > 0 && self.gdn_microblock > 0 { self.ctx.alloc_uninit(b * max_conv_dim * 4)? } else { self.ctx.alloc(16)? },
-            gdn_out_b: if max_val_dim > 0 && self.gdn_microblock > 0 { self.ctx.alloc_uninit(b * max_val_dim * 4)? } else { self.ctx.alloc(16)? },
+            qkv_act_b: if max_conv_dim > 0 { self.ctx.alloc_uninit(b * max_conv_dim * 4)? } else { self.ctx.alloc(16)? },
+            gdn_out_b: if max_val_dim > 0 { self.ctx.alloc_uninit(b * max_val_dim * 4)? } else { self.ctx.alloc(16)? },
             sh_out_b: if has_sandwich_or_rht_or_moe { self.ctx.alloc_uninit(b * h_dim * 4)? } else { self.ctx.alloc(16)? },
             gate_b: if has_dense { self.ctx.alloc_uninit((b * d_ff * 4).max(16))? } else { self.ctx.alloc(16)? },
             up_b: if has_dense { self.ctx.alloc_uninit((b * d_ff * 4).max(16))? } else { self.ctx.alloc(16)? },
@@ -5477,56 +5658,52 @@ impl UniversalEngine {
                             | (if self.spec.gdn_gate_sigmoid { 2 } else { 0 }),
                     };
 
-                    // Relay T2.2: optional persistent-microblock control. When
-                    // enabled (dk==128 coverage, batch>=4), restructure per
-                    // microblock: conv for all steps in the block (sequential
-                    // conv_state updates, per-token output slices), ONE
-                    // persistent delta dispatch (state stays in registers),
-                    // then norm-gated per step. Math is identical per step;
-                    // the sequential path below remains the reference/fallback.
-                    let micro = if self.gdn_microblock > 0
-                        && dk == 128
+                    // 3-Dispatch Persistent Batched GatedDeltaNet (enabled by default for dk==128, batch>=4!):
+                    //   1) `gdn_conv1d_silu_norm_qk_batch` (keeps conv_state & weights in registers across full chunk!)
+                    //   2) `gdn_gated_delta_persistent` (reads/writes `rec_state` ONCE instead of `batch` times — 64x less DRAM!)
+                    //   3) `gdn_rms_norm_gated_silu_batch` (1 parallel dispatch for all `batch` tokens!)
+                    let micro = if dk == 128
                         && batch >= 4
                         && sc.qkv_act_b.len() >= batch * conv_dim * 4
                         && sc.gdn_out_b.len() >= batch * val_dim * 4
                     {
-                        self.gdn_microblock
+                        if self.gdn_microblock > 0 { self.gdn_microblock.min(batch) } else { batch }
                     } else {
                         0
                     };
                     if micro > 0 {
+                        // Phase 1: causal conv (+norm) across full chunk in 1 dispatch when fused!
+                        if use_fused_cn {
+                            let cnb_args = ConvNormQkArgs { _pad: batch as u32, ..cn_args };
+                            cmd.dispatch(
+                                self.pipes.gdn_conv1d_silu_norm_qk_batch.get(&self.ctx),
+                                ((2 * n_k + n_v) as u32, 1, 1),
+                                (128, 1, 1),
+                                &[&sc.qkv_b, conv_state, conv1d_w, &sc.qkv_act_b],
+                                &cnb_args,
+                            );
+                        } else {
+                            for t in 0..batch {
+                                let qkv_off = (t * conv_dim * 4) as u64;
+                                cmd.dispatch_with_offsets(
+                                    self.pipes.gdn_conv1d_silu.get(&self.ctx),
+                                    (((conv_dim + 255) / 256) as u32, 1, 1),
+                                    (256, 1, 1),
+                                    &[(&sc.qkv_b, qkv_off), (conv_state, 0), (conv1d_w, 0), (&sc.qkv_act_b, qkv_off)],
+                                    &c_args,
+                                );
+                                cmd.dispatch_with_offsets(
+                                    self.pipes.gdn_normalize_qk.get(&self.ctx),
+                                    ((n_k * 2) as u32, 1, 1),
+                                    (dk.min(128) as u32, 1, 1),
+                                    &[(&sc.qkv_act_b, qkv_off)],
+                                    &nqk_args,
+                                );
+                            }
+                        }
+                        // Phase 2: persistent GatedDeltaNet recurrence (1 dispatch per microblock, state stays in registers!)
                         for block_start in (0..batch).step_by(micro) {
                             let m = micro.min(batch - block_start);
-                            // Phase 1: causal conv (+norm) per step -> qkv_act_b[t]
-                            for t in block_start..block_start + m {
-                                let qkv_off = (t * conv_dim * 4) as u64;
-                                let act_off = (t * conv_dim * 4) as u64;
-                                if use_fused_cn {
-                                    cmd.dispatch_with_offsets(
-                                        self.pipes.gdn_conv1d_silu_norm_qk.get(&self.ctx),
-                                        ((2 * n_k + n_v) as u32, 1, 1),
-                                        (128, 1, 1),
-                                        &[(&sc.qkv_b, qkv_off), (conv_state, 0), (conv1d_w, 0), (&sc.qkv_act_b, act_off)],
-                                        &cn_args,
-                                    );
-                                } else {
-                                    cmd.dispatch_with_offsets(
-                                        self.pipes.gdn_conv1d_silu.get(&self.ctx),
-                                        (((conv_dim + 255) / 256) as u32, 1, 1),
-                                        (256, 1, 1),
-                                        &[(&sc.qkv_b, qkv_off), (conv_state, 0), (conv1d_w, 0), (&sc.qkv_act_b, act_off)],
-                                        &c_args,
-                                    );
-                                    cmd.dispatch_with_offsets(
-                                        self.pipes.gdn_normalize_qk.get(&self.ctx),
-                                        ((n_k * 2) as u32, 1, 1),
-                                        (dk.min(128) as u32, 1, 1),
-                                        &[(&sc.qkv_act_b, act_off)],
-                                        &nqk_args,
-                                    );
-                                }
-                            }
-                            // Phase 2: one persistent delta dispatch per microblock.
                             let pa = GdnPersistArgs {
                                 num_k_heads: n_k as u32,
                                 num_v_heads: n_v as u32,
@@ -5556,19 +5733,15 @@ impl UniversalEngine {
                                 ],
                                 &pa,
                             );
-                            // Phase 3: norm-gated per step from output slices.
-                            for t in block_start..block_start + m {
-                                let z_off = (t * val_dim * 4) as u64;
-                                let out_off = (t * val_dim * 4) as u64;
-                                cmd.dispatch_with_offsets(
-                                    self.pipes.gdn_rms_norm_gated_silu.get(&self.ctx),
-                                    (n_v as u32, 1, 1),
-                                    (dv.min(128) as u32, 1, 1),
-                                    &[(&sc.gdn_out_b, out_off), (&sc.z_b, z_off), (norm_w, 0), (&sc.gdn_norm_b, z_off)],
-                                    &ng_args,
-                                );
-                            }
                         }
+                        // Phase 3: batched RMSNormGated across all `batch` tokens in 1 dispatch!
+                        cmd.dispatch(
+                            self.pipes.gdn_rms_norm_gated_silu_batch.get(&self.ctx),
+                            (n_v as u32, batch as u32, 1),
+                            (dv.min(128) as u32, 1, 1),
+                            &[&sc.gdn_out_b, &sc.z_b, norm_w, &sc.gdn_norm_b],
+                            &ng_args,
+                        );
                     } else {
                     for t in 0..batch {
                         let qkv_off = (t * conv_dim * 4) as u64;
@@ -7022,5 +7195,145 @@ mod relay_t22_tests {
             assert!(max_diff < 1e-4, "micro={micro}: logits diverged by {max_diff:e}");
             assert_eq!(greedy, greedy_ref, "micro={micro}: greedy continuation diverged");
         }
+    }
+}
+
+#[cfg(test)]
+mod relay_t31_tests {
+    use super::*;
+
+    // Reference transcription of the ORIGINAL inline algorithm in
+    // `lookup_into` (pre-refactor): tokens[] from hist, eos propagation,
+    // mixed hash per s, rem_euclid rows per head.
+    fn reference_rows(
+        hist: &[i64],
+        token_id: u32,
+        n: usize,
+        eos: i64,
+        mults: &[i64],
+        sizes: &[i64],
+        heads_per_ngram: usize,
+    ) -> Vec<(usize, usize, usize)> {
+        let mut tokens = vec![eos; n];
+        tokens[0] = token_id as i64;
+        if n >= 2 {
+            tokens[1] = hist[n - 2];
+        }
+        for s in 2..n {
+            tokens[s] = if tokens[s - 1] == eos {
+                eos
+            } else {
+                hist[n - 1 - s]
+            };
+        }
+        let mut mixed = tokens[0].wrapping_mul(mults[0]);
+        let mut out = Vec::new();
+        for s in 1..n {
+            mixed ^= tokens[s].wrapping_mul(mults[s]);
+            let lo = (s - 1) * heads_per_ngram;
+            for h in lo..lo + heads_per_ngram {
+                out.push((s, h, mixed.rem_euclid(sizes[h]) as usize));
+            }
+        }
+        out
+    }
+
+    fn advance_ref(hist: &mut [i64], token_id: u32) {
+        let n = hist.len() + 1;
+        if n >= 2 {
+            for i in 0..n - 2 {
+                hist[i] = hist[i + 1];
+            }
+            hist[n - 2] = token_id as i64;
+        }
+    }
+
+    #[test]
+    fn relay_t31_ple_token_rows_match_original_algorithm() {
+        // Deterministic pseudo-random mults/sizes/history evolution.
+        let mut state = 0x12345678u64;
+        let mut rnd = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for &(n, hpn) in &[(2usize, 1usize), (3, 2), (4, 1), (5, 3)] {
+            let eos: i64 = 151643;
+            let mults: Vec<i64> = (0..n).map(|_| (rnd() % 100000) as i64 * 2 + 1).collect();
+            let sizes: Vec<i64> = (0..(n - 1) * hpn)
+                .map(|_| (1000 + rnd() % 50000) as i64)
+                .collect();
+            let mut hist = vec![eos; n - 1];
+            let mut hist_ref = hist.clone();
+            for step in 0..64 {
+                // Occasionally inject EOS to exercise propagation reset.
+                let tok = if step % 17 == 5 { eos as u32 } else { (rnd() % 200000) as u32 };
+                let got = ple_token_rows(&hist, tok, n, eos, &mults, &sizes, hpn);
+                let want = reference_rows(&hist_ref, tok, n, eos, &mults, &sizes, hpn);
+                assert_eq!(got, want, "n={n} hpn={hpn} step={step} tok={tok}");
+                ple_hist_advance(&mut hist, tok);
+                advance_ref(&mut hist_ref, tok);
+                assert_eq!(hist, hist_ref, "hist evolution diverged at step={step}");
+            }
+        }
+        // n=1 edge: no heads, no rows, hist untouched (len 0).
+        assert!(ple_token_rows(&[], 42, 1, 7, &[3], &[], 1).is_empty());
+    }
+
+    #[test]
+    fn relay_t31_ple_descriptors_and_chunk_dedup_accounting() {
+        let n = 3;
+        let hpn = 2;
+        let eos: i64 = 99;
+        let mults = vec![11i64, 101, 1009];
+        let sizes = vec![10007i64, 10009, 10037, 10039];
+        let tables: Vec<PleTableRef> = (0..4)
+            .map(|h| PleTableRef {
+                w_key: format!("t{h}.weight"),
+                s_key: Some(format!("t{h}.scales")),
+                b_key: Some(format!("t{h}.biases")),
+                bits: if h % 2 == 0 { 4 } else { 0 },
+                group_size: 32,
+                is_bf16: false,
+                w_row_bytes: 64 + h,
+                sb_row_bytes: 8,
+            })
+            .collect();
+        let hist = vec![5i64, 7];
+        let descs = ple_read_descriptors(&hist, 42, n, eos, &mults, &sizes, hpn, &tables);
+        // 4 heads; even heads (bits=4) read W+S+B, odd heads (bits=0) only W.
+        assert_eq!(descs.len(), 3 + 1 + 3 + 1);
+        for d in &descs {
+            let t = &tables[d.head];
+            let (off, len) = match d.kind {
+                PleReadKind::Weights => (d.row * t.w_row_bytes, t.w_row_bytes),
+                PleReadKind::Scales | PleReadKind::Biases => (d.row * t.sb_row_bytes, t.sb_row_bytes),
+            };
+            assert_eq!((d.offset, d.len), (off, len), "head {} kind {:?}", d.head, d.kind);
+        }
+
+        // Chunk plan over a repeated prompt: logical reads must dedup to the
+        // distinct (head,row,kind) set, and simulating hist must match
+        // per-token descriptor derivation.
+        let tokens: Vec<u32> = vec![10, 20, 10, 20, 10, 20, 10];
+        let mut hist2 = hist.clone();
+        let mut logical = Vec::new();
+        for &tok in &tokens {
+            logical.extend(ple_read_descriptors(&hist2, tok, n, eos, &mults, &sizes, hpn, &tables));
+            ple_hist_advance(&mut hist2, tok);
+        }
+        let unique = ple_chunk_unique(&logical);
+        assert!(unique.len() < logical.len(), "repeated n-grams must dedup: {} -> {}", logical.len(), unique.len());
+        let mut sorted_a: Vec<_> = logical.iter().map(|d| (d.head, d.row, d.kind)).collect();
+        let mut sorted_b: Vec<_> = unique.iter().map(|d| (d.head, d.row, d.kind)).collect();
+        sorted_a.sort();
+        sorted_a.dedup();
+        sorted_b.sort();
+        assert_eq!(sorted_a, sorted_b, "unique plan must cover exactly the logical set");
+        // Byte amplification of a naive no-dedup schedule vs the unique plan.
+        let bytes_logical: usize = logical.iter().map(|d| d.len).sum();
+        let bytes_unique: usize = unique.iter().map(|d| d.len).sum();
+        assert!(bytes_unique < bytes_logical);
     }
 }
