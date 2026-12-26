@@ -203,11 +203,18 @@ pub fn gdn_contraction_bound(steps: &[GdnStepF64]) -> f64 {
     let mut bound = 1.0f64;
     for s in steps {
         let k_sq: f64 = s.k.iter().map(|x| x * x).sum();
+        // |g|: the recurrence multiplies by g, so the difference scales by
+        // |g| for any real g (real decays are in (0, 1], but a negative
+        // input must not produce a negative — hence false — bound).
+        let g = s.g.abs();
         let factor = if k_sq <= 1.0 {
-            s.g
+            g
         } else {
-            s.g * (1.0f64).max((1.0 - s.beta * k_sq).abs())
+            g * (1.0f64).max((1.0 - s.beta * k_sq).abs())
         };
+        if !factor.is_finite() {
+            return f64::INFINITY;
+        }
         bound *= factor;
     }
     bound
@@ -388,5 +395,22 @@ mod tests {
         assert!(gdn_triangular_f64(&s0, dk, dv, &steps[..0]).is_ok());
         let (ys, sf) = gdn_triangular_f64(&s0, dk, dv, &[]).unwrap();
         assert!(ys.is_empty() && sf == s0, "empty block must be identity");
+    }
+
+    #[test]
+    fn contraction_bound_sound_for_negative_and_nan_g() {
+        let mk = |g: f64| GdnStepF64 {
+            q: vec![0.3, -0.2, 0.1, 0.4],
+            k: vec![0.5, 0.0, 0.0, 0.0],
+            v: vec![1.0, -0.5, 0.25],
+            g,
+            beta: 0.5,
+        };
+        // Negative g: bound must stay nonnegative (scales by |g|).
+        let b = gdn_contraction_bound(&[mk(-0.5), mk(-0.5)]);
+        assert!(b >= 0.0 && (b - 0.25).abs() < 1e-12, "got {b}");
+        // NaN/inf factors fail closed to +inf, never a false finite bound.
+        assert_eq!(gdn_contraction_bound(&[mk(f64::NAN)]), f64::INFINITY);
+        assert_eq!(gdn_contraction_bound(&[mk(f64::INFINITY)]), f64::INFINITY);
     }
 }
