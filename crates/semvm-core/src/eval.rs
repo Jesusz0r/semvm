@@ -18,9 +18,14 @@ pub enum Value {
 impl Value {
     pub fn approx_eq(&self, other: &Value) -> bool {
         match (self, other) {
-            (Value::Float(a), Value::Float(b)) => (a - b).abs() < 1e-4,
+            (Value::Float(a), Value::Float(b)) => a == b || (a - b).abs() < 1e-4,
             (Value::List(a), Value::List(b)) => {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.approx_eq(y))
+            }
+            (Value::Struct(n1, f1), Value::Struct(n2, f2)) => {
+                n1 == n2
+                    && f1.len() == f2.len()
+                    && f1.iter().all(|(k, v)| f2.get(k).is_some_and(|w| v.approx_eq(w)))
             }
             _ => self == other,
         }
@@ -119,8 +124,11 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     closed = true;
                     break;
                 } else {
-                    s.push(bytes[i] as char);
-                    i += 1;
+                    // Whole UTF-8 char (i is always on a char boundary here):
+                    // pushing single bytes as chars would mangle multibyte text.
+                    let ch = src[i..].chars().next().unwrap();
+                    s.push(ch);
+                    i += ch.len_utf8();
                 }
             }
             if !closed {
@@ -167,9 +175,10 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             });
             continue;
         }
-        // Two-char tokens
+        // Two-char tokens (get(): i+2 may split a multibyte char, which
+        // must fall through to the unexpected-char error, not panic)
         if i + 1 < bytes.len() {
-            let two = &src[i..i + 2];
+            let two = src.get(i..i + 2).unwrap_or("");
             let matched = match two {
                 "==" => Some(Tok::EqEq),
                 "!=" => Some(Tok::Neq),
@@ -201,7 +210,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             b')' => Tok::RParen,
             b'{' => Tok::LBrace,
             b'}' => Tok::RBrace,
-            _ => return Err(format!("unexpected char '{}'", b as char)),
+            _ => return Err(format!("unexpected char '{}'", src[i..].chars().next().unwrap_or(b as char))),
         };
         out.push(tok);
         i += 1;
@@ -209,13 +218,56 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
     Ok(out)
 }
 
-struct Parser<'a> {
-    toks: Vec<Tok>,
-    pos: usize,
-    env: &'a mut EvalEnv,
+/// Maximum expression/type nesting accepted by the parser. Generated or
+/// hostile programs nest via parens, unary minus, if-expressions and
+/// `List<...>` types; without a bound they overflow the stack and abort.
+/// 64 levels is far beyond generated programs and stays well inside the
+/// default test-thread stack even with ~8 debug frames per level.
+const MAX_DEPTH: usize = 64;
+
+#[derive(Debug, Clone)]
+enum Expr {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Var(String),
+    Call(String, Vec<Expr>),
+    Neg(Box<Expr>),
+    Bin(BinOp, Box<Expr>, Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
+    Field(Box<Expr>, String),
+    If(Box<Expr>, Box<Expr>, Box<Expr>),
 }
 
-impl<'a> Parser<'a> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone)]
+enum Stmt {
+    Let(String, Expr),
+    Return(Expr),
+}
+
+struct Parser {
+    toks: Vec<Tok>,
+    pos: usize,
+    depth: usize,
+}
+
+impl Parser {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos)
     }
@@ -237,8 +289,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn run_program(&mut self) -> Result<Value, String> {
+    fn parse_program(&mut self) -> Result<Vec<Stmt>, String> {
+        let mut stmts = Vec::new();
+        let mut seen_return = false;
         while let Some(t) = self.peek().cloned() {
+            if seen_return {
+                return Err("tokens after return statement".into());
+            }
             match t {
                 Tok::Let => {
                     self.next();
@@ -247,31 +304,37 @@ impl<'a> Parser<'a> {
                         other => return Err(format!("expected ident after let, got {:?}", other)),
                     };
                     self.expect(Tok::Colon)?;
-                    // Skip type annotation (`Ident` or `List<Ident>`).
-                    self.skip_type()?;
+                    self.skip_type(0)?;
                     self.expect(Tok::Eq)?;
-                    let val = self.eval_or()?;
+                    let expr = self.parse_or()?;
                     self.expect(Tok::Semi)?;
-                    self.env.vars.insert(name, val);
+                    stmts.push(Stmt::Let(name, expr));
                 }
                 Tok::Return => {
                     self.next();
-                    let val = self.eval_or()?;
+                    let expr = self.parse_or()?;
                     self.expect(Tok::Semi)?;
-                    return Ok(val);
+                    stmts.push(Stmt::Return(expr));
+                    seen_return = true;
                 }
                 other => return Err(format!("unexpected token {:?} at stmt level", other)),
             }
         }
-        Err("missing return statement".into())
+        if !seen_return {
+            return Err("missing return statement".into());
+        }
+        Ok(stmts)
     }
 
-    fn skip_type(&mut self) -> Result<(), String> {
+    fn skip_type(&mut self, depth: usize) -> Result<(), String> {
+        if depth > MAX_DEPTH {
+            return Err("type nesting too deep".into());
+        }
         match self.next() {
             Some(Tok::Ident(_)) => {
                 if self.peek() == Some(&Tok::Lt) {
                     self.next();
-                    self.skip_type()?;
+                    self.skip_type(depth + 1)?;
                     self.expect(Tok::Gt)?;
                 }
                 Ok(())
@@ -280,157 +343,119 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn eval_or(&mut self) -> Result<Value, String> {
-        let mut lhs = self.eval_and()?;
+    fn parse_or(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_and()?;
         while self.peek() == Some(&Tok::OrOr) {
             self.next();
-            let rhs = self.eval_and()?;
-            match (lhs, rhs) {
-                (Value::Bool(a), Value::Bool(b)) => lhs = Value::Bool(a || b),
-                _ => return Err("type error in ||".into()),
-            }
+            let rhs = self.parse_and()?;
+            lhs = Expr::Or(Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
 
-    fn eval_and(&mut self) -> Result<Value, String> {
-        let mut lhs = self.eval_cmp()?;
+    fn parse_and(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_cmp()?;
         while self.peek() == Some(&Tok::AndAnd) {
             self.next();
-            let rhs = self.eval_cmp()?;
-            match (lhs, rhs) {
-                (Value::Bool(a), Value::Bool(b)) => lhs = Value::Bool(a && b),
-                _ => return Err("type error in &&".into()),
-            }
+            let rhs = self.parse_cmp()?;
+            lhs = Expr::And(Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
 
-    fn eval_cmp(&mut self) -> Result<Value, String> {
-        let mut lhs = self.eval_add()?;
-        while let Some(op @ (Tok::EqEq | Tok::Neq | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge)) =
-            self.peek().cloned()
-        {
+    fn parse_cmp(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_add()?;
+        while let Some(op) = match self.peek() {
+            Some(Tok::EqEq) => Some(BinOp::Eq),
+            Some(Tok::Neq) => Some(BinOp::Ne),
+            Some(Tok::Lt) => Some(BinOp::Lt),
+            Some(Tok::Le) => Some(BinOp::Le),
+            Some(Tok::Gt) => Some(BinOp::Gt),
+            Some(Tok::Ge) => Some(BinOp::Ge),
+            _ => None,
+        } {
             self.next();
-            let rhs = self.eval_add()?;
-            lhs = match (lhs, rhs, op) {
-                (Value::Int(a), Value::Int(b), Tok::EqEq) => Value::Bool(a == b),
-                (Value::Int(a), Value::Int(b), Tok::Neq) => Value::Bool(a != b),
-                (Value::Int(a), Value::Int(b), Tok::Lt) => Value::Bool(a < b),
-                (Value::Int(a), Value::Int(b), Tok::Le) => Value::Bool(a <= b),
-                (Value::Int(a), Value::Int(b), Tok::Gt) => Value::Bool(a > b),
-                (Value::Int(a), Value::Int(b), Tok::Ge) => Value::Bool(a >= b),
-                (Value::Float(a), Value::Float(b), Tok::EqEq) => Value::Bool((a - b).abs() < 1e-9),
-                (Value::Float(a), Value::Float(b), Tok::Neq) => Value::Bool((a - b).abs() >= 1e-9),
-                (Value::Float(a), Value::Float(b), Tok::Lt) => Value::Bool(a < b),
-                (Value::Float(a), Value::Float(b), Tok::Le) => Value::Bool(a <= b),
-                (Value::Float(a), Value::Float(b), Tok::Gt) => Value::Bool(a > b),
-                (Value::Float(a), Value::Float(b), Tok::Ge) => Value::Bool(a >= b),
-                (Value::Str(a), Value::Str(b), Tok::EqEq) => Value::Bool(a == b),
-                (Value::Str(a), Value::Str(b), Tok::Neq) => Value::Bool(a != b),
-                (Value::Bool(a), Value::Bool(b), Tok::EqEq) => Value::Bool(a == b),
-                (Value::Bool(a), Value::Bool(b), Tok::Neq) => Value::Bool(a != b),
-                _ => return Err("type error in comparison".into()),
-            };
+            let rhs = self.parse_add()?;
+            lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
 
-    fn eval_add(&mut self) -> Result<Value, String> {
-        let mut lhs = self.eval_mul()?;
-        while let Some(op @ (Tok::Plus | Tok::Minus)) = self.peek().cloned() {
+    fn parse_add(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_mul()?;
+        while let Some(op) = match self.peek() {
+            Some(Tok::Plus) => Some(BinOp::Add),
+            Some(Tok::Minus) => Some(BinOp::Sub),
+            _ => None,
+        } {
             self.next();
-            let rhs = self.eval_mul()?;
-            lhs = match (lhs, rhs, op) {
-                (Value::Int(a), Value::Int(b), Tok::Plus) => Value::Int(a + b),
-                (Value::Int(a), Value::Int(b), Tok::Minus) => Value::Int(a - b),
-                (Value::Float(a), Value::Float(b), Tok::Plus) => Value::Float(a + b),
-                (Value::Float(a), Value::Float(b), Tok::Minus) => Value::Float(a - b),
-                (Value::Str(a), Value::Str(b), Tok::Plus) => Value::Str(format!("{}{}", a, b)),
-                _ => return Err("type error in +/-".into()),
-            };
+            let rhs = self.parse_mul()?;
+            lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
 
-    fn eval_mul(&mut self) -> Result<Value, String> {
-        let mut lhs = self.eval_postfix()?;
-        while let Some(op @ (Tok::Star | Tok::Slash)) = self.peek().cloned() {
+    fn parse_mul(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_postfix()?;
+        while let Some(op) = match self.peek() {
+            Some(Tok::Star) => Some(BinOp::Mul),
+            Some(Tok::Slash) => Some(BinOp::Div),
+            _ => None,
+        } {
             self.next();
-            let rhs = self.eval_postfix()?;
-            lhs = match (lhs, rhs, op) {
-                (Value::Int(a), Value::Int(b), Tok::Star) => Value::Int(a * b),
-                (Value::Int(a), Value::Int(b), Tok::Slash) => {
-                    if b == 0 {
-                        return Err("division by zero".into());
-                    }
-                    Value::Int(a / b)
-                }
-                (Value::Float(a), Value::Float(b), Tok::Star) => Value::Float(a * b),
-                (Value::Float(a), Value::Float(b), Tok::Slash) => {
-                    if b.abs() < 1e-12 {
-                        return Err("float division by zero".into());
-                    }
-                    Value::Float(a / b)
-                }
-                _ => return Err("type error in * or /".into()),
-            };
+            let rhs = self.parse_postfix()?;
+            lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
 
-    fn eval_postfix(&mut self) -> Result<Value, String> {
-        let mut val = self.eval_primary()?;
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let mut val = self.parse_primary()?;
         while self.peek() == Some(&Tok::Dot) {
             self.next();
             let field = match self.next() {
                 Some(Tok::Ident(s)) => s,
                 other => return Err(format!("expected field name, got {:?}", other)),
             };
-            match val {
-                Value::Struct(sname, fields) => {
-                    val = fields
-                        .get(&field)
-                        .cloned()
-                        .ok_or_else(|| format!("struct {} has no field {}", sname, field))?;
-                }
-                _ => return Err(format!("cannot access field '{}' on non-struct", field)),
-            }
+            val = Expr::Field(Box::new(val), field);
         }
         Ok(val)
     }
 
-    fn eval_primary(&mut self) -> Result<Value, String> {
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            self.depth -= 1;
+            return Err("expression nesting too deep".into());
+        }
+        let r = self.parse_primary_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_primary_inner(&mut self) -> Result<Expr, String> {
         match self.next() {
-            Some(Tok::Int(n)) => Ok(Value::Int(n)),
-            Some(Tok::Float(x)) => Ok(Value::Float(x)),
-            Some(Tok::True) => Ok(Value::Bool(true)),
-            Some(Tok::False) => Ok(Value::Bool(false)),
-            Some(Tok::Str(s)) => Ok(Value::Str(s)),
-            Some(Tok::Minus) => match self.eval_primary()? {
-                Value::Int(n) => Ok(Value::Int(-n)),
-                Value::Float(x) => Ok(Value::Float(-x)),
-                _ => Err("unary minus on non-number".into()),
-            },
+            Some(Tok::Int(n)) => Ok(Expr::Int(n)),
+            Some(Tok::Float(x)) => Ok(Expr::Float(x)),
+            Some(Tok::True) => Ok(Expr::Bool(true)),
+            Some(Tok::False) => Ok(Expr::Bool(false)),
+            Some(Tok::Str(s)) => Ok(Expr::Str(s)),
+            Some(Tok::Minus) => Ok(Expr::Neg(Box::new(self.parse_primary()?))),
             Some(Tok::LParen) => {
-                let v = self.eval_or()?;
+                let v = self.parse_or()?;
                 self.expect(Tok::RParen)?;
                 Ok(v)
             }
             Some(Tok::If) => {
-                let cond = self.eval_or()?;
-                let cond_bool = match cond {
-                    Value::Bool(b) => b,
-                    _ => return Err("if condition must be Bool".into()),
-                };
+                let cond = self.parse_or()?;
                 self.expect(Tok::LBrace)?;
-                let then_val = self.eval_or()?;
+                let then_expr = self.parse_or()?;
                 self.expect(Tok::RBrace)?;
                 self.expect(Tok::Else)?;
                 self.expect(Tok::LBrace)?;
-                let else_val = self.eval_or()?;
+                let else_expr = self.parse_or()?;
                 self.expect(Tok::RBrace)?;
-                Ok(if cond_bool { then_val } else { else_val })
+                Ok(Expr::If(Box::new(cond), Box::new(then_expr), Box::new(else_expr)))
             }
             Some(Tok::Ident(name)) => {
                 if self.peek() == Some(&Tok::LParen) {
@@ -438,7 +463,7 @@ impl<'a> Parser<'a> {
                     let mut args = Vec::new();
                     if self.peek() != Some(&Tok::RParen) {
                         loop {
-                            args.push(self.eval_or()?);
+                            args.push(self.parse_or()?);
                             if self.peek() == Some(&Tok::Comma) {
                                 self.next();
                             } else {
@@ -447,18 +472,9 @@ impl<'a> Parser<'a> {
                         }
                     }
                     self.expect(Tok::RParen)?;
-                    let f = self
-                        .env
-                        .fns
-                        .get(&name)
-                        .ok_or_else(|| format!("unknown host function '{}'", name))?;
-                    f(&args)
+                    Ok(Expr::Call(name, args))
                 } else {
-                    self.env
-                        .vars
-                        .get(&name)
-                        .cloned()
-                        .ok_or_else(|| format!("undefined variable '{}'", name))
+                    Ok(Expr::Var(name))
                 }
             }
             other => Err(format!("unexpected token {:?} in expression", other)),
@@ -466,8 +482,264 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn floats_eq(a: f64, b: f64) -> bool {
+    a == b || (a.is_finite() && b.is_finite() && (a - b).abs() < 1e-9)
+}
+
+fn eval_expr(expr: &Expr, env: &EvalEnv) -> Result<Value, String> {
+    match expr {
+        Expr::Int(n) => Ok(Value::Int(*n)),
+        Expr::Float(x) => Ok(Value::Float(*x)),
+        Expr::Bool(b) => Ok(Value::Bool(*b)),
+        Expr::Str(s) => Ok(Value::Str(s.clone())),
+        Expr::Var(name) => env
+            .vars
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("undefined variable '{}'", name)),
+        Expr::Call(name, arg_exprs) => {
+            // Resolve first: an unknown function must not evaluate args
+            // (side-effecting host fns, division by zero in args, ...).
+            let f = env
+                .fns
+                .get(name)
+                .ok_or_else(|| format!("unknown host function '{}'", name))?;
+            let mut args = Vec::with_capacity(arg_exprs.len());
+            for a in arg_exprs {
+                args.push(eval_expr(a, env)?);
+            }
+            f(&args)
+        }
+        Expr::Neg(inner) => match eval_expr(inner, env)? {
+            Value::Int(n) => n
+                .checked_neg()
+                .map(Value::Int)
+                .ok_or_else(|| "integer overflow in unary -".to_string()),
+            Value::Float(x) => Ok(Value::Float(-x)),
+            _ => Err("unary minus on non-number".into()),
+        },
+        Expr::Field(inner, field) => match eval_expr(inner, env)? {
+            Value::Struct(sname, fields) => fields
+                .get(field)
+                .cloned()
+                .ok_or_else(|| format!("struct {} has no field {}", sname, field)),
+            _ => Err(format!("cannot access field '{}' on non-struct", field)),
+        },
+        Expr::If(cond, then_expr, else_expr) => match eval_expr(cond, env)? {
+            Value::Bool(true) => eval_expr(then_expr, env),
+            Value::Bool(false) => eval_expr(else_expr, env),
+            _ => Err("if condition must be Bool".into()),
+        },
+        Expr::And(lhs, rhs) => match eval_expr(lhs, env)? {
+            Value::Bool(false) => Ok(Value::Bool(false)),
+            Value::Bool(true) => match eval_expr(rhs, env)? {
+                b @ Value::Bool(_) => Ok(b),
+                _ => Err("type error in &&".into()),
+            },
+            _ => Err("type error in &&".into()),
+        },
+        Expr::Or(lhs, rhs) => match eval_expr(lhs, env)? {
+            Value::Bool(true) => Ok(Value::Bool(true)),
+            Value::Bool(false) => match eval_expr(rhs, env)? {
+                b @ Value::Bool(_) => Ok(b),
+                _ => Err("type error in ||".into()),
+            },
+            _ => Err("type error in ||".into()),
+        },
+        Expr::Bin(op, lhs, rhs) => {
+            let l = eval_expr(lhs, env)?;
+            let r = eval_expr(rhs, env)?;
+            eval_binop(*op, l, r)
+        }
+    }
+}
+
+fn int_overflow(op: &str) -> String {
+    format!("integer overflow in {}", op)
+}
+
+fn eval_binop(op: BinOp, l: Value, r: Value) -> Result<Value, String> {
+    match op {
+        BinOp::Add => match (l, r) {
+            (Value::Int(a), Value::Int(b)) => a.checked_add(b).map(Value::Int).ok_or_else(|| int_overflow("+")),
+            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
+            (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{}{}", a, b))),
+            _ => Err("type error in +/-".into()),
+        },
+        BinOp::Sub => match (l, r) {
+            (Value::Int(a), Value::Int(b)) => a.checked_sub(b).map(Value::Int).ok_or_else(|| int_overflow("-")),
+            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a - b)),
+            _ => Err("type error in +/-".into()),
+        },
+        BinOp::Mul => match (l, r) {
+            (Value::Int(a), Value::Int(b)) => a.checked_mul(b).map(Value::Int).ok_or_else(|| int_overflow("*")),
+            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a * b)),
+            _ => Err("type error in * or /".into()),
+        },
+        BinOp::Div => match (l, r) {
+            (Value::Int(a), Value::Int(b)) => {
+                if b == 0 {
+                    return Err("division by zero".into());
+                }
+                a.checked_div(b).map(Value::Int).ok_or_else(|| int_overflow("/ (MIN / -1)"))
+            }
+            (Value::Float(a), Value::Float(b)) => {
+                if b == 0.0 {
+                    return Err("float division by zero".into());
+                }
+                Ok(Value::Float(a / b))
+            }
+            _ => Err("type error in * or /".into()),
+        },
+        BinOp::Eq | BinOp::Ne => {
+            let eq = match (&l, &r) {
+                (Value::Int(a), Value::Int(b)) => Some(a == b),
+                (Value::Float(a), Value::Float(b)) => Some(floats_eq(*a, *b)),
+                (Value::Str(a), Value::Str(b)) => Some(a == b),
+                (Value::Bool(a), Value::Bool(b)) => Some(a == b),
+                _ => None,
+            };
+            match eq {
+                Some(eq) => Ok(Value::Bool(if op == BinOp::Eq { eq } else { !eq })),
+                None => Err("type error in comparison".into()),
+            }
+        }
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            match (l, r, op) {
+                (Value::Int(a), Value::Int(b), BinOp::Lt) => Ok(Value::Bool(a < b)),
+                (Value::Int(a), Value::Int(b), BinOp::Le) => Ok(Value::Bool(a <= b)),
+                (Value::Int(a), Value::Int(b), BinOp::Gt) => Ok(Value::Bool(a > b)),
+                (Value::Int(a), Value::Int(b), BinOp::Ge) => Ok(Value::Bool(a >= b)),
+                (Value::Float(a), Value::Float(b), BinOp::Lt) => Ok(Value::Bool(a < b)),
+                (Value::Float(a), Value::Float(b), BinOp::Le) => Ok(Value::Bool(a <= b)),
+                (Value::Float(a), Value::Float(b), BinOp::Gt) => Ok(Value::Bool(a > b)),
+                (Value::Float(a), Value::Float(b), BinOp::Ge) => Ok(Value::Bool(a >= b)),
+                _ => Err("type error in comparison".into()),
+            }
+        }
+    }
+}
+
 pub fn eval_program(src: &str, env: &mut EvalEnv) -> Result<Value, String> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0, env };
-    p.run_program()
+    let mut p = Parser { toks, pos: 0, depth: 0 };
+    let stmts = p.parse_program()?;
+    for stmt in &stmts {
+        match stmt {
+            Stmt::Let(name, expr) => {
+                let val = eval_expr(expr, env)?;
+                env.vars.insert(name.clone(), val);
+            }
+            Stmt::Return(expr) => return eval_expr(expr, env),
+        }
+    }
+    Err("missing return statement".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn run(src: &str) -> Result<Value, String> {
+        eval_program(src, &mut EvalEnv::new())
+    }
+
+    #[test]
+    fn multibyte_char_outside_string_is_error_not_panic() {
+        // Lexer two-char lookahead must not slice mid-char (€ = 3 bytes,
+        // emoji = 4 bytes); both must be clean errors.
+        assert!(run("return \u{20ac};").is_err());
+        assert!(run("return \u{1f600};").is_err());
+        assert!(run("return \u{20ac} + 1;").is_err());
+    }
+
+    #[test]
+    fn multibyte_string_content_preserved() {
+        let out = run("return \"caf\u{00e9} \u{20ac} \u{1f600}\";").unwrap();
+        assert_eq!(out, Value::Str("caf\u{00e9} \u{20ac} \u{1f600}".into()));
+    }
+
+    #[test]
+    fn integer_overflow_is_error_not_wrap_or_panic() {
+        assert!(run("return 9223372036854775807 + 1;").unwrap_err().contains("overflow"));
+        assert!(run("return 9223372036854775807 * 2;").unwrap_err().contains("overflow"));
+        let mut env = EvalEnv::new();
+        env.set_var("m", Value::Int(i64::MIN));
+        assert!(eval_program("return m / -1;", &mut env).unwrap_err().contains("overflow"));
+        assert!(eval_program("return m * -1;", &mut env).unwrap_err().contains("overflow"));
+        assert!(eval_program("return -m;", &mut env).unwrap_err().contains("overflow"));
+        assert!(eval_program("return m - 1;", &mut env).unwrap_err().contains("overflow"));
+        // Ordinary division by zero still errors distinctly.
+        assert!(run("return 1 / 0;").unwrap_err().contains("division by zero"));
+    }
+
+    #[test]
+    fn deep_nesting_is_error_not_stack_overflow() {
+        let mut src = String::from("return ");
+        src.push_str(&"(".repeat(100_000));
+        src.push('1');
+        src.push_str(&")".repeat(100_000));
+        src.push(';');
+        assert!(run(&src).is_err());
+        let mut src2 = String::from("return ");
+        src2.push_str(&"-".repeat(100_000));
+        src2.push_str("1;");
+        assert!(run(&src2).is_err());
+        // Deep type nesting in let annotations too.
+        let mut src3 = String::from("let x: ");
+        src3.push_str(&"List<".repeat(100_000));
+        src3.push_str("Int");
+        src3.push_str(&">".repeat(100_000));
+        src3.push_str(" = 1; return x;");
+        assert!(run(&src3).is_err());
+    }
+
+    #[test]
+    fn if_and_logic_are_lazy() {
+        assert_eq!(run("return if true { 1 } else { 1 / 0 };").unwrap(), Value::Int(1));
+        assert_eq!(run("return if false { 1 / 0 } else { 2 };").unwrap(), Value::Int(2));
+        assert_eq!(run("return if false { unknown_fn(1) } else { 2 };").unwrap(), Value::Int(2));
+        assert_eq!(run("return false && (1 / 0 == 0);").unwrap(), Value::Bool(false));
+        assert_eq!(run("return true || (1 / 0 == 0);").unwrap(), Value::Bool(true));
+        assert!(run("return true && (1 / 0 == 0);").is_err());
+    }
+
+    #[test]
+    fn trailing_tokens_after_return_are_error() {
+        assert!(run("return 1; return 2;").is_err());
+        assert!(run("return 1; let x: Int = 2;").is_err());
+        assert_eq!(run("return 1;").unwrap(), Value::Int(1));
+    }
+
+    #[test]
+    fn unknown_function_resolves_before_arg_eval() {
+        let e = run("return unknown_fn(1 / 0);").unwrap_err();
+        assert!(e.contains("unknown host function"), "got: {e}");
+    }
+
+    #[test]
+    fn float_division_and_equality_edges() {
+        let mut env = EvalEnv::new();
+        env.set_var("tiny", Value::Float(1e-13));
+        env.set_var("inf", Value::Float(f64::INFINITY));
+        assert_eq!(eval_program("return 1.0 / tiny;", &mut env).unwrap(), Value::Float(1e13));
+        assert!(eval_program("return 1.0 / 0.0;", &mut env).is_err());
+        assert_eq!(eval_program("return inf == inf;", &mut env).unwrap(), Value::Bool(true));
+        assert_eq!(eval_program("return inf != inf;", &mut env).unwrap(), Value::Bool(false));
+    }
+
+    #[test]
+    fn approx_eq_structs_and_infinities() {
+        let s = |v: f64| {
+            let mut f = HashMap::new();
+            f.insert("x".into(), Value::Float(v));
+            Value::Struct("S".into(), f)
+        };
+        assert!(s(1.0).approx_eq(&s(1.00001)));
+        assert!(s(f64::INFINITY).approx_eq(&s(f64::INFINITY)));
+        assert!(!s(1.0).approx_eq(&s(1.1)));
+        assert!(!Value::Float(f64::NAN).approx_eq(&Value::Float(f64::NAN)));
+    }
+}
+
