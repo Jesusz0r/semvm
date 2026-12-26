@@ -18,9 +18,11 @@
 //! age as `||q - q_ref||` grows until their bound is too loose and the
 //! selection attends them again. The system self-balances with no
 //! probabilistic assumption and no extra kernel math — the only added
-//! state is one cached scalar per page plus the reference query (in a
-//! kernel, the reference query can be shared via a small ring of recent
-//! queries per head instead of one copy per page).
+//! per-page state is one cached scalar plus the refresh step index. The
+//! reference query itself lives in a caller-owned ring history shared by
+//! all pages of the stream (`history[step]`, `None` when evicted, which
+//! fails closed to `+inf` and forces attendance): per-page query copies
+//! would cost pages*d floats, the ring costs ring_size*d total.
 //!
 //! Selection and the output-error bound are unchanged from the retired
 //! modules: with attended mass `Z_A`, omitted upper mass
@@ -70,8 +72,11 @@ pub struct PageDriftMeta {
     /// Exact `max_i alpha * (q_ref . k_i)` at refresh; `None` until the
     /// page has been attended once with a valid query.
     cached_max: Option<f64>,
-    /// Reference query at refresh (empty until first refresh).
-    q_ref: Vec<f64>,
+    /// Step index (into the caller's query-history ring) of the refresh
+    /// query; `None` until first refresh. The query itself is NOT stored
+    /// per page — the caller resolves it from the shared ring, and an
+    /// evicted entry fails closed.
+    refresh_step: Option<u64>,
     /// Alpha used at refresh; bounds at any other alpha fail closed.
     refresh_alpha: f64,
 }
@@ -91,6 +96,9 @@ impl PageDriftMeta {
     }
     pub fn cached_max(&self) -> Option<f64> {
         self.cached_max
+    }
+    pub fn refresh_step(&self) -> Option<u64> {
+        self.refresh_step
     }
 }
 
@@ -126,19 +134,20 @@ pub fn page_drift_metadata(keys: &[f64], vals: &[f64], d: usize, dv: usize) -> O
         max_value_norm: max_v,
         n_visible: n,
         cached_max: None,
-        q_ref: Vec::new(),
+        refresh_step: None,
         refresh_alpha: 0.0,
     })
 }
 
 /// Refresh the cached exact page maximum at query `q` (what attending the
-/// page gives for free in the kernel). `keys` must be the exact key set
-/// the metadata was built over (same count): a different count means the
-/// page content changed (append/rewind/reuse) and the caller must rebuild
-/// metadata instead — refreshing over changed content would silently
-/// redefine the snapshot. Returns `false` without mutating state on any
-/// mismatch or non-finite input.
-pub fn refresh_page(meta: &mut PageDriftMeta, keys: &[f64], q: &[f64], alpha: f64) -> bool {
+/// page gives for free in the kernel), recording `step` as the index of
+/// `q` in the caller's query-history ring. `keys` must be the exact key
+/// set the metadata was built over (same count): a different count means
+/// the page content changed (append/rewind/reuse) and the caller must
+/// rebuild metadata instead — refreshing over changed content would
+/// silently redefine the snapshot. Returns `false` without mutating
+/// state on any mismatch or non-finite input.
+pub fn refresh_page(meta: &mut PageDriftMeta, keys: &[f64], q: &[f64], alpha: f64, step: u64) -> bool {
     if !alpha.is_finite() || alpha <= 0.0 || q.len() != meta.d || keys.len() != meta.n_visible * meta.d {
         return false;
     }
@@ -154,24 +163,24 @@ pub fn refresh_page(meta: &mut PageDriftMeta, keys: &[f64], q: &[f64], alpha: f6
         return false;
     }
     meta.cached_max = Some(best);
-    meta.q_ref.clear();
-    meta.q_ref.extend_from_slice(q);
+    meta.refresh_step = Some(step);
     meta.refresh_alpha = alpha;
     true
 }
 
 /// Drift upper bound on every score in the page:
-/// `U = S_p + alpha * ||q - q_ref|| * max_i ||k_i||`.
-/// Fail-closed: unrefreshed page, `alpha` different from the refresh
-/// alpha (the cached maximum is in refresh-alpha units), non-positive/
-/// non-finite `alpha`, dimension mismatch, or non-finite inputs yield
-/// `+inf`.
-pub fn page_drift_upper_bound(meta: &PageDriftMeta, q: &[f64], alpha: f64) -> f64 {
+/// `U = S_p + alpha * ||q - q_ref|| * max_i ||k_i||`, where `q_ref` is the
+/// refresh query resolved by the caller from its history ring.
+/// Fail-closed: unrefreshed page, evicted/missing `q_ref` (`None`),
+/// `alpha` different from the refresh alpha (the cached maximum is in
+/// refresh-alpha units), non-positive/non-finite `alpha`, dimension
+/// mismatch, or non-finite inputs yield `+inf`.
+pub fn page_drift_upper_bound(meta: &PageDriftMeta, q: &[f64], q_ref: Option<&[f64]>, alpha: f64) -> f64 {
     if !alpha.is_finite() || alpha <= 0.0 || alpha != meta.refresh_alpha {
         return f64::INFINITY;
     }
-    let (cached, q_ref) = match (meta.cached_max, &meta.q_ref) {
-        (Some(c), r) if !r.is_empty() => (c, r),
+    let (cached, q_ref) = match (meta.cached_max, q_ref) {
+        (Some(c), Some(r)) if !r.is_empty() => (c, r),
         _ => return f64::INFINITY,
     };
     if q.len() != q_ref.len() || !cached.is_finite() || !meta.max_key_norm.is_finite() || meta.max_key_norm < 0.0 {
@@ -255,6 +264,7 @@ pub fn output_error_bound(z_attended: f64, log_r: f64, m_omitted: f64, y_attende
 pub fn select_pages_to_attend(
     metas: &[PageDriftMeta],
     q: &[f64],
+    history: &[Option<Vec<f64>>],
     alpha: f64,
     z_attended: f64,
     y_attended_norm: f64,
@@ -265,7 +275,18 @@ pub fn select_pages_to_attend(
     if n == 0 || !epsilon.is_finite() || epsilon < 0.0 {
         return attend;
     }
-    let uppers: Vec<f64> = metas.iter().map(|m| page_drift_upper_bound(m, q, alpha)).collect();
+    // Resolve each page's reference query from the shared history ring:
+    // step out of range or evicted (None) fails closed to +inf.
+    let uppers: Vec<f64> = metas
+        .iter()
+        .map(|m| {
+            let qr = m
+                .refresh_step()
+                .and_then(|s| history.get(s as usize))
+                .and_then(|o| o.as_deref());
+            page_drift_upper_bound(m, q, qr, alpha)
+        })
+        .collect();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| uppers[a].total_cmp(&uppers[b]).then(a.cmp(&b)));
     // Incremental logsumexp over omitted terms ln(n_p) + U_p, maintained
@@ -341,14 +362,14 @@ mod tests {
             let mut meta = page_drift_metadata(&keys, &vals, d, dv).unwrap();
             let q_ref = rng.vec(d, 1.0);
             let q = rng.vec(d, 1.0);
-            assert!(refresh_page(&mut meta, &keys, &q_ref, alpha));
-            let upper = page_drift_upper_bound(&meta, &q, alpha);
+            assert!(refresh_page(&mut meta, &keys, &q_ref, alpha, 0));
+            let upper = page_drift_upper_bound(&meta, &q, Some(&q_ref), alpha);
             let true_max = (0..n)
                 .map(|i| alpha * keys[i * d..(i + 1) * d].iter().zip(&q).map(|(a, b)| a * b).sum::<f64>())
                 .fold(f64::NEG_INFINITY, f64::max);
             assert!(upper >= true_max, "drift bound violated: upper={upper} true_max={true_max}");
             // At q == q_ref the correction vanishes: bound is exact.
-            let at_ref = page_drift_upper_bound(&meta, &q_ref, alpha);
+            let at_ref = page_drift_upper_bound(&meta, &q_ref, Some(&q_ref), alpha);
             let true_at_ref = (0..n)
                 .map(|i| alpha * keys[i * d..(i + 1) * d].iter().zip(&q_ref).map(|(a, b)| a * b).sum::<f64>())
                 .fold(f64::NEG_INFINITY, f64::max);
@@ -364,14 +385,14 @@ mod tests {
         let mut meta = page_drift_metadata(&keys, &vals, d, dv).unwrap();
         let q = vec![1.0f64; d];
         // Unrefreshed: never prunable.
-        assert_eq!(page_drift_upper_bound(&meta, &q, 1.0), f64::INFINITY);
+        assert_eq!(page_drift_upper_bound(&meta, &q, Some(&q), 1.0), f64::INFINITY);
         // Bad refresh attempts do not mutate state.
-        assert!(!refresh_page(&mut meta, &keys, &q, 0.0));
-        assert!(!refresh_page(&mut meta, &keys, &q[..2], 1.0));
-        assert_eq!(page_drift_upper_bound(&meta, &q, 1.0), f64::INFINITY);
-        assert!(refresh_page(&mut meta, &keys, &q, 1.0));
-        assert_eq!(page_drift_upper_bound(&meta, &q, -1.0), f64::INFINITY);
-        assert_eq!(page_drift_upper_bound(&meta, &q[..3], 1.0), f64::INFINITY);
+        assert!(!refresh_page(&mut meta, &keys, &q, 0.0, 0));
+        assert!(!refresh_page(&mut meta, &keys, &q[..2], 1.0, 0));
+        assert_eq!(page_drift_upper_bound(&meta, &q, Some(&q), 1.0), f64::INFINITY);
+        assert!(refresh_page(&mut meta, &keys, &q, 1.0, 0));
+        assert_eq!(page_drift_upper_bound(&meta, &q, Some(&q), -1.0), f64::INFINITY);
+        assert_eq!(page_drift_upper_bound(&meta, &q[..3], Some(&q), 1.0), f64::INFINITY);
         assert!(page_drift_metadata(&[], &[], d, dv).is_none());
     }
 
@@ -384,10 +405,10 @@ mod tests {
         let vals = vec![0.1f64; n * dv];
         let mut meta = page_drift_metadata(&keys, &vals, d, dv).unwrap();
         let q = vec![1.0f64; d];
-        assert!(refresh_page(&mut meta, &keys, &q, 0.125));
-        assert!(page_drift_upper_bound(&meta, &q, 0.125).is_finite());
-        assert_eq!(page_drift_upper_bound(&meta, &q, 0.25), f64::INFINITY);
-        assert_eq!(page_drift_upper_bound(&meta, &q, 0.5), f64::INFINITY);
+        assert!(refresh_page(&mut meta, &keys, &q, 0.125, 0));
+        assert!(page_drift_upper_bound(&meta, &q, Some(&q), 0.125).is_finite());
+        assert_eq!(page_drift_upper_bound(&meta, &q, Some(&q), 0.25), f64::INFINITY);
+        assert_eq!(page_drift_upper_bound(&meta, &q, Some(&q), 0.5), f64::INFINITY);
     }
 
     #[test]
@@ -400,14 +421,14 @@ mod tests {
         let vals = vec![0.1f64; n * dv];
         let mut meta = page_drift_metadata(&keys, &vals, d, dv).unwrap();
         let q = vec![1.0f64; d];
-        assert!(!refresh_page(&mut meta, &keys[..2 * d], &q, 1.0));
+        assert!(!refresh_page(&mut meta, &keys[..2 * d], &q, 1.0, 0));
         assert_eq!(meta.cached_max(), None);
-        assert!(refresh_page(&mut meta, &keys, &q, 1.0));
-        let before = page_drift_upper_bound(&meta, &q, 1.0);
+        assert!(refresh_page(&mut meta, &keys, &q, 1.0, 0));
+        let before = page_drift_upper_bound(&meta, &q, Some(&q), 1.0);
         let mut appended = keys.clone();
         appended.extend_from_slice(&vec![9.0; d]);
-        assert!(!refresh_page(&mut meta, &appended, &q, 1.0));
-        assert_eq!(page_drift_upper_bound(&meta, &q, 1.0), before);
+        assert!(!refresh_page(&mut meta, &appended, &q, 1.0, 0));
+        assert_eq!(page_drift_upper_bound(&meta, &q, Some(&q), 1.0), before);
         assert_eq!(meta.n_visible(), n);
     }
 
@@ -422,7 +443,7 @@ mod tests {
                 let mut m = page_drift_metadata(&keys, &vals, d, dv).unwrap();
                 let shifted: Vec<f64> = keys.iter().map(|x| x + p as f64).collect();
                 let mut m2 = page_drift_metadata(&shifted, &vals, d, dv).unwrap();
-                assert!(refresh_page(&mut m2, &shifted, &q, 1.0));
+                assert!(refresh_page(&mut m2, &shifted, &q, 1.0, 0));
                 std::mem::swap(&mut m, &mut m2);
                 m
             })
@@ -430,10 +451,11 @@ mod tests {
         for m in metas.iter_mut() {
             assert!(m.cached_max().is_some());
         }
-        let mask = select_pages_to_attend(&metas, &q, 1.0, 10.0, 1.0, 0.0);
+        let history: Vec<Option<Vec<f64>>> = vec![Some(q.clone())];
+        let mask = select_pages_to_attend(&metas, &q, &history, 1.0, 10.0, 1.0, 0.0);
         assert_eq!(mask, vec![true; 3]);
         // Alpha mismatch inside selection: every page fails closed.
-        let mask = select_pages_to_attend(&metas, &q, 2.0, 10.0, 1.0, 100.0);
+        let mask = select_pages_to_attend(&metas, &q, &history, 2.0, 10.0, 1.0, 100.0);
         assert_eq!(mask, vec![true; 3]);
     }
 
@@ -441,10 +463,10 @@ mod tests {
     fn incremental_selection_matches_from_scratch_greedy() {
         // Reference greedy recomputes logsumexp from scratch per trial
         // (the pre-incremental implementation); masks must agree.
-        fn reference_select(metas: &[PageDriftMeta], q: &[f64], alpha: f64, z: f64, yn: f64, eps: f64) -> Vec<bool> {
+        fn reference_select(metas: &[PageDriftMeta], q: &[f64], history: &[Option<Vec<f64>>], alpha: f64, z: f64, yn: f64, eps: f64) -> Vec<bool> {
             let n = metas.len();
             let mut attend = vec![true; n];
-            let uppers: Vec<f64> = metas.iter().map(|m| page_drift_upper_bound(m, q, alpha)).collect();
+            let uppers: Vec<f64> = metas.iter().map(|m| { let qr = m.refresh_step().and_then(|s| history.get(s as usize)).and_then(|o| o.as_deref()); page_drift_upper_bound(m, q, qr, alpha) }).collect();
             let mut order: Vec<usize> = (0..n).collect();
             order.sort_by(|&a, &b| uppers[a].total_cmp(&uppers[b]).then(a.cmp(&b)));
             let mut bounds: Vec<f64> = Vec::new();
@@ -482,16 +504,45 @@ mod tests {
                 let vals: Vec<f64> = (0..n * dv).map(|_| rng.gauss() * 0.3).collect();
                 let mut m = page_drift_metadata(&keys, &vals, d, dv).unwrap();
                 if trial % 3 != 0 {
-                    assert!(refresh_page(&mut m, &keys, &q_ref, alpha));
+                    assert!(refresh_page(&mut m, &keys, &q_ref, alpha, 0));
                 }
                 metas.push(m);
             }
+            let history: Vec<Option<Vec<f64>>> = vec![Some(q_ref.clone())];
             for &eps in &[0.0f64, 0.05, 0.3, 2.0] {
-                let got = select_pages_to_attend(&metas, &q, alpha, 50.0, 1.5, eps);
-                let want = reference_select(&metas, &q, alpha, 50.0, 1.5, eps);
+                let got = select_pages_to_attend(&metas, &q, &history, alpha, 50.0, 1.5, eps);
+                let want = reference_select(&metas, &q, &history, alpha, 50.0, 1.5, eps);
                 assert_eq!(got, want, "mask mismatch trial={trial} eps={eps}");
             }
         }
+    }
+
+    #[test]
+    fn evicted_reference_fails_closed() {
+        // Ring eviction: the query the cache was built against is gone, so
+        // no finite bound exists — the page must be attended (and thereby
+        // refreshed), never pruned on a stale reference.
+        let (d, dv, n) = (4usize, 2usize, 3usize);
+        let keys = vec![0.5f64; n * d];
+        let vals = vec![0.1f64; n * dv];
+        let mut meta = page_drift_metadata(&keys, &vals, d, dv).unwrap();
+        let q_ref = vec![1.0f64; d];
+        let q = vec![1.5f64; d];
+        assert!(refresh_page(&mut meta, &keys, &q_ref, 1.0, 7));
+        assert!(page_drift_upper_bound(&meta, &q, Some(&q_ref), 1.0).is_finite());
+        assert_eq!(page_drift_upper_bound(&meta, &q, None, 1.0), f64::INFINITY);
+        // Selection with the step evicted (history shorter than step, or
+        // entry None) attends the page even under a huge epsilon.
+        let metas = vec![meta];
+        let hist_missing: Vec<Option<Vec<f64>>> = vec![Some(q_ref.clone())];
+        assert_eq!(select_pages_to_attend(&metas, &q, &hist_missing, 1.0, 10.0, 1.0, 1e9), vec![true]);
+        let hist_evicted: Vec<Option<Vec<f64>>> = (0..8).map(|_| None).collect();
+        assert_eq!(select_pages_to_attend(&metas, &q, &hist_evicted, 1.0, 10.0, 1.0, 1e9), vec![true]);
+        let mut hist_full: Vec<Option<Vec<f64>>> = (0..8).map(|_| None).collect();
+        hist_full.push(Some(q_ref));
+        // Even with the reference present, epsilon huge omits only while
+        // the bound fits; here it fits, so the page is omitted.
+        assert_eq!(select_pages_to_attend(&metas, &q, &hist_full, 1.0, 10.0, 1.0, 1e9), vec![false]);
     }
 
     #[test]
@@ -602,6 +653,8 @@ mod kv_measurement_tests {
             queries.push(q);
         }
 
+        let history: Vec<Option<Vec<f64>>> = queries.iter().cloned().map(Some).collect();
+        let resolve = |m: &PageDriftMeta| m.refresh_step().and_then(|s| history.get(s as usize)).and_then(|o| o.as_deref());
         let page = 16usize;
         let base_metas: Vec<PageDriftMeta> = (0..seq / page)
             .map(|p| page_drift_metadata(&keys[p * page * d..(p + 1) * page * d], &vals[p * page * dv..(p + 1) * page * dv], d, dv).unwrap())
@@ -612,7 +665,7 @@ mod kv_measurement_tests {
             let mut metas = base_metas.clone();
             // Step 0 attends everything (unrefreshed pages are +inf).
             for (p, m) in metas.iter_mut().enumerate() {
-                assert!(refresh_page(m, &keys[p * page * d..(p + 1) * page * d], &queries[0], alpha));
+                assert!(refresh_page(m, &keys[p * page * d..(p + 1) * page * d], &queries[0], alpha, 0));
             }
             let (mut prune_sum, mut err_sum, mut slack_sum, mut slack_n) = (0f64, 0f64, 0f64, 0usize);
             for (t, q) in queries.iter().enumerate() {
@@ -625,11 +678,11 @@ mod kv_measurement_tests {
                 let y_full: Vec<f64> = (0..dv)
                     .map(|j| vals.iter().skip(j).step_by(dv).zip(w.iter()).map(|(v, x)| v * x).sum::<f64>() / w.iter().sum::<f64>())
                     .collect();
-                let attend = select_pages_to_attend(&metas, q, alpha, z_all, norm(&y_full), eps);
+                let attend = select_pages_to_attend(&metas, q, &history, alpha, z_all, norm(&y_full), eps);
                 // Slack of omitted pages at selection time.
                 for p in 0..metas.len() {
                     if !attend[p] {
-                        let upper = page_drift_upper_bound(&metas[p], q, alpha);
+                        let upper = page_drift_upper_bound(&metas[p], q, resolve(&metas[p]), alpha);
                         let true_max = scores[p * page..(p + 1) * page].iter().cloned().fold(f64::NEG_INFINITY, f64::max);
                         slack_sum += upper - true_max;
                         slack_n += 1;
@@ -650,7 +703,7 @@ mod kv_measurement_tests {
                 let y_pruned: Vec<f64> = (0..dv)
                     .map(|j| vals.iter().skip(j).step_by(dv).zip(w_att.iter()).map(|(v, x)| v * x).sum::<f64>() / z_att_w)
                     .collect();
-                let uppers: Vec<f64> = metas.iter().map(|m| page_drift_upper_bound(m, q, alpha)).collect();
+                let uppers: Vec<f64> = metas.iter().map(|m| page_drift_upper_bound(m, q, resolve(m), alpha)).collect();
                 let omit_up: Vec<f64> = uppers.iter().zip(attend.iter()).filter(|(_, a)| !**a).map(|(u, _)| *u).collect();
                 let omit_cnt: Vec<usize> = counts.iter().zip(attend.iter()).filter(|(_, a)| !**a).map(|(c, _)| *c).collect();
                 let m_omit = (0..metas.len())
@@ -669,7 +722,7 @@ mod kv_measurement_tests {
                 // Attended pages refresh for free (kernel computed scores).
                 for (p, m) in metas.iter_mut().enumerate() {
                     if attend[p] {
-                        assert!(refresh_page(m, &keys[p * page * d..(p + 1) * page * d], q, alpha));
+                        assert!(refresh_page(m, &keys[p * page * d..(p + 1) * page * d], q, alpha, t as u64));
                     }
                 }
             }
@@ -693,9 +746,9 @@ mod kv_measurement_tests {
         let oracle_prune = {
             let mut metas = base_metas.clone();
             let mut prune_sum = 0.0f64;
-            for q in &queries {
+            for (t, q) in queries.iter().enumerate() {
                 for (p, m) in metas.iter_mut().enumerate() {
-                    assert!(refresh_page(m, &keys[p * page * d..(p + 1) * page * d], q, alpha));
+                    assert!(refresh_page(m, &keys[p * page * d..(p + 1) * page * d], q, alpha, t as u64));
                 }
                 let scores: Vec<f64> = (0..seq)
                     .map(|i| alpha * keys[i * d..(i + 1) * d].iter().zip(q.iter()).map(|(a, b)| a * b).sum::<f64>())
@@ -706,7 +759,7 @@ mod kv_measurement_tests {
                 let y_full: Vec<f64> = (0..dv)
                     .map(|j| vals.iter().skip(j).step_by(dv).zip(w.iter()).map(|(v, x)| v * x).sum::<f64>() / w.iter().sum::<f64>())
                     .collect();
-                let attend = select_pages_to_attend(&metas, q, alpha, z_all, norm(&y_full), 0.05);
+                let attend = select_pages_to_attend(&metas, q, &history, alpha, z_all, norm(&y_full), 0.05);
                 let kept: usize = attend.iter().zip(counts.iter()).map(|(a, c)| if *a { *c } else { 0 }).sum();
                 prune_sum += 1.0 - kept as f64 / seq as f64;
             }
