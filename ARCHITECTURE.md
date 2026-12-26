@@ -1,86 +1,107 @@
-# `semvm` — Next-Generation Local AI Architecture (Apple M4 / 24 GB)
+# `semvm` — Production Architecture Specification (Apple Silicon Metal + Pure Rust)
 
-`semvm` is a modular research & engineering engine attacking the three physical and algorithmic ceilings of local AI on consumer unified-memory hardware (target baseline: **Apple M4, 24 GB RAM, ~120 GB/s bandwidth**).
+`semvm-native` is a **single `1.7 MB` model-agnostic native binary** written in pure Rust + Objective-C++/MSL (zero Python, zero MLX, zero external crates) designed to break three physical ceilings of local AI on unified-memory Apple Silicon:
+
+1. **Beyond-RAM Execution** (relative to host RAM: e.g., `32.18 GB` `Qwen4-35B-A3B-4bit` on a 24 GB Mac, scaling to 200B–670B+ on 128 GB+ Macs).
+2. **Memory-Bandwidth & Prefill Efficiency** (`simdgroup_half8x8` MMA prefill, algebraic Q4/GGUF decode, causal sink-anchored `Centered-RHT-KV`, `SpectralLMHead`, and `Adaptive-RMS` sparse SwiGLU).
+3. **O(1) Persistent Memory & Verified Semantic Execution** (versioned Sherman-Morrison RLS + in-process Rust `TypedPipeVM`, live SQLite `SqlVM`, and OpenAI `ToolCallVM`).
 
 ---
 
-## Unified Three-Layer Roadmap
+## System Overview
 
+```mermaid
+flowchart TB
+    subgraph Interface["CLI & HTTP Server (crates/semvm-native)"]
+        CLI["main.rs: inspect | compile | run | serve | bench | kv-bench | tool-bench | sql | memory | parity"]
+        HTTP["server.rs: OpenAI /v1/* + Ollama /api/* + SSE/NDJSON + StreamEmitter + Prefix KV-Cache"]
+        JINJA["jinja.rs + json.rs: Zero-Dep Strict Jinja2 AST + Lossless BigNum JSON"]
+        TOK["tokenizer.rs: ByteLevel BPE / Metaspace BPE / Unigram"]
+    end
+
+    subgraph Runtime["Universal Composable Metal Engine (universal.rs + metal.rs + kernels.metal)"]
+        LOAD["Weight Loaders: Safetensors (mmap / F_NOCACHE pread) + Native GGUF v2/v3 (gguf.rs)"]
+        MIX["Layer Mixers: GQA/MHA (RoPE/NoPE/QK-Norm/SW) | GatedDeltaNet (Recurrent) | HyperConnection"]
+        FFN["FFN / MoE: Dense SwiGLU/GeGLU | Adaptive-RMS Sparse | SwitchGLU (RHT-Q2/Q3/Q4) | Zero-RAM PLE"]
+        KV["KV-Cache: FP32 / FP16 / Q8 / Causal Sink-Anchored Centered-RHT-Q4 & Q2 + Monotonic Ring-Buffer"]
+        ARENA["nvme_arena.rs: Single-CmdBuf MTLSharedEvent Direct NVMe->MTLBuffer Arena + Transactional LRU"]
+        HEAD["Output Head: Dense QMV | Activation-PCA SpectralLMHead (Strided-Bucket Top-3) | Sparse Q4"]
+        SAMP["sampler.rs: Unified top_k -> softmax -> min_p (renorm) -> top_p (renorm) + O(1) Bitset Rep"]
+    end
+
+    subgraph Core["Layers 2 & 3 (memory.rs + crates/semvm-core)"]
+        L2["Layer 2: PersistentMemoryStore (Sherman-Morrison RLS + q^T P q < 1.0, Atomic v2)"]
+        TRIE["Layer 3: Frozen CSR TokenTrie + Two-Tier MaskEngine (mask ⊆ acceptable_tokens)"]
+        VMS["SemanticVMs: TypedPipeVM (Nominal Types) | SqlVM (libsqlite3) | ToolCallVM (RFC 8259)"]
+        CTRL["SearchController: R_t Friction Backtracking + EGTS + SemVM-Burst + O(1) kv_rewind"]
+    end
+
+    CLI --> HTTP
+    CLI --> Runtime
+    HTTP --> JINJA --> TOK --> Runtime
+    Runtime --> L2
+    Runtime --> CTRL --> TRIE --> VMS
 ```
-┌──────────────────────────────────────────────────────────────────────┐
-│ Layer 3 (Phase 1 — Active) · Semantic VM Coupled to Logits (Rust)    │
-│   Incremental bidirectional type/state VM + TokenTrie projection     │
-│   + Rejection-Mass (R_t) Backtracking & KV-Prefix Branching          │
-├──────────────────────────────────────────────────────────────────────┤
-│ Layer 2 (Phase 2 — Planned) · O(1) Fast-Weights Memory (Delta Rule)  │
-│   W_t = λ W_{t-1} + η (v_t - W_{t-1} k_t) k_t^T                      │
-│   Surprise-gated online parametric memory replacing linear KV growth │
-├──────────────────────────────────────────────────────────────────────┤
-│ Layer 1 (Phase 3 — Planned) · Sparsity Compiler & Metal Runtime      │
-│   Neuron co-activation graph partitioning + per-layer micro-predictor│
-│   reading only 15–25% of FFN weights per token to break 120 GB/s     │
-└──────────────────────────────────────────────────────────────────────┘
-```
-
-### Cross-Layer Interface Contracts
-- **Layer 1 -> Layer 2/3:** Exposes `forward_step(token_id, kv_handle) -> logits[|V|]` plus `kv_fork(handle)` and `kv_rewind(handle, pos)` so Layer 3 can backtrack/branch with shared KV prefixes at near-zero memory cost.
-- **Layer 2 -> Layer 3:** Exposes `memory_checkpoint()` and `memory_restore()` alongside `update_on_surprise(k, v)` so semantic facts learned in a session persist across turns in $O(1)$ RAM.
-- **Layer 3 -> User / Evaluator:** Exposes `SemanticVM` trait + C-ABI (`libsemvm_core.dylib`) callable from MLX/Python, C++, or Metal.
 
 ---
 
-## Phase 1: Core Algorithmic Innovations
+## 1. Universal Composable Metal Engine (`crates/semvm-native/src/universal.rs`)
 
-### 1. Why Existing Constrained Decoding Hits a Ceiling
-Libraries such as Outlines, XGrammar, and LLGuidance enforce **Context-Free Grammars (CFGs)** or regular expressions. A CFG guarantees syntactic well-formedness, but cannot enforce **context-sensitive semantics**:
-- Variable declaration & lexical scoping (`x` must exist in scope).
-- Bidirectional type soundness (`expr` must unify with expected type $\tau$).
-- Multi-hop struct field reachability (`user.org.name` is valid for expected `Str`, while `user.age` is provably dead before even emitting `age`).
-- Function arity, parameter types, and return-type compatibility.
+Instead of per-model code paths, `ModelSpec::detect()` (for Safetensors) and `GgufFile::build_model_spec()` (for `.gguf`) inspect weight tensors and config metadata to assemble each transformer layer out of orthogonal building blocks:
 
-### 2. Type Reachability Graph (Compile-Time Closure over Schema)
-Given a schema of types $\mathcal{T}$, struct field edges $(T_a \xrightarrow{\text{field}} T_b)$, and operator/coercion edges $(T_a \xrightarrow{\text{op}} T_b)$, we precompute two boolean transitive-closure matrices in $O(|\mathcal{T}|^3)$ once per task:
-- $F^*(T_a, T_b)$: whether a value of type $T_a$ can reach type $T_b$ via $\ge 1$ struct field projections (`.f1.f2...`).
-- $R^*(T_a, T_b)$: whether a value of type $T_a$ can reach type $T_b$ via $\ge 0$ field projections followed by valid infix operators (e.g., `Int -> Bool` via `>`, `==`; `Int -> Int` via `+`, `*`).
-
-At any expression hole expecting type $\tau$:
-- An in-scope variable $x : \sigma$ is **semantically admissible** iff $\sigma = \tau \lor R^*(\sigma, \tau)$.
-- Once $x : \sigma$ is emitted, if $\sigma \neq \tau$, statement terminators (`;`, `,`, `)`) are **immediately masked out**, forcing continuation via `.` (if $F^*(\sigma, \tau)$) or a valid operator (if operator-reachable).
-- Immediately after `.`, only struct fields $f : \sigma_f$ satisfying $\sigma_f = \tau \lor R^*(\sigma_f, \tau)$ are admissible.
-
-This makes ill-typed expressions, hallucinated fields, and dead-end chains **mathematically unrepresentable** at token generation time.
-
-### 3. Two-Tier Sub-Millisecond Masking over $|V| \approx 152\text{k}$ BPE Tokens
-Scanning all $|V| \approx 151{,}936$ tokens through a type-checker per decoding step is prohibitive. We eliminate $O(|V|)$ scans via a two-tier architecture backed by a frozen CSR **Byte Token Trie**:
-
-- **Tier 1 (Speculative Top-$K$ Verification, $O(K)$):**
-  Check the top-$K$ (e.g., $K=32$) highest-logit tokens directly via `vm.can_accept_bytes(token_bytes)`. When the model's top candidates are valid and total top-$K$ valid mass exceeds threshold, return immediately in **< 50 $\mu$s**.
-- **Tier 2 (Trie-Projected Semantic Frontier, $O(\sum_{s \in \mathcal{F}} |s|)$):**
-  The VM emits its exact **Valid Semantic Frontier** $\mathcal{F}$ (finite set of valid symbols, keywords, operators, and literal classes at the current cursor, accounting for any partial token prefix already emitted).
-  For each string $s \in \mathcal{F}$ (and optionally `" " + s` for leading-space BPE tokens):
-  1. **Prefix walk:** Walk down `TokenTrie` along bytes of $s$; every node visited with an exact token ID is a valid subword prefix continuation.
-  2. **Boundary overshoot check:** At the terminal node of $s$, check the small set of immediate descendant tokens $s \mathbin{\|} \text{tail}$ (e.g., `"user_id."`, `"name,"`, `"true);"`) by feeding `tail` into a cloned/reverted VM state.
-  Result: an exact mask over 151,936 BPE tokens in **< 0.5 ms** in pure Rust.
-
-### 4. Rejection-Mass ($R_t$) Guided Semantic Backtracking
-Greedy constrained decoding suffers from **garden paths**: locally valid prefixes that lead into semantic corners where the model strongly wants to emit invalid tokens.
-
-At step $t$, with base probabilities $p_t = \text{softmax}(z_t / \tau)$ and valid mask $M_t$:
-- **Semantic Friction (Rejection Mass):**
-  $$R_t = 1 - \sum_{v \in M_t} p_t(v)$$
-- **Constrained Entropy:**
-  $$H_t = -\sum_{v \in M_t} \tilde{p}_t(v) \log \tilde{p}_t(v), \quad \tilde{p}_t(v) = \frac{p_t(v)}{1 - R_t}$$
-- **Exact Unnormalized Path Score Identity:**
-  $$\sum_{t=1}^{T} \log p_t(y_t) = \sum_{t=1}^{T} \Big(\log \tilde{p}_t(y_t) + \log(1 - R_t)\Big)$$
-
-Scoring branches by true base-model log-probability $\sum \log p_t(y_t)$ automatically penalizes high-friction paths (where the VM had to fight the model's prior).
-- High $H_t$ records a lightweight **Checkpoint** `(step, vm_snapshot, alternative_valid_tokens, score)`.
-- Dead ends ($M_t = \emptyset$) or sustained friction ($R_t > R_{\text{crit}}$) trigger **automatic rewind** to the best unexplored checkpoint, pruning the garden path without regenerating from scratch.
+- **Norms & Residuals (`LayerNormKind`):** Standard `RMSNorm`, Gemma `+1` offset `CenteredRMSNorm`, sandwich `post_attention_layernorm` / `post_feedforward_layernorm`, and multi-stream `HyperConnection` (`hc_count > 1` with `hc_mix_streams` / `hc_inject_streams`, used by Qwen4).
+- **Sequence Mixers (`LayerMixer`):**
+  - `Attention`: GQA/MHA with optional `q_norm`/`k_norm`, scaleless QK-norm, `partial_rotary_factor` (`rot_dim <= head_dim`), `NoPE` layers, `sliding_window` per layer, `attn_logit_softcapping`, and sigmoid attention output gates (`q_fused_gate` or `attn_gate_proj`).
+  - `GatedDeltaNet`: Causal `conv1d` + `RMSNormGated` + recurrent delta-rule update (with optional sigmoid gate) backed by fixed-size GPU state buffers.
+- **Feed-Forward & MoE (`LayerFfn`):**
+  - Dense SwiGLU / GeGLU (with optional `Adaptive-RMS` dynamic neuron compaction + disk-cached `W_down_T`).
+  - Sparse MoE `SwitchGLU` (resident or NVMe-streamed via `MetalSlabArena`, optional `shared_expert` + `shared_expert_gate`).
+- **Zero-RAM MMAP/NVMe `PLE` N-Gram Store:**
+  - Models with hashed per-layer N-gram embedding tables (e.g., `Qwen4-35B-A3B-4bit`'s `~20.5B` PLE parameters = `~11.5 GB`) read only the active hashed rows per token directly from disk via `pread()`, keeping GPU RAM overhead at **`0 MB`**.
+- **Command-Buffer Lifecycle Safety (`metal.rs`, `metal_bridge.mm`):**
+  - `MetalCmd::drop` calls `sm_cmd_discard` (ends the compute encoder and releases without `waitUntilCompleted`), preventing deadlocks if an error occurs prior to submission; `PendingCmd::drop` waits for committed GPU work. `prefill()` validates all positions (`kv_len + tokens.len() <= max_seq`) and vocabulary IDs upfront and commits `kv_len` only after GPU completion.
 
 ---
 
-## Falsifiable Hypothesis (Phase 1 Benchmark)
-On a suite of multi-table / multi-struct typed program synthesis tasks with hidden execution test cases:
-1. **Latency:** Tier-1/Tier-2 semantic masking over $|V| = 151{,}936$ tokens adds **< 1.0 ms median overhead per token** on Apple M4 (negligible vs. ~15–40 ms/token inference time).
-2. **Soundness:** 100% compile/type/scope validity vs. unconstrained and syntax-only baselines.
-3. **Functional Accuracy:** A small local model (1.5B–3B) equipped with `semvm` + $R_t$-backtracking achieves **significantly higher functional execution pass rate** than the same model unconstrained or syntax-constrained, closing the gap to models 5×–10× larger.
+## 2. Beyond-RAM Execution Engine (`compiler.rs`, `nvme_arena.rs`, `crates/semvm-core/src/slab.rs`)
+
+### Hardware-Relative Planner (`plan_slab_profile`)
+Automatically queries macOS RAM and Metal `recommendedMaxWorkingSetSize` (`17.76 GB` on 24 GB M4, scaling identically to 64 GB / 128 GB / 512 GB Macs) and selects:
+- **`fast` (`RHT-Q2` Resident):** Fits `32.18 GB` `Qwen4-35B-A3B-4bit` into **`10.96 GB` Metal** (`28.00 t/s`).
+- **`quality` (`RHT-Q3` Resident):** Fits `32.18 GB` `Qwen4-35B-A3B-4bit` into **`14.71 GB` Metal** (`22.45–25.79 t/s`, `PPL 1.2905`).
+- **`exact` / `--ram-budget` (`HyperSlab Q4` Zero-Copy NVMe Streaming):** Runs exact Q4 experts in **`5.54 GB` Metal** (`60/256` slots per layer, `7.83 t/s`, `87.8%` hit rate, `PPL 1.2800`).
+
+### Single-Command-Buffer `MTLSharedEvent` Direct NVMe Arena
+1. Each MoE layer owns one fixed `StorageModeShared` `MTLBuffer` slot arena (`[capacity, record_stride]`).
+2. A single `MTLCommandBuffer` encodes all layers of a decode step. After layer `l`'s router runs on GPU, it signals `gpu_ready_ev` and stalls on `cpu_ready_ev`.
+3. CPU spin-polls `gpu_ready_ev` (~200 ns), performs an **all-or-nothing transactional `resolve_and_pin`** (`count_evictable_slots()` pre-check prevents leaked `Loading` slots on exhaustion), fires bounded Lookahead Prefetch for layer `l+1` via direct `pread()` straight into `MTLBuffer` slots (zero `Vec<u8>`, zero `memcpy`), and signals `cpu_ready_ev`.
+4. On any I/O error, the engine zeroes `slot_ids_all` and `top_w` before signaling the final event sequence so GPU kernels complete safely with zero out-of-bounds reads, waits for completion, and unpins all slots.
+
+---
+
+## 3. Causal Sink-Anchored `Centered-RHT-KV` & Hardware-MMA Prefill
+
+### Causal Orthogonal KV-Cache Compression (`kernels.metal`, `universal.rs`)
+- **Causal Centering (`k_mu = k[0]`):** On `pos == 0`, `kv_init_k_mean(batch=1, start_b=0)` anchors `k_mu[h]` to the position-0 attention sink key vector $k_{h,0}$. Because softmax is shift-invariant in key space, subtracting $k_{h,0}$ before applying the orthogonal randomized Walsh-Hadamard transform (`rht_forward_tg`) removes heavy-tailed channel DC offsets while guaranteeing:
+  - **100% causality** and **bit-exact partition invariance** (`16` vs `8+8` & `4+12`: `max_diff = 0.000000`).
+  - **Lossless (`0.0` error) position-0 attention sink** (`k[0] - k_mu = 0`).
+  - **3.87×–7.5× KV RAM reduction** via 1D Lloyd-Max Gaussian quantization (`LM4_LUT` / `LM2_LUT`, 1 FP16 scale per vector), scanned directly in the Hadamard domain during attention with a single `rht_inverse_tg` on the output.
+- **Persistent Monotonic Ring-Buffer Rewind Safety:** Each `Attention` layer maintains a monotonic `oldest_resident` index updated on every advance and checked by `can_rewind_to()`, preventing cumulative ring-buffer rewind corruption across sliding-window layers (`W + B - 1` capacity).
+
+### Hardware-MMA Prefill & Unified GGUF Algebra (`gguf.rs`, `kernels.metal`)
+- **`simdgroup_half8x8` Fused Dequant GEMM (`qmm_simd_q4_bm64`, `qmm_simd_universal`, `qmm_simd_gguf`)** + **Online FlashAttention-Metal (`flash_attn_simd_prefill`, `flash_attn_simd_compressed`)** eliminate $O(T^2)$ attention buffers and run prefill at up to `860.8 t/s` on 1K prompts.
+- **Native GGUF v2/v3 Loader (`gguf.rs`):** Bounded incremental header parsing (`<= 256 MiB`, capped metadata arrays/strings, checked cursor arithmetic, strict block divisibility, offset alignment, and `attention.value_length == attention.key_length` validation) loading `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, and `IQ4_XS` directly into Metal buffers via `F_NOCACHE` `pread()`.
+
+---
+
+## 4. Layer 1, Layer 2, Layer 3 & HTTP Serving
+
+- **Layer 1 (`SpectralLMHead` + `Adaptive-RMS`):** Versioned Activation-PCA basis `V_r` + Q4 `U_r` with atomic-free `Strided-Bucket Top-3` (`512` buckets → `1,536` exact Q4 candidates) and `silu_rms_compact` + disk-cached `W_down_T` (atomic `.tmp` + `rename` publication).
+- **Layer 2 (`memory.rs`):** Shared-covariance Sherman-Morrison RLS (`P_b`, `W_b`) with spectral novelty gate $q^\top P q < 1.0$, exact closed-form rank-1 overwrites (`W += (P k)(v_new - v_old)^T`), case-sensitive UTF-8 key identity, single-pass hybrid `recall()`, and atomic `format_version: 2` `.safetensors` + `.json` persistence with automatic v1 migration.
+- **Layer 3 (`crates/semvm-core`):**
+  - Frozen CSR `TokenTrie` + two-tier `MaskEngine` with length-bounded soundness checks (`mask ⊆ acceptable_tokens` across all open classes).
+  - `TypedPipeVM` (Floyd-Warshall type reachability + Nominal Unit Types), `SqlVM` (live SQLite schema introspection, strict alias scoping & SQL clause ordering), and `ToolCallVM` (RFC 8259 JSON + escaped identifiers/enums + strict positive-allowlist JSON-Schema compiler + final post-validation).
+  - `SearchController` ($R_t$ semantic-friction backtracking, EGTS, `SemVM-Burst`, and `O(1)` `kv_rewind`).
+- **Sampling & Serving (`sampler.rs`, `server.rs`, `jinja.rs`):**
+  - Unified deterministic sampling order (`repeat_penalty` bitset → `top_k` → `softmax` → `min_p` + renormalize → `top_p` + renormalize) identical across dense (`K=0`, `K=V`) and sparse paths.
+  - OpenAI `/v1/chat/completions` + Ollama `/api/chat` server with `StreamEmitter` (multibyte UTF-8 & split stop-sequence buffering), multi-turn Prefix KV-Cache reuse (invalidated safely on SSE header/decode errors), strict `tool_choice` validation, and zero-dependency Jinja2 AST engine.

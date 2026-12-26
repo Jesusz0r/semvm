@@ -23,6 +23,10 @@ __pycache__/
 dist/
 build/
 
+# Internal audits, roadmaps, and scratch research (never commit)
+docs/
+research/
+
 # OS & editor files
 .DS_Store
 *.swp
