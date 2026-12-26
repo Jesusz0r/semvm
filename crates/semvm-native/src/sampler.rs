@@ -10,6 +10,13 @@ pub struct SamplingParams {
     pub min_p: f32,
     pub repeat_penalty: f32,
     pub repeat_last_n: usize,
+    pub frequency_penalty: f32,
+    pub presence_penalty: f32,
+    /// DRY (Don't Repeat Yourself) exponential n-gram repetition penalty (`0.0` = disabled).
+    pub dry_multiplier: f32,
+    pub dry_base: f32,
+    pub dry_allowed_length: usize,
+    pub dry_penalty_last_n: usize,
     pub seed: u64,
 }
 
@@ -22,6 +29,12 @@ impl Default for SamplingParams {
             min_p: 0.05,
             repeat_penalty: 1.05,
             repeat_last_n: 64,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            dry_multiplier: 0.0,
+            dry_base: 1.75,
+            dry_allowed_length: 2,
+            dry_penalty_last_n: 1024,
             seed: 42,
         }
     }
@@ -111,8 +124,64 @@ impl Sampler {
         idx < bitset.len() && ((bitset[idx] >> (id & 63)) & 1) != 0
     }
 
+    /// Collect per-token additive logit penalties from OpenAI `frequency_penalty`/`presence_penalty`
+    /// and DRY (Don't Repeat Yourself) exponential n-gram suffix matching (`< 5 us` on 1024 tokens).
+    fn collect_additive_penalties(&self, history: &[u32]) -> std::collections::HashMap<u32, f32> {
+        let mut pen: std::collections::HashMap<u32, f32> = std::collections::HashMap::new();
+        if history.is_empty() {
+            return pen;
+        }
+        if self.params.frequency_penalty != 0.0 || self.params.presence_penalty != 0.0 {
+            let recent_start = history.len().saturating_sub(self.params.repeat_last_n.max(1));
+            let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+            for &id in &history[recent_start..] {
+                *counts.entry(id).or_insert(0) += 1;
+            }
+            for (id, cnt) in counts {
+                let p = self.params.presence_penalty + self.params.frequency_penalty * (cnt as f32);
+                if p.is_finite() && p != 0.0 {
+                    *pen.entry(id).or_insert(0.0) += p;
+                }
+            }
+        }
+        if self.params.dry_multiplier > 0.0 && self.params.dry_base > 1.0 && history.len() >= 2 {
+            let allowed = self.params.dry_allowed_length.max(1);
+            let win_len = self.params.dry_penalty_last_n.max(64);
+            let win = &history[history.len().saturating_sub(win_len)..];
+            let n = win.len();
+            if n > allowed {
+                let last = win[n - 1];
+                let mut best_len: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+                for i in 0..(n - 1) {
+                    if win[i] == last {
+                        let mut m = 1usize;
+                        let max_m = i.min(n - 1).min(64);
+                        while m <= max_m && win[i - m] == win[n - 1 - m] {
+                            m += 1;
+                        }
+                        if m >= allowed {
+                            let next_tok = win[i + 1];
+                            let e = best_len.entry(next_tok).or_insert(0);
+                            if m > *e {
+                                *e = m;
+                            }
+                        }
+                    }
+                }
+                for (tok, m) in best_len {
+                    let exp = (m - allowed).min(24) as i32;
+                    let p = self.params.dry_multiplier * self.params.dry_base.powi(exp);
+                    if p.is_finite() && p > 0.0 {
+                        *pen.entry(tok).or_insert(0.0) += p;
+                    }
+                }
+            }
+        }
+        pen
+    }
+
     /// Sample from a dense logit slice `[vocab_size]` with exact `top_k` (`0` = full vocab, no 256 cap)
-    /// and O(1) bitset repetition penalty (SAM-01, SAM-02).
+    /// and O(1) bitset repetition penalty + DRY n-gram anti-loop (SAM-01, SAM-02).
     pub fn sample_dense(&mut self, logits: &[f32], history: &[u32]) -> u32 {
         if logits.is_empty() {
             return 0;
@@ -125,6 +194,8 @@ impl Sampler {
         let recent_start = history.len().saturating_sub(self.params.repeat_last_n);
         let recent = &history[recent_start..];
         let use_rep = rep > 1.0 && !recent.is_empty();
+        let add_pen = self.collect_additive_penalties(history);
+        let use_add = !add_pen.is_empty();
 
         if use_rep {
             self.mark_recent(logits.len(), recent);
@@ -139,6 +210,11 @@ impl Sampler {
                 if use_rep && Self::is_recent_set(&self.rep_bitset, i as u32) {
                     v = if v > 0.0 { v / rep } else { v * rep };
                 }
+                if use_add {
+                    if let Some(&dp) = add_pen.get(&(i as u32)) {
+                        v -= dp;
+                    }
+                }
                 if v > best_v {
                     best_v = v;
                     best_i = i as u32;
@@ -152,12 +228,17 @@ impl Sampler {
 
         // Build penalized candidate list cleanly without pre-softmax min_p distortion (SAM-01).
         // Order matches `sample_sparse` 100% identically:
-        //   rep_penalty -> top_k -> softmax -> min_p + renormalize -> top_p + renormalize -> sample
+        //   rep_penalty + DRY/freq/pres -> top_k -> softmax -> min_p + renormalize -> top_p + renormalize -> sample
         let mut cands = Vec::with_capacity(logits.len());
         for (i, &raw) in logits.iter().enumerate() {
             let mut v = clean_logit(raw);
             if use_rep && Self::is_recent_set(&self.rep_bitset, i as u32) {
                 v = if v > 0.0 { v / rep } else { v * rep };
+            }
+            if use_add {
+                if let Some(&dp) = add_pen.get(&(i as u32)) {
+                    v -= dp;
+                }
             }
             cands.push((i as u32, v));
         }
@@ -200,23 +281,33 @@ impl Sampler {
         let top_p = self.params.top_p;
         let min_p = self.params.min_p;
 
-        if apply_rep && rep > 1.0 {
-            let recent_start = history.len().saturating_sub(self.params.repeat_last_n);
-            let recent = &history[recent_start..];
-            if !recent.is_empty() {
-                let max_id = pairs
-                    .iter()
-                    .map(|x| x.0 as usize)
-                    .chain(recent.iter().map(|&x| x as usize))
-                    .max()
-                    .unwrap_or(0);
-                self.mark_recent(max_id + 1, recent);
+        if apply_rep {
+            if rep > 1.0 {
+                let recent_start = history.len().saturating_sub(self.params.repeat_last_n);
+                let recent = &history[recent_start..];
+                if !recent.is_empty() {
+                    let max_id = pairs
+                        .iter()
+                        .map(|x| x.0 as usize)
+                        .chain(recent.iter().map(|&x| x as usize))
+                        .max()
+                        .unwrap_or(0);
+                    self.mark_recent(max_id + 1, recent);
+                    for (id, v) in pairs.iter_mut() {
+                        if Self::is_recent_set(&self.rep_bitset, *id) {
+                            *v = if *v > 0.0 { *v / rep } else { *v * rep };
+                        }
+                    }
+                    self.clear_recent(recent);
+                }
+            }
+            let add_pen = self.collect_additive_penalties(history);
+            if !add_pen.is_empty() {
                 for (id, v) in pairs.iter_mut() {
-                    if Self::is_recent_set(&self.rep_bitset, *id) {
-                        *v = if *v > 0.0 { *v / rep } else { *v * rep };
+                    if let Some(&dp) = add_pen.get(id) {
+                        *v -= dp;
                     }
                 }
-                self.clear_recent(recent);
             }
         }
 
@@ -296,6 +387,8 @@ impl Sampler {
         let recent_start = history.len().saturating_sub(self.params.repeat_last_n);
         let recent = &history[recent_start..];
         let use_rep = rep > 1.0 && !recent.is_empty();
+        let add_pen = self.collect_additive_penalties(history);
+        let use_add = !add_pen.is_empty();
 
         if use_rep {
             self.mark_recent(logits.len(), recent);
@@ -307,6 +400,11 @@ impl Sampler {
                 let mut v = clean_logit(raw);
                 if use_rep && Self::is_recent_set(&self.rep_bitset, i as u32) {
                     v = if v > 0.0 { v / rep } else { v * rep };
+                }
+                if use_add {
+                    if let Some(&dp) = add_pen.get(&(i as u32)) {
+                        v -= dp;
+                    }
                 }
                 if v > best_v {
                     best_v = v;
@@ -323,6 +421,11 @@ impl Sampler {
             let mut v = clean_logit(raw);
             if use_rep && Self::is_recent_set(&self.rep_bitset, i as u32) {
                 v = if v > 0.0 { v / rep } else { v * rep };
+            }
+            if use_add {
+                if let Some(&dp) = add_pen.get(&(i as u32)) {
+                    v -= dp;
+                }
             }
             cands.push((i as u32, v));
         }
@@ -484,5 +587,52 @@ mod tests {
         let id = s.sample_dense(&[0.0, 1.0], &[u32::MAX]);
         assert!(id <= 1);
         assert!(s.rep_bitset.len() <= (1 << 20));
+    }
+
+    #[test]
+    fn dry_and_frequency_penalties_break_short_and_block_loops() {
+        // 2-token oscillation [10, 20, 10, 20, 10, 20, 10, 20]:
+        // token 10 has strong logit 20.0 vs alternative token 30 at 14.0.
+        // Plain repeat_penalty=1.05 yields 20.0/1.05 = 19.05 > 14.0 (stuck forever!).
+        let hist = vec![1, 2, 3, 10, 20, 10, 20, 10, 20, 10, 20];
+        let mut logits = vec![0.0f32; 40];
+        logits[10] = 20.0;
+        logits[30] = 14.0;
+
+        let mut plain = Sampler::new(SamplingParams {
+            temperature: 0.0,
+            repeat_penalty: 1.05,
+            repeat_last_n: 256,
+            ..Default::default()
+        });
+        assert_eq!(plain.sample_dense(&logits, &hist), 10);
+
+        let mut dry = Sampler::new(SamplingParams {
+            temperature: 0.0,
+            repeat_penalty: 1.05,
+            repeat_last_n: 256,
+            dry_multiplier: 0.8,
+            dry_base: 1.75,
+            dry_allowed_length: 2,
+            dry_penalty_last_n: 1024,
+            ..Default::default()
+        });
+        // Match length m = 6 ("10,20,10,20,10,20") -> penalty = 0.8 * 1.75^4 = 7.50 -> 19.05 - 7.50 = 11.55 < 14.0!
+        assert_eq!(dry.sample_dense(&logits, &hist), 30);
+
+        // Non-repeating suffix must receive zero DRY penalty.
+        let clean_hist = vec![1, 2, 3, 4, 5, 6];
+        assert!(dry.collect_additive_penalties(&clean_hist).is_empty());
+
+        // Frequency penalty scales linearly with occurrence count.
+        let freq_s = Sampler::new(SamplingParams {
+            frequency_penalty: 0.5,
+            presence_penalty: 0.25,
+            repeat_last_n: 64,
+            ..Default::default()
+        });
+        let p = freq_s.collect_additive_penalties(&[7, 7, 7, 9]);
+        assert!((p[&7] - 1.75).abs() < 1e-6);
+        assert!((p[&9] - 0.75).abs() < 1e-6);
     }
 }

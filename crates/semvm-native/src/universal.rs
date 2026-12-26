@@ -8322,6 +8322,7 @@ mod speculative_and_splitk_tests {
             repeat_penalty: 1.0,
             repeat_last_n: 0,
             seed: 42,
+            ..Default::default()
         };
         let mut greedy = Sampler::new(greedy_params);
         let (tok_ok, acc_ok) = greedy.sample_speculative_verify(&logits, &[], 1);
@@ -8408,6 +8409,7 @@ mod speculative_and_splitk_tests {
             repeat_penalty: 1.0,
             repeat_last_n: 0,
             seed: 42,
+            ..Default::default()
         });
         let mut history = pids.clone();
         let mut spec_toks = Vec::new();
@@ -8513,6 +8515,7 @@ mod speculative_and_splitk_tests {
             repeat_penalty: 1.0,
             repeat_last_n: 0,
             seed: 42,
+            ..Default::default()
         });
         let mut history = pids.clone();
         history.push(t0);

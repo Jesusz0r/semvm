@@ -1631,6 +1631,7 @@ mod tests {
             repeat_penalty: 1.0,
             repeat_last_n: 64,
             seed: 123,
+            ..Default::default()
         });
         let logits = vec![0.0f32; 512];
         let mut saw_high = false;
@@ -1655,6 +1656,7 @@ mod tests {
             repeat_penalty: 1.0,
             repeat_last_n: 64,
             seed: 99,
+            ..Default::default()
         });
         let mut saw_gt_256 = false;
         for _ in 0..200 {
@@ -1676,6 +1678,7 @@ mod tests {
             repeat_penalty: 2.0,
             repeat_last_n: 16,
             seed: 1,
+            ..Default::default()
         });
         let l_rep = vec![10.0f32, 8.0, 1.0];
         assert_eq!(s_rep.sample_dense(&l_rep, &[0, 0, 0]), 1);
@@ -1852,6 +1855,7 @@ mod tests {
                 repeat_penalty: 1.0,
                 repeat_last_n: 64,
                 seed: 42,
+                ..Default::default()
             });
             let mut id1 = 0usize;
             for _ in 0..2000 {

@@ -835,6 +835,14 @@ fn parse_sampling(body: &Json) -> (SamplingParams, usize, Vec<String>, bool, boo
     let min_p = get_num("min_p", "min_p").unwrap_or(0.05) as f32;
     let repeat_penalty = get_num("repeat_penalty", "repetition_penalty").unwrap_or(1.05) as f32;
     let repeat_last_n = get_num("repeat_last_n", "repeat_last_n").unwrap_or(256.0) as usize;
+    let frequency_penalty = get_num("frequency_penalty", "frequency_penalty").unwrap_or(0.0) as f32;
+    let presence_penalty = get_num("presence_penalty", "presence_penalty").unwrap_or(0.0) as f32;
+    // DRY n-gram anti-loop defaults to 0.8 for stochastic chat/completions (disabled automatically for greedy temp==0)
+    let dry_multiplier = get_num("dry_multiplier", "dry_multiplier")
+        .unwrap_or(if temperature > 1e-4 { 0.8 } else { 0.0 }) as f32;
+    let dry_base = get_num("dry_base", "dry_base").unwrap_or(1.75) as f32;
+    let dry_allowed_length = get_num("dry_allowed_length", "dry_allowed_length").unwrap_or(2.0) as usize;
+    let dry_penalty_last_n = get_num("dry_penalty_last_n", "dry_penalty_last_n").unwrap_or(1024.0) as usize;
     let seed = get_num("seed", "seed").unwrap_or(42.0) as u64;
     let max_tokens = body
         .get("max_tokens")
@@ -878,6 +886,12 @@ fn parse_sampling(body: &Json) -> (SamplingParams, usize, Vec<String>, bool, boo
             min_p,
             repeat_penalty,
             repeat_last_n,
+            frequency_penalty,
+            presence_penalty,
+            dry_multiplier,
+            dry_base,
+            dry_allowed_length,
+            dry_penalty_last_n,
             seed,
         },
         max_tokens,
