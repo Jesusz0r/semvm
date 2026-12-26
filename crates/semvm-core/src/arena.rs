@@ -104,7 +104,12 @@ struct LayerArena {
 
 impl LayerArena {
     fn new(num_experts: usize, capacity: usize) -> Self {
-        let cap = capacity.max(1);
+        // Clamp: capacity arrives from FFI (`semvm_arena_create` u32) and
+        // drives three vec allocations per layer; an absurd value must
+        // not abort the process on allocation failure. 2^20 slots is far
+        // beyond any real expert-cache geometry (and resolve_batch
+        // rejects batches exceeding the effective capacity).
+        let cap = capacity.clamp(1, 1 << 20);
         let mut prev = vec![-1i32; cap];
         let mut next = vec![-1i32; cap];
         for i in 0..cap {
@@ -171,6 +176,9 @@ impl LayerArena {
 
     #[inline]
     fn slot_ptrs(&self, slot: usize) -> [*mut u8; NUM_EXPERT_PARTS] {
+        // Safety: register_layer_buffers rejects base+span overflow for
+        // slot < slots, and every caller passes an assigned in-range slot.
+        debug_assert!(slot < self.slot_to_expert.len());
         let mut ptrs = [std::ptr::null_mut(); NUM_EXPERT_PARTS];
         for p in 0..NUM_EXPERT_PARTS {
             ptrs[p] = (self.part_bases[p] + slot * self.part_bytes[p]) as *mut u8;
@@ -235,6 +243,20 @@ impl ZeroCopyArena {
         if l >= self.layers.len() {
             return Err("layer out of bounds".into());
         }
+        // Fail closed on address arithmetic that slot_ptrs()/prefetch
+        // copies rely on: base + slot*bytes must not wrap for any slot.
+        let slots = self.layers[l].slot_to_expert.len();
+        for p in 0..NUM_EXPERT_PARTS {
+            let span = bytes[p]
+                .checked_mul(slots)
+                .ok_or_else(|| format!("expert part {p} span overflow"))?;
+            bases[p]
+                .checked_add(span)
+                .ok_or_else(|| format!("expert part {p} base+span overflow"))?;
+            slab_offsets[p]
+                .checked_add(bytes[p])
+                .ok_or_else(|| format!("expert slab offset {p} overflow"))?;
+        }
         self.layers[l].part_bases = *bases;
         self.layers[l].part_bytes = *bytes;
         self.layers[l].part_slab_offsets = *slab_offsets;
@@ -295,6 +317,23 @@ impl ZeroCopyArena {
 
         let la = &mut self.layers[l];
         let mut misses: Vec<(u32, usize)> = Vec::new(); // (eid, assigned_slot)
+
+        // Enforce the zero-intra-batch-eviction contract instead of
+        // trusting callers to chunk: with more distinct experts than
+        // slots, a later miss would evict a slot already handed out in
+        // this batch (out_slots silently pointing at overwritten data).
+        {
+            let mut uniq: Vec<u32> = expert_ids.to_vec();
+            uniq.sort_unstable();
+            uniq.dedup();
+            if uniq.len() > la.slot_to_expert.len() {
+                return Err(format!(
+                    "batch has {} distinct experts > arena capacity {} (chunk the batch)",
+                    uniq.len(),
+                    la.slot_to_expert.len()
+                ));
+            }
+        }
 
         // Pass 1: Pin all existing hits at MRU head FIRST so misses cannot evict them!
         for &eid in expert_ids {
@@ -541,4 +580,58 @@ pub unsafe extern "C" fn semvm_arena_stats(
     }
     *out = (*ptr).stats();
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arena(cap: usize) -> ZeroCopyArena {
+        ZeroCopyArena::new(std::ptr::null(), 1, 8, cap)
+    }
+
+    #[test]
+    fn register_rejects_address_overflow() {
+        let mut a = arena(4);
+        // base + span wraps: 9 parts of 16 bytes over 4 slots near usize::MAX.
+        let bases = [usize::MAX - 8; NUM_EXPERT_PARTS];
+        let bytes = [16usize; NUM_EXPERT_PARTS];
+        let offs = [0usize; NUM_EXPERT_PARTS];
+        assert!(a.register_layer_buffers(0, &bases, &bytes, &offs).is_err());
+        // Slab offset overflow.
+        let bases = [0x1000usize; NUM_EXPERT_PARTS];
+        let offs = [usize::MAX; NUM_EXPERT_PARTS];
+        assert!(a.register_layer_buffers(0, &bases, &bytes, &offs).is_err());
+        // Sane registration succeeds.
+        let offs = [0usize; NUM_EXPERT_PARTS];
+        assert!(a.register_layer_buffers(0, &bases, &bytes, &offs).is_ok());
+    }
+
+    #[test]
+    fn batch_distinct_over_capacity_rejected() {
+        let mut a = arena(2);
+        let bases = [0x1000usize; NUM_EXPERT_PARTS];
+        let bytes = [16usize; NUM_EXPERT_PARTS];
+        let offs = [0usize; NUM_EXPERT_PARTS];
+        a.register_layer_buffers(0, &bases, &bytes, &offs).unwrap();
+        let mut out = [0u32; 3];
+        let err = a.resolve_batch(0, &[0, 1, 2], &mut out).unwrap_err();
+        assert!(err.contains("distinct experts"), "got: {err}");
+        // Duplicates do not count: with both experts resident, a batch of
+        // 3 ids / 2 distinct fits capacity 2 and resolves as pure hits
+        // (no IO, hence no reader dereference).
+        a.layers[0].expert_to_slot[0] = 0;
+        a.layers[0].expert_to_slot[1] = 1;
+        let mut out2 = [0u32; 3];
+        a.resolve_batch(0, &[0, 0, 1], &mut out2).unwrap();
+        assert_eq!(out2, [0, 0, 1]);
+    }
+
+    #[test]
+    fn capacity_is_clamped() {
+        let la = LayerArena::new(4, usize::MAX);
+        assert_eq!(la.slot_to_expert.len(), 1 << 20);
+        let la = LayerArena::new(4, 0);
+        assert_eq!(la.slot_to_expert.len(), 1);
+    }
 }

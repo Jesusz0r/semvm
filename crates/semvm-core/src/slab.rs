@@ -109,6 +109,13 @@ impl SlabReader {
         max_prefetch_slots: usize,
         use_nocache: bool,
     ) -> Result<Self, String> {
+        if record_bytes == 0 {
+            return Err("record_bytes must be nonzero".into());
+        }
+        // Clamp prefetch capacities: they drive HashMap/VecDeque
+        // preallocation above; an absurd caller value must not abort
+        // the process on allocation failure.
+        let prefetch_cap = max_prefetch_slots.clamp(16, 1 << 16);
         let c_path = CString::new(path).map_err(|_| "invalid slab path (nul byte)")?;
         let fd = unsafe { open(c_path.as_ptr(), O_RDONLY) };
         if fd < 0 {
@@ -126,8 +133,8 @@ impl SlabReader {
         let shared = Arc::new((
             Mutex::new(PrefetchState {
                 queue: VecDeque::with_capacity(64),
-                ready: HashMap::with_capacity(max_prefetch_slots.max(16)),
-                fifo: VecDeque::with_capacity(max_prefetch_slots.max(16)),
+                ready: HashMap::with_capacity(prefetch_cap),
+                fifo: VecDeque::with_capacity(prefetch_cap),
                 in_flight: HashMap::with_capacity(32),
                 shutdown: false,
             }),
@@ -135,7 +142,7 @@ impl SlabReader {
         ));
         let bytes_read = Arc::new(AtomicU64::new(0));
         let total_io_us = Arc::new(AtomicU64::new(0));
-        let cap_slots = max_prefetch_slots.max(8);
+        let cap_slots = prefetch_cap;
 
         let n_workers = num_threads.clamp(1, 8);
         let mut workers = Vec::with_capacity(n_workers);
