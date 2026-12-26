@@ -212,16 +212,16 @@ CARGO_HOME=.cargo_home cargo build --release --offline -p semvm-native
 ./target/release/semvm-native serve models/qwen2.5-coder-1.5b-4bit \
     --host 127.0.0.1 --port 8080 --ctx-size 8192 --kv-cache rht4
 
-# Serve Ornith-1.5-9B (hybrid GatedDeltaNet + Gated Attention, 4.77 GB Metal, ~91 t/s prefill, ~21 t/s decode)
+# Serve Ornith-1.5-9B (hybrid GatedDeltaNet + Gated Attention, 4.84 GB Metal, ~106–117 t/s prefill, ~20–21 t/s decode)
 ./target/release/semvm-native serve models/ornith-1.5-9b-4bit \
     --host 127.0.0.1 --port 8080 --ctx-size 16384 --kv-cache rht4
 
-# Serve Qwen4-35B-A3B-4bit (32.18 GB on disk!) on a 24 GB Mac (~28 tok/s in 10.96 GB, or ~27 tok/s RHT-Q3 in 14.71 GB!)
+# Serve Qwen4-35B-A3B-4bit (32.18 GB on disk!) on a 24 GB Mac (~28 t/s decode, ~51–55 t/s prefill in 11.09 GB; or ~27 t/s RHT-Q3 in 14.84 GB!)
 ./target/release/semvm-native serve models/qwen4-35b-a3b-4bit \
     --port 8080 --ctx-size 16384 --profile fast --kv-cache rht4 --capabilities fs_read,db_read
 ```
 
-Query with **any OpenAI SDK, Cursor, Open WebUI, or `curl`** (SSE streaming + automatic multi-turn Prefix KV-Cache reuse):
+Query with **any OpenAI SDK, Pi, OpenCode, Cursor, Open WebUI, or `curl`** (SSE streaming + keepalive + automatic multi-turn Prefix KV-Cache & recurrent snapshot reuse):
 
 ```bash
 curl -N http://127.0.0.1:8080/v1/chat/completions \
