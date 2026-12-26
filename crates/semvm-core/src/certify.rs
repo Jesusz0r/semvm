@@ -7,6 +7,14 @@
 //! measuring discard rates with real weights (T4.2); the bounds here are
 //! only as good as the residual metadata fed into them (quantization and
 //! rounding errors must be included by the caller).
+//!
+//! Measured outcome (T4.2, Qwen2.5-Coder-1.5B real spectral cache, 8 traces):
+//! block-Cauchy-Schwarz bounds were valid on every row/trace but certified
+//! greedy 0/8 times — too loose vs the top-2 logit gap, despite metadata
+//! being 16x cheaper to stream than the exact head (7.3MB vs 116.7MB/token).
+//! Consistent with the earlier falsified exact-Cauchy-Schwarz pruning on
+//! `lm_head`: do not build a progressive-certification kernel on these
+//! bounds without a tighter residual model.
 
 /// Per-row logit error bounds from block residuals:
 /// `e_i = sum_b ||r_i,b||_2 * ||h_b||_2` where `r_i = w_i - w_hat_i` and the
