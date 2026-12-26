@@ -105,6 +105,18 @@ pub struct SearchStats {
     pub checkpoints_created: usize,
     pub sum_friction: f32,
     pub max_friction: f32,
+    // Relay T0 instrumentation (docs/RELAY-APLICADO-A-SEMVM.md §8, entrega 0):
+    // counters over Tier-2 mask evaluations only. Tier-1 masks are speculative
+    // subsets of the top-K and are deliberately NOT counted here, so a singleton
+    // Tier-2 mask is never confused with an exhaustive frontier. One event is
+    // recorded per `compute_tier2_mask` call whose result drives a decision
+    // (`step_logits`, `step_topk_gpu` fallback, `prepare_sparse_mask`).
+    pub tier2_mask_steps: usize,
+    pub mask_singleton_steps: usize,
+    pub mask_empty_steps: usize,
+    pub mask_total_len: usize,
+    pub mask_max_len: usize,
+    pub exact_slot_steps: usize,
 }
 
 pub struct SearchController<V: SemanticVM> {
@@ -143,6 +155,24 @@ impl<V: SemanticVM> SearchController<V> {
     }
 
     /// Definition-addressed cached candidate verification for EGTS loops.
+    /// T0: record one Tier-2 mask evaluation from the operative `self.mask`.
+    fn note_tier2_mask(&mut self) {
+        let len = self.mask.len();
+        self.stats.tier2_mask_steps += 1;
+        if self.vm.is_exact_sparse_slot() {
+            self.stats.exact_slot_steps += 1;
+        }
+        match len {
+            0 => self.stats.mask_empty_steps += 1,
+            1 => self.stats.mask_singleton_steps += 1,
+            _ => {}
+        }
+        self.stats.mask_total_len += len;
+        if len > self.stats.mask_max_len {
+            self.stats.mask_max_len = len;
+        }
+    }
+
     pub fn verify_candidate_cached<F>(&mut self, canonical_def: &str, check: F) -> VerifyRecord
     where
         F: FnOnce() -> Result<(), String>,
@@ -212,8 +242,11 @@ impl<V: SemanticVM> SearchController<V> {
             t1
         } else {
             self.stats.tier2_fallbacks += 1;
-            self.mask_engine
-                .compute_tier2_mask(&self.vm, trie, &mut self.mask)
+            let t2 = self
+                .mask_engine
+                .compute_tier2_mask(&self.vm, trie, &mut self.mask);
+            self.note_tier2_mask();
+            t2
         };
 
         let mut candidates: Vec<(u32, f32, f64)> = Vec::with_capacity(self.mask.len().min(64));
@@ -276,6 +309,7 @@ impl<V: SemanticVM> SearchController<V> {
         let _ = self
             .mask_engine
             .compute_tier2_mask(&self.vm, trie, &mut self.mask);
+        self.note_tier2_mask();
         None
     }
 
@@ -320,6 +354,7 @@ impl<V: SemanticVM> SearchController<V> {
         let _ = self
             .mask_engine
             .compute_tier2_mask(&self.vm, trie, &mut self.mask);
+        self.note_tier2_mask();
         self.mask.len()
     }
 

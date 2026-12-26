@@ -163,6 +163,66 @@ return concat(user.name, ":" + tag);"#;
     }
 
     #[test]
+    fn relay_t0_tier2_mask_instrumentation_counts_without_changing_decisions() {
+        // T0 (RELAY §8): per-operator instrumentation must count Tier-2 mask
+        // evaluations (len histogram + exact-slot hits) without altering decisions.
+        let vocab: Vec<&[u8]> = vec![
+            b"<eos>",   // 0
+            b"return ", // 1
+            b"user.",   // 2
+            b"org.",    // 3
+            b"name;",   // 4
+            b"seats;",  // 5
+            b"plan;",   // 6
+        ];
+        let pairs: Vec<(&[u8], u32)> = vocab
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| (b, i as u32))
+            .collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+        let schema = parse_schema_spec(sample_schema_spec()).unwrap();
+
+        // Uniform logits keep Tier-1 valid mass < 0.92, forcing Tier-2 projection.
+        let mut vm = TypedPipeVM::new(schema.clone());
+        vm.advance_bytes(b"return user.").unwrap();
+        assert!(vm.is_exact_sparse_slot(), "AfterDot must be an exact slot");
+        let mut ctrl = SearchController::new(vm, vocab.len(), SearchConfig::default());
+        let uniform = vec![0.0f32; vocab.len()];
+        assert!(matches!(
+            ctrl.step_logits(&uniform, &trie),
+            StepDecision::Emit { .. } | StepDecision::Backtrack { .. }
+        ));
+        assert_eq!(ctrl.stats.tier2_mask_steps, 1, "one Tier-2 mask evaluation");
+        assert_eq!(ctrl.stats.exact_slot_steps, 1, "AfterDot is an exact slot");
+        assert!(ctrl.stats.mask_total_len >= 1);
+        assert_eq!(ctrl.stats.mask_max_len, ctrl.stats.mask_total_len);
+        assert_eq!(ctrl.stats.mask_empty_steps, 0);
+
+        // prepare_sparse_mask is another Tier-2 evaluation site on an exact slot.
+        let mut vm2 = TypedPipeVM::new(schema.clone());
+        vm2.advance_bytes(b"return user.").unwrap();
+        let mut ctrl2 = SearchController::new(vm2, vocab.len(), SearchConfig::default());
+        let n = ctrl2.prepare_sparse_mask(&trie);
+        assert!(n >= 1, "exact slot must project a non-empty mask, got {n}");
+        assert_eq!(ctrl2.stats.exact_slot_steps, 1);
+        assert_eq!(ctrl2.stats.tier2_mask_steps, 1);
+        assert_eq!(ctrl2.stats.mask_total_len, n);
+
+        // Completed program: Tier-2 mask is the EOS singleton.
+        let mut vm3 = TypedPipeVM::new(schema);
+        vm3.advance_bytes(b"return user.name;").unwrap();
+        assert!(vm3.is_complete());
+        let mut ctrl3 = SearchController::new(vm3, vocab.len(), SearchConfig::default());
+        assert!(matches!(
+            ctrl3.step_logits(&uniform, &trie),
+            StepDecision::Finish { eos_token_id: 0, .. }
+        ));
+        assert_eq!(ctrl3.stats.mask_singleton_steps, 1, "EOS-only mask is a singleton");
+        assert_eq!(ctrl3.stats.mask_total_len, 1);
+    }
+
+    #[test]
     fn semantic_friction_rt_triggers_backtrack_out_of_garden_path() {
         // Construct a tiny vocab where a model gets lured into `user.org.` (valid prefix),
         // then tries to hallucinate invalid tokens (high R_t friction), causing SearchController

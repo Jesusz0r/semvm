@@ -22,7 +22,7 @@ use crate::metal::{MetalBuf, MetalCmd, MetalCtx, MetalEvent, MetalPipeline};
 use crate::nvme_arena::{plan_direct_moe_profile, plan_slab_profile, ArenaStats, DirectMoePlan, MetalSlabArena};
 use crate::safetensors::{DType, SafetensorsFile, SafetensorsStore};
 use crate::sampler::Sampler;
-use semvm_core::search::{SearchConfig, SearchController, StepDecision};
+use semvm_core::search::{SearchConfig, SearchController, SearchStats, StepDecision};
 use semvm_core::sql_vm::SqlVM;
 use semvm_core::tool_vm::ToolCallVM;
 use semvm_core::trie::TokenTrie;
@@ -668,6 +668,9 @@ pub struct ToolGenOutcome {
     pub backtracks: usize,
     pub status: ToolGenStatus,
     pub kv_corrupted: bool,
+    /// Relay T0: number of `current_full_logits()` head evaluations in this call.
+    pub head_calls: usize,
+    pub search_stats: SearchStats,
 }
 
 /// Lightweight CPU snapshot of recurrent/KV metadata (`conv_state`, `rec_state`, `ple` state, `k_mu`, `kv_len`)
@@ -1681,6 +1684,12 @@ pub struct ConstrainedStats {
     pub burst_tokens: usize,
     pub backtracks: usize,
     pub complete: bool,
+    /// Relay T0: `lm_head` evaluations split by path. `head_calls ==
+    /// sparse_head_calls + full_head_calls` until T1.3 starts skipping heads.
+    pub head_calls: usize,
+    pub sparse_head_calls: usize,
+    pub full_head_calls: usize,
+    pub search_stats: SearchStats,
 }
 
 struct SpectralHeadBufs {
@@ -6379,18 +6388,27 @@ impl UniversalEngine {
         let mut forward_calls = 0usize;
         let burst_tokens = 0usize;
         let mut backtracks = 0usize;
+        let mut head_calls = 0usize;
+        let mut sparse_head_calls = 0usize;
+        let mut full_head_calls = 0usize;
 
         while generated.len() < max_tokens {
             let n_sparse = ctrl.prepare_sparse_mask(trie);
             let decision = if n_sparse > 0 && n_sparse <= 4096 {
                 let allowed: Vec<u32> = ctrl.current_allowed_ids().to_vec();
                 if let Some(sparse_scores) = self.try_current_sparse_logits(&allowed)? {
+                    sparse_head_calls += 1;
+                    head_calls += 1;
                     ctrl.step_sparse_head(sparse_scores, trie)
                 } else {
+                    full_head_calls += 1;
+                    head_calls += 1;
                     let logits = self.current_full_logits()?;
                     ctrl.step_logits(logits, trie)
                 }
             } else {
+                full_head_calls += 1;
+                head_calls += 1;
                 let logits = self.current_full_logits()?;
                 ctrl.step_logits(logits, trie)
             };
@@ -6434,6 +6452,10 @@ impl UniversalEngine {
                 burst_tokens,
                 backtracks,
                 complete: ctrl.vm.is_complete(),
+                head_calls,
+                sparse_head_calls,
+                full_head_calls,
+                search_stats: ctrl.stats.clone(),
             },
         ))
     }
@@ -6475,6 +6497,7 @@ impl UniversalEngine {
         let mut ctrl = SearchController::new(vm, self.spec.vocab_size, cfg);
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
         let mut backtracks = 0usize;
+        let mut head_calls = 0usize;
         let mut status = ToolGenStatus::BudgetExhausted;
         let mut kv_corrupted = false;
 
@@ -6483,6 +6506,7 @@ impl UniversalEngine {
                 status = ToolGenStatus::Complete;
                 break;
             }
+            head_calls += 1;
             let logits = self.current_full_logits()?;
             match ctrl.step_logits(logits, trie) {
                 StepDecision::Emit { token_id, .. } => {
@@ -6538,6 +6562,8 @@ impl UniversalEngine {
             backtracks,
             status,
             kv_corrupted,
+            head_calls,
+            search_stats: ctrl.stats.clone(),
         })
     }
 }

@@ -380,8 +380,17 @@ fn cmd_sql(args: &[String]) -> Result<(), String> {
     let rows = db.query_rows(&sql)?;
     println!("ROWS ({}): {:?}", rows.len(), rows);
     eprintln!(
-        "[semvm-native sql] time={:.1}ms | fwd={} | burst={} | backtracks={} | complete={}",
-        st.elapsed_ms, st.forward_calls, st.burst_tokens, st.backtracks, st.complete
+        "[semvm-native sql] time={:.1}ms | fwd={} | burst={} | backtracks={} | complete={} | head={} (sparse={} full={}) | tier2_masks={} exact_slots={}",
+        st.elapsed_ms,
+        st.forward_calls,
+        st.burst_tokens,
+        st.backtracks,
+        st.complete,
+        st.head_calls,
+        st.sparse_head_calls,
+        st.full_head_calls,
+        st.search_stats.tier2_mask_steps,
+        st.search_stats.exact_slot_steps
     );
     Ok(())
 }
@@ -805,11 +814,13 @@ fn cmd_tool_bench(args: &[String]) -> Result<(), String> {
         };
         if ok_v { vm_ok += 1; }
         println!(
-            "  Task {}: free={} | SemVM-ToolVM={} (bt={}) -> {}",
+            "  Task {}: free={} | SemVM-ToolVM={} (bt={}, head={}, tier2_masks={}) -> {}",
             idx + 1,
             if ok_f { "PASS" } else { "FAIL" },
             if ok_v { "PASS" } else { "FAIL" },
             bt,
+            outcome.head_calls,
+            outcome.search_stats.tier2_mask_steps,
             detail
         );
     }
