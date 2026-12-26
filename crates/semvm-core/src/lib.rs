@@ -2,7 +2,6 @@ pub mod arena;
 pub mod certify;
 pub mod effects;
 pub mod gdn;
-pub mod kvpages;
 pub mod eval;
 pub mod search;
 pub mod slab;
