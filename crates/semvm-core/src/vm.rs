@@ -40,10 +40,11 @@ pub struct SemanticFrontier {
 ///
 /// `Impossible` / `ForcedToken` / `ExactCandidates` are statements about the
 /// *complete* set of admissible token IDs (after every active restriction).
-/// `SuggestedSequence` only proves a byte sequence is reachable, not unique
-/// (e.g. `draft_semantic_burst` hints). `Unrestricted` means the caller must
-/// use the conventional logits path. Never confuse "Mask not computed" with
-/// `Impossible`, nor a Tier-1 speculative subset with an exact set.
+/// `Unrestricted` means the caller must use the conventional logits path.
+/// Never confuse "Mask not computed" with `Impossible`, nor a Tier-1
+/// speculative subset with an exact set. (An uncertified
+/// `SuggestedSequence` variant was retired with `draft_semantic_burst`:
+/// no production caller, and a footgun against the certification contract.)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SemanticDecision {
     /// Exact admissible set is empty: dead end, needs backtrack/failure handling.
@@ -55,8 +56,6 @@ pub enum SemanticDecision {
     ForcedToken(u32),
     /// Complete admissible ID set, all legal IDs (not mere suggestions).
     ExactCandidates(Vec<u32>),
-    /// A reachable byte sequence (tokenized); requires verification, not unique.
-    SuggestedSequence(Vec<u32>),
     /// No certified restriction at this slot: use the conventional path.
     Unrestricted,
 }

@@ -318,20 +318,6 @@ impl<V: SemanticVM> SearchController<V> {
         }
     }
 
-    /// Single certified forced step, or `None` when any gate is closed or the
-    /// current slot is not a certified singleton. Counts as one observed step
-    /// when observation is enabled (exactly like the logits entry points).
-    pub fn try_forced_step(&mut self, trie: &TokenTrie) -> Option<StepDecision> {
-        if !self.forced_skip_allowed() {
-            return None;
-        }
-        self.observe_current(trie);
-        match self.plan_semantic_decision(trie) {
-            SemanticDecision::ForcedToken(k) => Some(self.accept_forced(k, trie)),
-            _ => None,
-        }
-    }
-
     /// Plan a certified forced burst on a clone of this controller (Relay §2
     /// paso 4): repeatedly accept forced tokens on the probe until a
     /// non-forced slot, the step/burst budget, or a forced EOS. The real
@@ -651,44 +637,6 @@ impl<V: SemanticVM> SearchController<V> {
             frontier_symbols: 0,
         };
         self.decide_from_candidates(candidates, telemetry, trie)
-    }
-
-    /// Zero-Draft-Model Semantic Speculative Burst Drafter!
-    /// Recursively chains `vm.draft_semantic_hint()` + `trie.greedy_encode()` on a cloned VM
-    /// to propose up to `max_tokens` 100%-semantically-valid tokens in ~15 us for ONE parallel
-    /// verification pass on Apple M4 GPU (100% lossless exact equivalence!).
-    pub fn draft_semantic_burst(&self, trie: &TokenTrie, max_tokens: usize) -> Vec<u32> {
-        let mut probe = self.vm.clone();
-        let mut out = Vec::with_capacity(max_tokens);
-        while out.len() < max_tokens {
-            if probe.is_complete() {
-                break;
-            }
-            let Some(hint) = probe.draft_semantic_hint() else {
-                break;
-            };
-            let toks = trie.greedy_encode(hint.as_bytes(), max_tokens - out.len());
-            if toks.is_empty() {
-                break;
-            }
-            let mut progressed = false;
-            for tid in toks {
-                let b = trie.token_bytes(tid);
-                if !b.is_empty() && probe.advance_bytes(b).is_ok() {
-                    out.push(tid);
-                    progressed = true;
-                    if out.len() >= max_tokens {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            if !progressed {
-                break;
-            }
-        }
-        out
     }
 
     fn decide_from_candidates(

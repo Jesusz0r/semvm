@@ -405,46 +405,7 @@ return concat(user.name, ":" + tag);"#;
         assert!(matches!(ctrl.step_logits(&l3, &trie), StepDecision::Finish { backtracks: 1, .. }));
     }
 
-    #[test]
-    fn zero_draft_model_semantic_burst_chains_forced_path() {
-        let spec = r#"
-            NEWTYPE Currency Str
-            STRUCT Billing currency:Currency
-            STRUCT Org billing:Billing
-            STRUCT User org:Org
-            VAR user User
-            GOAL Currency
-        "#;
-        let vocab: Vec<&[u8]> = vec![
-            b"<eos>",     // 0
-            b"return ",   // 1
-            b"user",      // 2
-            b".",         // 3
-            b"org",       // 4
-            b"billing",   // 5
-            b"currency",  // 6
-            b";",         // 7
-        ];
-        let pairs: Vec<(&[u8], u32)> = vocab
-            .iter()
-            .enumerate()
-            .map(|(i, &b)| (b, i as u32))
-            .collect();
-        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
-        let schema = parse_schema_spec(spec).unwrap();
-        let mut vm = TypedPipeVM::new(schema);
-        vm.advance_bytes(b"return user").unwrap();
 
-        let ctrl = SearchController::new(vm, vocab.len(), SearchConfig::default());
-        let burst = ctrl.draft_semantic_burst(&trie, 8);
-        let decoded: String = burst
-            .iter()
-            .map(|&id| std::str::from_utf8(trie.token_bytes(id)).unwrap())
-            .collect();
-        // Should chain the ENTIRE forced path `.org.billing.currency;` with ZERO GPU calls!
-        assert_eq!(decoded, ".org.billing.currency;");
-        assert_eq!(burst.len(), 7);
-    }
 
     #[test]
     fn sql_vm_enforces_tables_aliases_and_numeric_aggregates() {
@@ -1178,7 +1139,6 @@ return concat(user.name, ":" + tag);"#;
         vm.advance_bytes(b"return user.or").unwrap();
         let mut ctrl = SearchController::new(vm, vocab.len(), cfg);
         assert!(ctrl.plan_forced_burst(&trie, 8).is_none(), "friction gate must block bursts");
-        assert!(ctrl.try_forced_step(&trie).is_none(), "friction gate must block single steps");
     }
 
     #[test]
