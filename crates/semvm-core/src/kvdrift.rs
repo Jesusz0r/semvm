@@ -29,6 +29,22 @@
 //! have `U = +inf` and are never omitted; same visible-keys/same-space
 //! hypotheses; this bounds output error, not the next-token decision.
 //!
+//! Contract: a `PageDriftMeta` snapshots ONE exact key set for ONE query
+//! stream (one layer/head). The bound is valid only while that key set is
+//! unchanged and the bound's `alpha` equals the refresh `alpha`.
+//! Appending keys (the partial last page), rewinding or reusing KV slots
+//! (speculative rollback, sliding-window eviction), or switching streams
+//! requires rebuilding metadata via `page_drift_metadata`; a rebuilt page
+//! is unrefreshed, hence attended, hence refreshed — the safe path is the
+//! default path. Dynamic state is private because external mutation of
+//! the cache (or a negative Lipschitz norm) would silently void the
+//! certificate. Likewise `z_attended` passed to `select_pages_to_attend`
+//! must be <= the true attended mass in the same shift: passing a larger
+//! value (e.g. total mass) makes the greedy omission optimistic and the
+//! epsilon certificate void; the kernel recipe is two-pass — select,
+//! compute the true attended mass, verify the bound, add pages back if
+//! violated.
+//!
 //! Existence gate: on a synthetic decode-like query sequence (slow drift
 //! + occasional regime jump), average certified prune at eps=0.05 must
 //! capture >= 50% of the ORACLE prune on the same trace (exact page-max
@@ -42,25 +58,51 @@
 //! decode layout owned by the parallel agent.
 
 /// Per-page drift state: norms for the Lipschitz correction plus the
-/// cached exact page maximum at the reference query.
+/// cached exact page maximum at the reference query. All fields are
+/// private: the certificate depends on their joint consistency, so the
+/// only mutation path is `refresh_page` (see module contract).
 #[derive(Debug, Clone)]
 pub struct PageDriftMeta {
-    pub d: usize,
-    pub max_key_norm: f64,
-    pub max_value_norm: f64,
-    pub n_visible: usize,
+    d: usize,
+    max_key_norm: f64,
+    max_value_norm: f64,
+    n_visible: usize,
     /// Exact `max_i alpha * (q_ref . k_i)` at refresh; `None` until the
     /// page has been attended once with a valid query.
-    pub cached_max: Option<f64>,
+    cached_max: Option<f64>,
     /// Reference query at refresh (empty until first refresh).
-    pub q_ref: Vec<f64>,
+    q_ref: Vec<f64>,
+    /// Alpha used at refresh; bounds at any other alpha fail closed.
+    refresh_alpha: f64,
+}
+
+impl PageDriftMeta {
+    pub fn d(&self) -> usize {
+        self.d
+    }
+    pub fn n_visible(&self) -> usize {
+        self.n_visible
+    }
+    pub fn max_value_norm(&self) -> f64 {
+        self.max_value_norm
+    }
+    pub fn max_key_norm(&self) -> f64 {
+        self.max_key_norm
+    }
+    pub fn cached_max(&self) -> Option<f64> {
+        self.cached_max
+    }
 }
 
 /// Build metadata from flat row-major keys `[n][d]` and values `[n][dv]`
 /// containing only the keys visible to the current query (causal prefix).
-/// Returns `None` on empty input or shape mismatch.
+/// Returns `None` on empty input, shape mismatch, or any non-finite
+/// key/value (fail closed at build instead of poisoning every bound).
 pub fn page_drift_metadata(keys: &[f64], vals: &[f64], d: usize, dv: usize) -> Option<PageDriftMeta> {
     if d == 0 || dv == 0 || keys.is_empty() || keys.len() % d != 0 || vals.len() != (keys.len() / d) * dv {
+        return None;
+    }
+    if keys.iter().any(|x| !x.is_finite()) || vals.iter().any(|x| !x.is_finite()) {
         return None;
     }
     let n = keys.len() / d;
@@ -85,14 +127,19 @@ pub fn page_drift_metadata(keys: &[f64], vals: &[f64], d: usize, dv: usize) -> O
         n_visible: n,
         cached_max: None,
         q_ref: Vec::new(),
+        refresh_alpha: 0.0,
     })
 }
 
 /// Refresh the cached exact page maximum at query `q` (what attending the
-/// page gives for free in the kernel). Returns `false` without mutating
-/// state on shape mismatch or non-finite inputs.
+/// page gives for free in the kernel). `keys` must be the exact key set
+/// the metadata was built over (same count): a different count means the
+/// page content changed (append/rewind/reuse) and the caller must rebuild
+/// metadata instead — refreshing over changed content would silently
+/// redefine the snapshot. Returns `false` without mutating state on any
+/// mismatch or non-finite input.
 pub fn refresh_page(meta: &mut PageDriftMeta, keys: &[f64], q: &[f64], alpha: f64) -> bool {
-    if !alpha.is_finite() || alpha <= 0.0 || q.len() != meta.d || keys.is_empty() || keys.len() % meta.d != 0 {
+    if !alpha.is_finite() || alpha <= 0.0 || q.len() != meta.d || keys.len() != meta.n_visible * meta.d {
         return false;
     }
     if q.iter().any(|x| !x.is_finite()) || keys.iter().any(|x| !x.is_finite()) {
@@ -109,22 +156,25 @@ pub fn refresh_page(meta: &mut PageDriftMeta, keys: &[f64], q: &[f64], alpha: f6
     meta.cached_max = Some(best);
     meta.q_ref.clear();
     meta.q_ref.extend_from_slice(q);
+    meta.refresh_alpha = alpha;
     true
 }
 
 /// Drift upper bound on every score in the page:
 /// `U = S_p + alpha * ||q - q_ref|| * max_i ||k_i||`.
-/// Fail-closed: unrefreshed page, non-positive/non-finite `alpha`,
-/// dimension mismatch, or non-finite inputs yield `+inf`.
+/// Fail-closed: unrefreshed page, `alpha` different from the refresh
+/// alpha (the cached maximum is in refresh-alpha units), non-positive/
+/// non-finite `alpha`, dimension mismatch, or non-finite inputs yield
+/// `+inf`.
 pub fn page_drift_upper_bound(meta: &PageDriftMeta, q: &[f64], alpha: f64) -> f64 {
-    if !alpha.is_finite() || alpha <= 0.0 {
+    if !alpha.is_finite() || alpha <= 0.0 || alpha != meta.refresh_alpha {
         return f64::INFINITY;
     }
     let (cached, q_ref) = match (meta.cached_max, &meta.q_ref) {
         (Some(c), r) if !r.is_empty() => (c, r),
         _ => return f64::INFINITY,
     };
-    if q.len() != q_ref.len() || !cached.is_finite() || !meta.max_key_norm.is_finite() {
+    if q.len() != q_ref.len() || !cached.is_finite() || !meta.max_key_norm.is_finite() || meta.max_key_norm < 0.0 {
         return f64::INFINITY;
     }
     if q.iter().any(|x| !x.is_finite()) || q_ref.iter().any(|x| !x.is_finite()) {
@@ -196,6 +246,12 @@ pub fn output_error_bound(z_attended: f64, log_r: f64, m_omitted: f64, y_attende
 /// stays `<= epsilon`. Unrefreshed/`+inf` pages are never omitted; with
 /// `epsilon == 0` nothing with positive mass is omitted. Returns masks
 /// aligned with `metas` (`true` = attend).
+///
+/// `z_attended` MUST be <= the true attended mass (same shift), or the
+/// epsilon certificate is void — see the module contract for the
+/// two-pass kernel recipe. Complexity is O(pages^2) bound evaluations
+/// (trial vectors are cloned per candidate); adequate for core
+/// measurement, a kernel implementation needs incremental logsumexp.
 pub fn select_pages_to_attend(
     metas: &[PageDriftMeta],
     q: &[f64],
@@ -303,6 +359,80 @@ mod tests {
         assert_eq!(page_drift_upper_bound(&meta, &q, -1.0), f64::INFINITY);
         assert_eq!(page_drift_upper_bound(&meta, &q[..3], 1.0), f64::INFINITY);
         assert!(page_drift_metadata(&[], &[], d, dv).is_none());
+    }
+
+    #[test]
+    fn alpha_mismatch_fails_closed() {
+        // The cached maximum is in refresh-alpha units; bounding at a
+        // different alpha must not silently reuse it.
+        let (d, dv, n) = (4usize, 2usize, 3usize);
+        let keys: Vec<f64> = (0..n * d).map(|i| i as f64 * 0.25).collect();
+        let vals = vec![0.1f64; n * dv];
+        let mut meta = page_drift_metadata(&keys, &vals, d, dv).unwrap();
+        let q = vec![1.0f64; d];
+        assert!(refresh_page(&mut meta, &keys, &q, 0.125));
+        assert!(page_drift_upper_bound(&meta, &q, 0.125).is_finite());
+        assert_eq!(page_drift_upper_bound(&meta, &q, 0.25), f64::INFINITY);
+        assert_eq!(page_drift_upper_bound(&meta, &q, 0.5), f64::INFINITY);
+    }
+
+    #[test]
+    fn refresh_rejects_changed_key_count() {
+        // Appending a key (partial last page) changes the snapshot: refresh
+        // over a different count must fail without mutating state; the
+        // caller path is rebuild metadata (unrefreshed => attended).
+        let (d, dv, n) = (4usize, 2usize, 3usize);
+        let keys: Vec<f64> = (0..n * d).map(|i| i as f64 * 0.25 - 1.0).collect();
+        let vals = vec![0.1f64; n * dv];
+        let mut meta = page_drift_metadata(&keys, &vals, d, dv).unwrap();
+        let q = vec![1.0f64; d];
+        assert!(!refresh_page(&mut meta, &keys[..2 * d], &q, 1.0));
+        assert_eq!(meta.cached_max(), None);
+        assert!(refresh_page(&mut meta, &keys, &q, 1.0));
+        let before = page_drift_upper_bound(&meta, &q, 1.0);
+        let mut appended = keys.clone();
+        appended.extend_from_slice(&vec![9.0; d]);
+        assert!(!refresh_page(&mut meta, &appended, &q, 1.0));
+        assert_eq!(page_drift_upper_bound(&meta, &q, 1.0), before);
+        assert_eq!(meta.n_visible(), n);
+    }
+
+    #[test]
+    fn epsilon_zero_attends_all_refreshed_pages() {
+        let (d, dv, n) = (4usize, 2usize, 2usize);
+        let keys: Vec<f64> = (0..n * d).map(|i| i as f64 * 0.5).collect();
+        let vals = vec![0.1f64; n * dv];
+        let q = vec![1.0f64; d];
+        let mut metas: Vec<PageDriftMeta> = (0..3)
+            .map(|p| {
+                let mut m = page_drift_metadata(&keys, &vals, d, dv).unwrap();
+                let shifted: Vec<f64> = keys.iter().map(|x| x + p as f64).collect();
+                let mut m2 = page_drift_metadata(&shifted, &vals, d, dv).unwrap();
+                assert!(refresh_page(&mut m2, &shifted, &q, 1.0));
+                std::mem::swap(&mut m, &mut m2);
+                m
+            })
+            .collect();
+        for m in metas.iter_mut() {
+            assert!(m.cached_max().is_some());
+        }
+        let mask = select_pages_to_attend(&metas, &q, 1.0, 10.0, 1.0, 0.0);
+        assert_eq!(mask, vec![true; 3]);
+        // Alpha mismatch inside selection: every page fails closed.
+        let mask = select_pages_to_attend(&metas, &q, 2.0, 10.0, 1.0, 100.0);
+        assert_eq!(mask, vec![true; 3]);
+    }
+
+    #[test]
+    fn metadata_rejects_nonfinite() {
+        let (d, dv) = (4usize, 2usize);
+        let mut keys = vec![0.5f64; 2 * d];
+        keys[3] = f64::NAN;
+        assert!(page_drift_metadata(&keys, &vec![0.1; 2 * dv], d, dv).is_none());
+        let keys = vec![0.5f64; 2 * d];
+        let mut vals = vec![0.1f64; 2 * dv];
+        vals[1] = f64::INFINITY;
+        assert!(page_drift_metadata(&keys, &vals, d, dv).is_none());
     }
 }
 
