@@ -340,3 +340,140 @@ mod tests {
         assert!((u - s).abs() < 1e-12);
     }
 }
+
+#[cfg(test)]
+mod kv_measurement_tests {
+    use super::*;
+
+    // Deterministic mini-RNG (xorshift64*) + Box-Muller gaussians.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> f64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64) / (1u64 << 53) as f64
+        }
+        fn gauss(&mut self) -> f64 {
+            let u1 = self.next().max(1e-12);
+            let u2 = self.next();
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        }
+        fn vec(&mut self, d: usize, sd: f64) -> Vec<f64> {
+            (0..d).map(|_| self.gauss() * sd).collect()
+        }
+    }
+
+    fn norm(v: &[f64]) -> f64 {
+        v.iter().map(|x| x * x).sum::<f64>().sqrt()
+    }
+
+    /// Measurement (T5.2, offline first per Relay order): prune fraction vs
+    /// epsilon on a synthetic-but-realistic KV trace — keys clustered in
+    /// drifting pages (real KV is strongly clustered by position/semantics),
+    /// queries drawn near random page centers. NOT a real engine trace:
+    /// extracting one needs the contested native KV readback; this pins the
+    /// selection math quality (bound validity + achievable prune) so the
+    /// native wiring decision has numbers. Asserts realized error <= bound
+    /// with the exact attended mass on every (query, epsilon) pair.
+    #[test]
+    fn kv_prune_fraction_vs_epsilon_on_clustered_trace() {
+        let (d, dv, seq) = (64usize, 64usize, 2048usize);
+        let alpha = 1.0 / (d as f64).sqrt();
+        let mut rng = Rng(0x5EED_1234_5678_9ABC);
+        // Page centers: random walk projected to radius 8 (stable key norms).
+        let npages = seq / 16;
+        let mut centers: Vec<Vec<f64>> = Vec::with_capacity(npages);
+        let mut cur = rng.vec(d, 1.0);
+        for _ in 0..npages {
+            for x in cur.iter_mut() {
+                *x += rng.gauss() * 0.9;
+            }
+            let n = norm(&cur).max(1e-9);
+            centers.push(cur.iter().map(|x| x / n * 8.0).collect());
+        }
+        let mut keys = vec![0f64; seq * d];
+        let mut vals = vec![0f64; seq * dv];
+        for i in 0..seq {
+            let c = &centers[(i / 16).min(npages - 1)];
+            for j in 0..d {
+                keys[i * d + j] = c[j] + rng.gauss() * 0.45;
+            }
+            for j in 0..dv {
+                vals[i * dv + j] = rng.gauss() * 0.3;
+            }
+        }
+        let queries: Vec<Vec<f64>> = (0..48)
+            .map(|_| {
+                let c = &centers[(rng.next() * npages as f64) as usize % npages];
+                let mut q: Vec<f64> = c.iter().zip(rng.vec(d, 1.2)).map(|(a, b)| a + b).collect();
+                let n = norm(&q).max(1e-9);
+                for x in q.iter_mut() {
+                    *x = *x / n * 8.0;
+                }
+                q
+            })
+            .collect();
+
+        for &page in &[16usize, 64usize] {
+            let metas: Vec<KvPageMeta> = (0..seq / page)
+                .map(|p| kv_page_metadata(&keys[p * page * d..(p + 1) * page * d], &vals[p * page * dv..(p + 1) * page * dv], d, dv).unwrap())
+                .collect();
+            let counts: Vec<usize> = vec![page; metas.len()];
+            for &eps in &[0.0f64, 1e-3, 1e-2, 0.05, 0.15, 0.4] {
+                let (mut prune_sum, mut err_sum) = (0f64, 0f64);
+                for q in &queries {
+                    let scores: Vec<f64> = (0..seq)
+                        .map(|i| alpha * keys[i * d..(i + 1) * d].iter().zip(q.iter()).map(|(a, b)| a * b).sum::<f64>())
+                        .collect();
+                    let gmax = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let w: Vec<f64> = scores.iter().map(|s| (s - gmax).exp()).collect();
+                    let z_all = w.iter().sum::<f64>() * gmax.exp();
+                    let y_full: Vec<f64> = (0..dv)
+                        .map(|j| vals.iter().skip(j).step_by(dv).zip(w.iter()).map(|(v, x)| v * x).sum::<f64>() / w.iter().sum::<f64>())
+                        .collect();
+                    let attend = kv_select_pages_to_attend(&metas, q, alpha, z_all, norm(&y_full), eps);
+                    let mut w_att: Vec<f64> = Vec::with_capacity(seq);
+                    let mut kept = 0usize;
+                    for p in 0..metas.len() {
+                        for i in p * page..(p + 1) * page {
+                            w_att.push(if attend[p] { w[i] } else { 0.0 });
+                            if attend[p] {
+                                kept += 1;
+                            }
+                        }
+                    }
+                    let z_att = w_att.iter().sum::<f64>() * gmax.exp();
+                    let z_att_w: f64 = w_att.iter().sum();
+                    let y_pruned: Vec<f64> = (0..dv)
+                        .map(|j| vals.iter().skip(j).step_by(dv).zip(w_att.iter()).map(|(v, x)| v * x).sum::<f64>() / z_att_w)
+                        .collect();
+                    // Exact bound with the true attended mass.
+                    let uppers: Vec<f64> = metas.iter().map(|m| kv_page_score_upper_bound(m, q, alpha)).collect();
+                    let omit_up: Vec<f64> = uppers.iter().zip(attend.iter()).filter(|(_, a)| !**a).map(|(u, _)| *u).collect();
+                    let omit_cnt: Vec<usize> = counts.iter().zip(attend.iter()).filter(|(_, a)| !**a).map(|(c, _)| *c).collect();
+                    let m_omit = (0..metas.len())
+                        .filter(|&p| !attend[p])
+                        .flat_map(|p| (p * page..(p + 1) * page).map(|i| norm(&vals[i * dv..(i + 1) * dv])))
+                        .fold(0f64, f64::max);
+                    let log_r = kv_omitted_log_mass(&omit_up, &omit_cnt);
+                    let bound = kv_output_error_bound(z_att, log_r, m_omit, norm(&y_pruned));
+                    let err = y_full.iter().zip(y_pruned.iter()).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
+                    assert!(
+                        err <= bound * (1.0 + 1e-6) + 1e-12,
+                        "bound violated: err={err} bound={bound} eps={eps} page={page}"
+                    );
+                    prune_sum += 1.0 - kept as f64 / seq as f64;
+                    err_sum += err;
+                }
+                let nq = queries.len() as f64;
+                eprintln!("KV-PRUNE page={page} eps={eps} prune={:.3} avg_err={:.5}", prune_sum / nq, err_sum / nq);
+                if eps == 0.0 {
+                    assert_eq!(prune_sum, 0.0, "epsilon=0 must attend everything");
+                }
+            }
+        }
+    }
+}
