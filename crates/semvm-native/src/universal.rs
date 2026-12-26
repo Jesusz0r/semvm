@@ -6382,6 +6382,10 @@ impl UniversalEngine {
         if self.has_recurrent_layers() {
             cfg.max_backtracks = 0;
         }
+        // Relay T1.2: opt-in observation via env (measurement only, no output change).
+        if std::env::var_os("SEMVM_OBSERVE_SEMANTIC").is_some_and(|v| v == "1") {
+            cfg.observe_semantic_decisions = true;
+        }
 
         let mut ctrl = SearchController::new(vm, self.spec.vocab_size, cfg);
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
@@ -6493,6 +6497,9 @@ impl UniversalEngine {
         let mut cfg = SearchConfig::default();
         if self.has_recurrent_layers() {
             cfg.max_backtracks = 0;
+        }
+        if std::env::var_os("SEMVM_OBSERVE_SEMANTIC").is_some_and(|v| v == "1") {
+            cfg.observe_semantic_decisions = true;
         }
         let mut ctrl = SearchController::new(vm, self.spec.vocab_size, cfg);
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);

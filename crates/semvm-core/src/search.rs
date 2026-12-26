@@ -13,7 +13,7 @@
 
 use crate::effects::{DefCache, VerifyRecord};
 use crate::trie::{TokenMask, TokenTrie};
-use crate::vm::{MaskConfig, MaskEngine, MaskTelemetry, SemanticVM};
+use crate::vm::{MaskConfig, MaskEngine, MaskTelemetry, SemanticDecision, SemanticVM};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SearchConfig {
@@ -33,6 +33,10 @@ pub struct SearchConfig {
     pub max_checkpoints: usize,
     pub max_steps: usize,
     pub mask_config: MaskConfig,
+    /// Relay T1.2: when true, each step additionally classifies the current
+    /// slot on a scratch mask (exact slots only) and counts would-be forced
+    /// steps. Measurement only: decisions are never changed by observing.
+    pub observe_semantic_decisions: bool,
 }
 
 impl Default for SearchConfig {
@@ -47,6 +51,7 @@ impl Default for SearchConfig {
             max_checkpoints: 16,
             max_steps: 256,
             mask_config: MaskConfig::default(),
+            observe_semantic_decisions: false,
         }
     }
 }
@@ -117,6 +122,13 @@ pub struct SearchStats {
     pub mask_total_len: usize,
     pub mask_max_len: usize,
     pub exact_slot_steps: usize,
+    // Relay T1.2 observation counters (only move when
+    // `SearchConfig.observe_semantic_decisions` is enabled).
+    pub obs_steps: usize,
+    pub obs_forced_steps: usize,
+    pub obs_impossible_steps: usize,
+    pub obs_forced_current_streak: usize,
+    pub obs_forced_max_streak: usize,
 }
 
 pub struct SearchController<V: SemanticVM> {
@@ -124,6 +136,9 @@ pub struct SearchController<V: SemanticVM> {
     pub config: SearchConfig,
     mask_engine: MaskEngine,
     mask: TokenMask,
+    /// Scratch mask for observation/planning; never aliases `mask` so
+    /// observing cannot perturb the operative decision mask.
+    obs_mask: TokenMask,
     emitted_tokens: Vec<u32>,
     checkpoints: Vec<Checkpoint<V>>,
     cumulative_base_logprob: f32,
@@ -144,6 +159,7 @@ impl<V: SemanticVM> SearchController<V> {
             config,
             mask_engine,
             mask: TokenMask::new(vocab_size),
+            obs_mask: TokenMask::new(vocab_size),
             emitted_tokens: Vec::with_capacity(config.max_steps),
             checkpoints: Vec::with_capacity(config.max_checkpoints),
             cumulative_base_logprob: 0.0,
@@ -173,6 +189,50 @@ impl<V: SemanticVM> SearchController<V> {
         }
     }
 
+    /// Relay §2 planner (v1 certification rule, shared by T1.2 observation
+    /// and T1.3 head-skipping): a slot is certified only when the VM itself
+    /// declares its frontier exhaustive via `is_exact_sparse_slot()`. The
+    /// Tier-2 mask is then computed on the scratch `obs_mask` (the operative
+    /// mask and VM state are untouched) and classified as a complete set.
+    /// Tier2 == slow-oracle equality on such slots is pinned by T1.1 tests
+    /// for TypedPipeVM/SqlVM representative cursors; slots the VM does not
+    /// declare exact (e.g. TypedPipe `AfterValue`, SqlVM `WhereRhs`) always
+    /// classify as `Unrestricted` here.
+    pub fn plan_semantic_decision(&mut self, trie: &TokenTrie) -> SemanticDecision {
+        if !self.vm.is_exact_sparse_slot() {
+            return SemanticDecision::Unrestricted;
+        }
+        let _ = self
+            .mask_engine
+            .compute_tier2_mask(&self.vm, trie, &mut self.obs_mask);
+        SemanticDecision::from_exact_set(self.obs_mask.allowed_ids())
+    }
+
+    /// T1.2: when observation is enabled, classify the current slot and update
+    /// forced-streak counters. Never mutates the VM or the operative mask.
+    fn observe_current(&mut self, trie: &TokenTrie) {
+        if !self.config.observe_semantic_decisions {
+            return;
+        }
+        self.stats.obs_steps += 1;
+        match self.plan_semantic_decision(trie) {
+            SemanticDecision::ForcedToken(_) => {
+                self.stats.obs_forced_steps += 1;
+                self.stats.obs_forced_current_streak += 1;
+                if self.stats.obs_forced_current_streak > self.stats.obs_forced_max_streak {
+                    self.stats.obs_forced_max_streak = self.stats.obs_forced_current_streak;
+                }
+            }
+            SemanticDecision::Impossible => {
+                self.stats.obs_impossible_steps += 1;
+                self.stats.obs_forced_current_streak = 0;
+            }
+            _ => {
+                self.stats.obs_forced_current_streak = 0;
+            }
+        }
+    }
+
     pub fn verify_candidate_cached<F>(&mut self, canonical_def: &str, check: F) -> VerifyRecord
     where
         F: FnOnce() -> Result<(), String>,
@@ -191,6 +251,7 @@ impl<V: SemanticVM> SearchController<V> {
                 reason: "max_steps reached before valid program completion".into(),
             };
         }
+        self.observe_current(trie);
 
         let inv_temp = if self.config.temperature > 1e-5 {
             1.0 / self.config.temperature
@@ -279,6 +340,7 @@ impl<V: SemanticVM> SearchController<V> {
                 reason: "max_steps reached before valid program completion".into(),
             });
         }
+        self.observe_current(trie);
 
         let n = top_ids.len().min(top_scaled_logits.len());
         let mut top_k: Vec<(u32, f32)> = Vec::with_capacity(n);
@@ -366,6 +428,7 @@ impl<V: SemanticVM> SearchController<V> {
                 reason: "max_steps reached before valid program completion".into(),
             };
         }
+        self.observe_current(trie);
         let allowed = self.mask.allowed_ids();
         let n = allowed.len().min(raw_sparse_logits.len());
         if n == 0 {

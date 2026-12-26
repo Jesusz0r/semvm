@@ -1001,6 +1001,82 @@ return concat(user.name, ":" + tag);"#;
     }
 
     #[test]
+    fn relay_t1_observe_mode_counts_forced_streaks_without_skipping_heads() {
+        // T1.2 (Relay §2 paso 3): observation counts would-be forced steps
+        // (VM-declared exact slot + Tier2 singleton from a scratch mask)
+        // WITHOUT changing the decision path. Certification rule (v1, shared
+        // with T1.3): only slots where `vm.is_exact_sparse_slot()` holds.
+        let vocab: Vec<&[u8]> = vec![
+            b"<eos>", // 0
+            b"return", b" ", b"user", b" user", b"user.", b"order", b"or", b"g.",
+            b"name", b"name;", b"age", b"age;", b";", b".", // 1..=14
+        ];
+        let pairs: Vec<(&[u8], u32)> =
+            vocab.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+        let schema = parse_schema_spec(sample_schema_spec()).unwrap();
+        let uniform = vec![0.0f32; vocab.len()];
+
+        // Disabled by default: no observation counters move.
+        let mut vm = TypedPipeVM::new(schema.clone());
+        vm.advance_bytes(b"return user.or").unwrap();
+        let mut ctrl = SearchController::new(vm, vocab.len(), SearchConfig::default());
+        assert!(matches!(ctrl.step_logits(&uniform, &trie), StepDecision::Emit { token_id: 8, .. }));
+        assert_eq!(ctrl.stats.obs_steps, 0);
+        assert_eq!(ctrl.stats.obs_forced_steps, 0);
+
+        // Enabled: partial field `or` -> forced `g.` (AfterDot exact slot).
+        let mut cfg = SearchConfig::default();
+        cfg.observe_semantic_decisions = true;
+        let mut vm = TypedPipeVM::new(schema.clone());
+        vm.advance_bytes(b"return user.or").unwrap();
+        let mut ctrl = SearchController::new(vm, vocab.len(), cfg);
+        assert!(matches!(ctrl.step_logits(&uniform, &trie), StepDecision::Emit { token_id: 8, .. }));
+        assert_eq!(ctrl.stats.obs_steps, 1);
+        assert_eq!(ctrl.stats.obs_forced_steps, 1);
+        assert_eq!(ctrl.stats.obs_forced_current_streak, 1);
+        assert_eq!(ctrl.stats.obs_forced_max_streak, 1);
+
+        // Done in this vocab is {EOS, space}: exact but NOT forced -> streak resets.
+        ctrl.vm.advance_bytes(b"name;").unwrap();
+        assert!(ctrl.vm.is_complete());
+        assert!(matches!(
+            ctrl.step_logits(&uniform, &trie),
+            StepDecision::Finish { eos_token_id: 0, .. }
+        ));
+        assert_eq!(ctrl.stats.obs_steps, 2);
+        assert_eq!(ctrl.stats.obs_forced_steps, 1, "Done with EOS+space must not count as forced");
+        assert_eq!(ctrl.stats.obs_forced_current_streak, 0);
+        assert_eq!(ctrl.stats.obs_forced_max_streak, 1);
+
+        // Done in a vocab WITHOUT whitespace tokens: EOS alone is forced.
+        let vocab_f: Vec<&[u8]> = vec![b"<eos>", b"return", b"user.", b"name", b"name;", b";", b"."];
+        let pairs_f: Vec<(&[u8], u32)> =
+            vocab_f.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie_f = TokenTrie::build(vocab_f.len(), 0, &pairs_f);
+        let uniform_f = vec![0.0f32; vocab_f.len()];
+        let mut vm_f = TypedPipeVM::new(schema.clone());
+        vm_f.advance_bytes(b"return user.name;").unwrap();
+        let mut ctrl_f = SearchController::new(vm_f, vocab_f.len(), cfg);
+        assert!(matches!(
+            ctrl_f.step_logits(&uniform_f, &trie_f),
+            StepDecision::Finish { eos_token_id: 0, .. }
+        ));
+        assert_eq!(ctrl_f.stats.obs_forced_steps, 1, "EOS-only Done must count as forced");
+        assert_eq!(ctrl_f.stats.obs_forced_max_streak, 1);
+
+        // Non-exact slot (statement start): observed but never forced.
+        let vm = TypedPipeVM::new(schema);
+        let mut ctrl = SearchController::new(vm, vocab.len(), cfg);
+        let mut peaked = vec![-10.0f32; vocab.len()];
+        peaked[1] = 10.0; // "return" is the only sane start; still not an exact slot
+        let _ = ctrl.step_logits(&peaked, &trie);
+        assert_eq!(ctrl.stats.obs_steps, 1);
+        assert_eq!(ctrl.stats.obs_forced_steps, 0);
+        assert_eq!(ctrl.stats.obs_forced_current_streak, 0);
+    }
+
+    #[test]
     fn blood_effects_capabilities_refinements_and_def_cache() {
         use crate::effects::{CapabilityPolicy, DefCache, EffectSet, ParamRefinement, ToolInvariant};
         use crate::tool_vm::{ParamType, ToolCallVM, ToolParam, ToolSpec};

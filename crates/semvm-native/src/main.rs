@@ -380,7 +380,7 @@ fn cmd_sql(args: &[String]) -> Result<(), String> {
     let rows = db.query_rows(&sql)?;
     println!("ROWS ({}): {:?}", rows.len(), rows);
     eprintln!(
-        "[semvm-native sql] time={:.1}ms | fwd={} | burst={} | backtracks={} | complete={} | head={} (sparse={} full={}) | tier2_masks={} exact_slots={}",
+        "[semvm-native sql] time={:.1}ms | fwd={} | burst={} | backtracks={} | complete={} | head={} (sparse={} full={}) | tier2_masks={} exact_slots={} | obs_forced={}/{} streak={}",
         st.elapsed_ms,
         st.forward_calls,
         st.burst_tokens,
@@ -390,7 +390,10 @@ fn cmd_sql(args: &[String]) -> Result<(), String> {
         st.sparse_head_calls,
         st.full_head_calls,
         st.search_stats.tier2_mask_steps,
-        st.search_stats.exact_slot_steps
+        st.search_stats.exact_slot_steps,
+        st.search_stats.obs_forced_steps,
+        st.search_stats.obs_steps,
+        st.search_stats.obs_forced_max_streak
     );
     Ok(())
 }
