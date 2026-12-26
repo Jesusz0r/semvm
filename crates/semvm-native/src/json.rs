@@ -119,6 +119,7 @@ impl Json {
         let mut p = Parser {
             b: input.as_bytes(),
             pos: 0,
+            depth: 0,
         };
         let v = p.parse_value()?;
         p.skip_ws();
@@ -203,9 +204,15 @@ impl Json {
     }
 }
 
+/// Maximum container nesting accepted by the parser (serde_json's
+/// 128-style guard): hostile/corrupt inputs like `[[[[...` must error,
+/// not overflow the stack via recursive parse_value/Json drop.
+const MAX_DEPTH: usize = 128;
+
 struct Parser<'a> {
     b: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -408,11 +415,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<Json, String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err("JSON nesting too deep".into());
+        }
         self.pos += 1;
         let mut out = Vec::new();
         self.skip_ws();
         if self.pos < self.b.len() && self.b[self.pos] == b']' {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Json::Arr(out));
         }
         loop {
@@ -425,6 +437,7 @@ impl<'a> Parser<'a> {
                 b',' => self.pos += 1,
                 b']' => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Arr(out));
                 }
                 c => return Err(format!("expected ',' or ']', got '{}'", c as char)),
@@ -433,11 +446,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<Json, String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err("JSON nesting too deep".into());
+        }
         self.pos += 1;
         let mut map = OrderedMap::new();
         self.skip_ws();
         if self.pos < self.b.len() && self.b[self.pos] == b'}' {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Json::Obj(map));
         }
         loop {
@@ -461,10 +479,38 @@ impl<'a> Parser<'a> {
                 b',' => self.pos += 1,
                 b'}' => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Obj(map));
                 }
                 c => return Err(format!("expected ',' or '}}', got '{}'", c as char)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_nesting_errors_instead_of_stack_overflow() {
+        let mut s = "[".repeat(100_000);
+        s.push_str(&"]".repeat(100_000));
+        let e = Json::parse(&s).unwrap_err();
+        assert!(e.contains("too deep"), "got: {e}");
+        let mut o = String::new();
+        for _ in 0..100_000 {
+            o.push_str("{\"a\":");
+        }
+        o.push('1');
+        for _ in 0..100_000 {
+            o.push('}');
+        }
+        assert!(Json::parse(&o).unwrap_err().contains("too deep"));
+        // Legitimate nesting under the cap still parses.
+        let ok = format!("{}1{}", "[".repeat(64), "]".repeat(64));
+        assert!(Json::parse(&ok).is_ok());
+        let v = Json::parse("{\"a\":[1,2.5,\"x\",true,null]}").unwrap();
+        assert_eq!(v.as_obj().unwrap().get("a").unwrap().as_arr().unwrap().len(), 5);
     }
 }

@@ -33,18 +33,34 @@ pub struct Sampler {
     rep_bitset: Vec<u64>,
 }
 
+/// NaN logits (corrupt head output, +inf-inf in spectral path, ...) must
+/// never win: rank them as -inf. `total_cmp` alone puts NaN above +inf.
+#[inline]
+fn clean_logit(v: f32) -> f32 {
+    if v.is_nan() {
+        f32::NEG_INFINITY
+    } else {
+        v
+    }
+}
+
 #[inline]
 fn cmp_cand_desc(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
-    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+    clean_logit(b.1).total_cmp(&clean_logit(a.1)).then_with(|| a.0.cmp(&b.0))
 }
 
 impl Sampler {
-    pub fn new(params: SamplingParams) -> Self {
+    pub fn new(mut params: SamplingParams) -> Self {
         let seed = if params.seed == 0 {
             0x9e3779b97f4a7c15
         } else {
             params.seed
         };
+        // A NaN/infinite temperature would poison every probability
+        // (1/NaN); degrade to greedy argmax instead.
+        if !params.temperature.is_finite() {
+            params.temperature = 0.0;
+        }
         Self {
             params,
             rng_state: seed,
@@ -65,7 +81,9 @@ impl Sampler {
 
     #[inline]
     fn mark_recent(&mut self, max_id: usize, recent: &[u32]) {
-        let words = (max_id + 64) / 64;
+        // Cap the bitset: a history token id near u32::MAX must not force
+        // a giant allocation (ids beyond the cap simply skip penalty).
+        let words = (((max_id + 64) / 64).min(1 << 20)).max(1);
         if self.rep_bitset.len() < words {
             self.rep_bitset.resize(words, 0);
         }
@@ -117,7 +135,7 @@ impl Sampler {
             let mut best_i = 0u32;
             let mut best_v = f32::NEG_INFINITY;
             for (i, &raw) in logits.iter().enumerate() {
-                let mut v = raw;
+                let mut v = clean_logit(raw);
                 if use_rep && Self::is_recent_set(&self.rep_bitset, i as u32) {
                     v = if v > 0.0 { v / rep } else { v * rep };
                 }
@@ -137,7 +155,7 @@ impl Sampler {
         //   rep_penalty -> top_k -> softmax -> min_p + renormalize -> top_p + renormalize -> sample
         let mut cands = Vec::with_capacity(logits.len());
         for (i, &raw) in logits.iter().enumerate() {
-            let mut v = raw;
+            let mut v = clean_logit(raw);
             if use_rep && Self::is_recent_set(&self.rep_bitset, i as u32) {
                 v = if v > 0.0 { v / rep } else { v * rep };
             }
@@ -220,7 +238,7 @@ impl Sampler {
         let mut probs: Vec<(u32, f32)> = Vec::with_capacity(pairs.len());
         let mut sum = 0.0f32;
         for &(id, l) in pairs.iter() {
-            let pr = ((l * inv_t) - max_l).exp();
+            let pr = ((clean_logit(l) * inv_t) - max_l).exp();
             probs.push((id, pr));
             sum += pr;
         }
@@ -286,7 +304,7 @@ impl Sampler {
             let mut best_i = 0u32;
             let mut best_v = f32::NEG_INFINITY;
             for (i, &raw) in logits.iter().enumerate() {
-                let mut v = raw;
+                let mut v = clean_logit(raw);
                 if use_rep && Self::is_recent_set(&self.rep_bitset, i as u32) {
                     v = if v > 0.0 { v / rep } else { v * rep };
                 }
@@ -302,7 +320,7 @@ impl Sampler {
         }
         let mut cands = Vec::with_capacity(logits.len());
         for (i, &raw) in logits.iter().enumerate() {
-            let mut v = raw;
+            let mut v = clean_logit(raw);
             if use_rep && Self::is_recent_set(&self.rep_bitset, i as u32) {
                 v = if v > 0.0 { v / rep } else { v * rep };
             }
@@ -424,4 +442,47 @@ where
         }
     }
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nan_logit_never_wins() {
+        let mut s = Sampler::new(SamplingParams::default());
+        for _ in 0..200 {
+            let id = s.sample_dense(&[f32::NAN, 0.0, -1.0], &[]);
+            assert_ne!(id, 0, "NaN logit at index 0 must never be sampled");
+        }
+        // Greedy with NaN present still picks the finite argmax.
+        let mut g = Sampler::new(SamplingParams {
+            temperature: 0.0,
+            ..Default::default()
+        });
+        assert_eq!(g.sample_dense(&[f32::NAN, 1.0, 0.0], &[]), 1);
+        assert_eq!(g.sample_dense(&[0.0, f32::NAN, 2.0], &[]), 2);
+    }
+
+    #[test]
+    fn nan_temperature_degrades_to_greedy() {
+        let mut s = Sampler::new(SamplingParams {
+            temperature: f32::NAN,
+            ..Default::default()
+        });
+        assert_eq!(s.params.temperature, 0.0);
+        assert_eq!(s.sample_dense(&[0.0, 3.0, 1.0], &[]), 1);
+        assert_eq!(s.sample_dense(&[0.0, 3.0, 1.0], &[]), 1);
+    }
+
+    #[test]
+    fn extreme_history_id_does_not_force_huge_bitset() {
+        let mut s = Sampler::new(SamplingParams {
+            repeat_penalty: 1.5,
+            ..Default::default()
+        });
+        let id = s.sample_dense(&[0.0, 1.0], &[u32::MAX]);
+        assert!(id <= 1);
+        assert!(s.rep_bitset.len() <= (1 << 20));
+    }
 }
