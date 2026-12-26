@@ -1,6 +1,6 @@
 //! Full Production Token Sampler (`temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `seed`).
-//! Zero external crates: uses deterministic `xorshift64*` PRNG and supports BOTH full-vocab logits
-//! AND sparse `SpectralLMHead` exact candidates (`M = 1,536` — zero full-vocab CPU copy!).
+//! Zero external crates: uses deterministic `xorshift64*` PRNG, O(1) bitset repetition penalty,
+//! exact `top_k` (`0` = full vocabulary, no artificial 256 cap!), and deterministic ID tie-breaking.
 
 #[derive(Debug, Clone)]
 pub struct SamplingParams {
@@ -30,6 +30,12 @@ impl Default for SamplingParams {
 pub struct Sampler {
     pub params: SamplingParams,
     rng_state: u64,
+    rep_bitset: Vec<u64>,
+}
+
+#[inline]
+fn cmp_cand_desc(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
+    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
 }
 
 impl Sampler {
@@ -42,6 +48,7 @@ impl Sampler {
         Self {
             params,
             rng_state: seed,
+            rep_bitset: Vec::new(),
         }
     }
 
@@ -56,48 +63,97 @@ impl Sampler {
         ((v >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
-    /// Sample from a dense logit slice `[vocab_size]`.
-    pub fn sample_dense(&mut self, logits: &[f32], history: &[u32]) -> u32 {
-        let p = &self.params;
-        let recent_start = history.len().saturating_sub(p.repeat_last_n);
-        let recent = &history[recent_start..];
+    #[inline]
+    fn mark_recent(&mut self, max_id: usize, recent: &[u32]) {
+        let words = (max_id + 64) / 64;
+        if self.rep_bitset.len() < words {
+            self.rep_bitset.resize(words, 0);
+        }
+        for &id in recent {
+            let idx = (id as usize) >> 6;
+            if idx < self.rep_bitset.len() {
+                self.rep_bitset[idx] |= 1u64 << (id & 63);
+            }
+        }
+    }
 
-        // Greedy fast-path
-        if p.temperature <= 1e-4 {
+    #[inline]
+    fn clear_recent(&mut self, recent: &[u32]) {
+        for &id in recent {
+            let idx = (id as usize) >> 6;
+            if idx < self.rep_bitset.len() {
+                self.rep_bitset[idx] = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn is_recent_set(bitset: &[u64], id: u32) -> bool {
+        let idx = (id as usize) >> 6;
+        idx < bitset.len() && ((bitset[idx] >> (id & 63)) & 1) != 0
+    }
+
+    /// Sample from a dense logit slice `[vocab_size]` with exact `top_k` (`0` = full vocab, no 256 cap)
+    /// and O(1) bitset repetition penalty (SAM-01, SAM-02).
+    pub fn sample_dense(&mut self, logits: &[f32], history: &[u32]) -> u32 {
+        if logits.is_empty() {
+            return 0;
+        }
+        let temp = self.params.temperature;
+        let rep = self.params.repeat_penalty;
+        let top_k = self.params.top_k;
+        let top_p = self.params.top_p;
+        let min_p = self.params.min_p;
+        let recent_start = history.len().saturating_sub(self.params.repeat_last_n);
+        let recent = &history[recent_start..];
+        let use_rep = rep > 1.0 && !recent.is_empty();
+
+        if use_rep {
+            self.mark_recent(logits.len(), recent);
+        }
+
+        // Greedy fast-path (O(V) with O(1) bitset lookup!)
+        if temp <= 1e-4 {
             let mut best_i = 0u32;
             let mut best_v = f32::NEG_INFINITY;
             for (i, &raw) in logits.iter().enumerate() {
                 let mut v = raw;
-                if p.repeat_penalty > 1.0 && recent.contains(&(i as u32)) {
-                    v = if v > 0.0 { v / p.repeat_penalty } else { v * p.repeat_penalty };
+                if use_rep && Self::is_recent_set(&self.rep_bitset, i as u32) {
+                    v = if v > 0.0 { v / rep } else { v * rep };
                 }
                 if v > best_v {
                     best_v = v;
                     best_i = i as u32;
                 }
             }
+            if use_rep {
+                self.clear_recent(recent);
+            }
             return best_i;
         }
 
-        // Keep top-K (capped to 256 for speed) before softmax + top_p + min_p
-        let k_keep = if p.top_k > 0 { p.top_k.min(256) } else { 128 };
-        let mut cands: Vec<(u32, f32)> = Vec::with_capacity(k_keep + 1);
-        let mut min_in_heap = f32::NEG_INFINITY;
-
+        // Build penalized candidate list cleanly without pre-softmax min_p distortion (SAM-01).
+        // Order matches `sample_sparse` 100% identically:
+        //   rep_penalty -> top_k -> softmax -> min_p + renormalize -> top_p + renormalize -> sample
+        let mut cands = Vec::with_capacity(logits.len());
         for (i, &raw) in logits.iter().enumerate() {
             let mut v = raw;
-            if p.repeat_penalty > 1.0 && recent.contains(&(i as u32)) {
-                v = if v > 0.0 { v / p.repeat_penalty } else { v * p.repeat_penalty };
+            if use_rep && Self::is_recent_set(&self.rep_bitset, i as u32) {
+                v = if v > 0.0 { v / rep } else { v * rep };
             }
-            if cands.len() < k_keep || v > min_in_heap {
-                cands.push((i as u32, v));
-                if cands.len() > k_keep * 2 {
-                    cands.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    cands.truncate(k_keep);
-                    min_in_heap = cands.last().map(|x| x.1).unwrap_or(f32::NEG_INFINITY);
-                }
-            }
+            cands.push((i as u32, v));
         }
+        if top_k > 0 && top_k < cands.len() {
+            // Linear-time exact O(V) selection of true top-K without any 256 cap!
+            cands.select_nth_unstable_by(top_k - 1, cmp_cand_desc);
+            cands.truncate(top_k);
+        }
+
+        if use_rep {
+            self.clear_recent(recent);
+        }
+
+        let _ = (top_p, min_p);
         self.sample_pairs(&mut cands, history, false)
     }
 
@@ -115,28 +171,48 @@ impl Sampler {
         if pairs.is_empty() {
             return 0;
         }
-        let p = &self.params;
-        if apply_rep && p.repeat_penalty > 1.0 {
-            let recent_start = history.len().saturating_sub(p.repeat_last_n);
+        let temp = self.params.temperature;
+        let rep = self.params.repeat_penalty;
+        let top_k = self.params.top_k;
+        let top_p = self.params.top_p;
+        let min_p = self.params.min_p;
+
+        if apply_rep && rep > 1.0 {
+            let recent_start = history.len().saturating_sub(self.params.repeat_last_n);
             let recent = &history[recent_start..];
-            for (id, v) in pairs.iter_mut() {
-                if recent.contains(id) {
-                    *v = if *v > 0.0 { *v / p.repeat_penalty } else { *v * p.repeat_penalty };
+            if !recent.is_empty() {
+                let max_id = pairs
+                    .iter()
+                    .map(|x| x.0 as usize)
+                    .chain(recent.iter().map(|&x| x as usize))
+                    .max()
+                    .unwrap_or(0);
+                self.mark_recent(max_id + 1, recent);
+                for (id, v) in pairs.iter_mut() {
+                    if Self::is_recent_set(&self.rep_bitset, *id) {
+                        *v = if *v > 0.0 { *v / rep } else { *v * rep };
+                    }
                 }
+                self.clear_recent(recent);
             }
         }
-        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-        // Deduplicate in case strided buckets or caller repeated an ID
-        pairs.dedup_by_key(|x| x.0);
 
-        if p.temperature <= 1e-4 {
+        // Deduplicate by token ID first if needed (strided buckets may repeat an ID)
+        pairs.sort_unstable_by(cmp_cand_desc);
+        if apply_rep {
+            // Preserve highest-score occurrence of any duplicate ID
+            let mut seen = std::collections::HashSet::with_capacity(pairs.len());
+            pairs.retain(|(id, _)| seen.insert(*id));
+        }
+
+        if temp <= 1e-4 {
             return pairs[0].0;
         }
-        if p.top_k > 0 && pairs.len() > p.top_k {
-            pairs.truncate(p.top_k);
+        if top_k > 0 && pairs.len() > top_k {
+            pairs.truncate(top_k);
         }
 
-        let inv_t = 1.0 / p.temperature;
+        let inv_t = 1.0 / temp;
         let max_l = pairs[0].1 * inv_t;
         let mut probs: Vec<(u32, f32)> = Vec::with_capacity(pairs.len());
         let mut sum = 0.0f32;
@@ -145,31 +221,38 @@ impl Sampler {
             probs.push((id, pr));
             sum += pr;
         }
-        if sum <= 1e-12 {
+        if sum <= 1e-12 || !sum.is_finite() {
             return pairs[0].0;
         }
         for (_, pr) in &mut probs {
             *pr /= sum;
         }
 
-        // min_p filter relative to top-1 probability
-        if p.min_p > 0.0 {
-            let thresh = probs[0].1 * p.min_p;
+        // min_p filter relative to top-1 probability, followed by exact renormalization
+        // of surviving mass before top_p nucleus (SAM-01: dense K=0 == dense K=V == sparse!).
+        if min_p > 0.0 {
+            let thresh = probs[0].1 * min_p;
             let keep = probs
                 .iter()
                 .position(|&(_, pr)| pr < thresh)
                 .unwrap_or(probs.len())
                 .max(1);
             probs.truncate(keep);
+            let min_p_sum: f32 = probs.iter().map(|x| x.1).sum();
+            if min_p_sum > 1e-12 && min_p_sum.is_finite() {
+                for (_, pr) in &mut probs {
+                    *pr /= min_p_sum;
+                }
+            }
         }
 
         // top_p nucleus filter
-        if p.top_p > 0.0 && p.top_p < 1.0 {
+        if top_p > 0.0 && top_p < 1.0 {
             let mut cum = 0.0f32;
             let mut keep = probs.len();
             for (idx, &(_, pr)) in probs.iter().enumerate() {
                 cum += pr;
-                if cum >= p.top_p {
+                if cum >= top_p {
                     keep = idx + 1;
                     break;
                 }

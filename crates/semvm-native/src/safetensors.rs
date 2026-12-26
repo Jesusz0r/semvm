@@ -243,7 +243,46 @@ impl SafetensorsFile {
             .ok_or_else(|| format!("tensor '{}' not found", name))?;
         let start = self.data_base + meta.data_start;
         let end = self.data_base + meta.data_end;
+        if end > self.mmap.len {
+            return Err(format!(
+                "tensor '{}' exceeds partial mmap window (use read_tensor_range for >1GB shards)",
+                name
+            ));
+        }
         Ok((meta, &self.mmap.bytes()[start..end]))
+    }
+
+    /// Read an arbitrary byte slice `[rel_offset .. rel_offset + dst.len()]` of tensor `name`
+    /// directly via `pread()` (or mmap copy for small files) — ZERO page-cache bloat on 5 GB+ shards!
+    pub fn read_tensor_range(
+        &self,
+        name: &str,
+        rel_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<TensorMeta, String> {
+        let meta = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("tensor '{}' not found", name))?;
+        let nbytes = meta.data_end - meta.data_start;
+        if rel_offset.saturating_add(dst.len()) > nbytes {
+            return Err(format!(
+                "read_tensor_range out of bounds on '{}': {}+{} > {}",
+                name,
+                rel_offset,
+                dst.len(),
+                nbytes
+            ));
+        }
+        if !dst.is_empty() {
+            let file_off = self.data_base + meta.data_start + rel_offset;
+            if self.mmap.use_nocache_pread || file_off + dst.len() > self.mmap.len {
+                self.mmap.read_exact_at(file_off, dst.as_mut_ptr(), dst.len())?;
+            } else {
+                dst.copy_from_slice(&self.mmap.bytes()[file_off..file_off + dst.len()]);
+            }
+        }
+        Ok(meta.clone())
     }
 
     pub fn load_metal(&self, ctx: &MetalCtx, name: &str) -> Result<(TensorMeta, MetalBuf), String> {
@@ -342,6 +381,19 @@ impl SafetensorsStore {
             .get(name)
             .ok_or_else(|| format!("tensor '{}' not found in checkpoint", name))?;
         self.shards[si].tensor_bytes(name)
+    }
+
+    pub fn read_tensor_range(
+        &self,
+        name: &str,
+        rel_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<TensorMeta, String> {
+        let &si = self
+            .index
+            .get(name)
+            .ok_or_else(|| format!("tensor '{}' not found in checkpoint", name))?;
+        self.shards[si].read_tensor_range(name, rel_offset, dst)
     }
 
     pub fn load_metal(&self, ctx: &MetalCtx, name: &str) -> Result<(TensorMeta, MetalBuf), String> {

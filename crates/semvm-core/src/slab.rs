@@ -224,7 +224,13 @@ impl SlabReader {
         if let Some(buf) = st.ready.remove(&key) {
             return Some(buf);
         }
-        if st.in_flight.contains_key(&key) && !st.queue.contains(&key) {
+        if st.in_flight.contains_key(&key) {
+            if let Some(pos) = st.queue.iter().position(|k| k == &key) {
+                // Cancel unstarted queued prefetch before caller performs synchronous read (IO-04)!
+                st.queue.remove(pos);
+                st.in_flight.remove(&key);
+                return None;
+            }
             while st.in_flight.contains_key(&key) && !st.ready.contains_key(&key) {
                 st = cvar.wait(st).unwrap();
             }

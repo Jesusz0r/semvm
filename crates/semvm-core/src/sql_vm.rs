@@ -133,6 +133,7 @@ enum Clause {
     JoinTable,
     JoinAfterTable { last_table: usize },
     JoinAliasIdent { last_table: usize },
+    JoinExpectOn,
     OnLhs,
     OnLhsDot { table_idx: usize },
     OnOp { lhs_ty: SqlType },
@@ -211,18 +212,30 @@ impl SqlVM {
         if let Some(&idx) = self.aliases.get(&lower) {
             return Some(idx);
         }
-        self.schema.table_index(&lower)
+        // SQL-01: In SQLite / ANSI SQL, once a table is given an alias (`FROM users u`),
+        // its raw table name (`users`) is no longer in scope unless it is also an alias.
+        if let Some(idx) = self.schema.table_index(&lower) {
+            if !self.aliases.values().any(|&t| t == idx) {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     fn scoped_table_names(&self) -> Vec<String> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for (alias, _) in &self.aliases {
+        let mut aliased_tables = HashSet::new();
+        for (alias, &tidx) in &self.aliases {
+            aliased_tables.insert(tidx);
             if seen.insert(alias.clone()) {
                 out.push(alias.clone());
             }
         }
         for &tidx in &self.active_tables {
+            if aliased_tables.contains(&tidx) {
+                continue;
+            }
             let n = self.schema.tables[tidx].name.clone();
             if seen.insert(n.to_ascii_lowercase()) {
                 out.push(n);
@@ -329,7 +342,13 @@ impl SqlVM {
 
     fn post_from_clause_keywords(&self) -> Vec<String> {
         let mut kw = vec![";".into()];
-        if self.join_count < 3 {
+        // SQL-01: JOIN is only legal directly after FROM/ON, NEVER after WHERE, GROUP BY, ORDER BY, or LIMIT!
+        if self.join_count < 3
+            && self.where_conds == 0
+            && !self.has_group_by
+            && !self.has_order_by
+            && !self.has_limit
+        {
             kw.push("JOIN".into());
             kw.push("INNER".into());
             kw.push("LEFT".into());
@@ -733,7 +752,7 @@ impl SqlVM {
                     self.state = if b == b';' {
                         Clause::Done
                     } else if is_join {
-                        Clause::JoinAfterTable { last_table }
+                        Clause::JoinExpectOn
                     } else {
                         Clause::WhereAfterCond
                     };
@@ -768,6 +787,25 @@ impl SqlVM {
                     Err("expected JOIN".into())
                 }
             }
+            Clause::JoinExpectOn => {
+                if self.buf.is_empty() && is_ws {
+                    return Ok(());
+                }
+                if is_ws {
+                    if self.buf.eq_ignore_ascii_case("ON") {
+                        self.buf.clear();
+                        self.state = Clause::OnLhs;
+                        return Ok(());
+                    }
+                    return Err("expected ON after JOIN table alias".into());
+                }
+                self.buf.push(b as char);
+                if "ON".starts_with(&self.buf.to_ascii_uppercase()) {
+                    Ok(())
+                } else {
+                    Err("expected ON after JOIN table alias".into())
+                }
+            }
             Clause::JoinAfterTable { last_table } => {
                 let can_alias = !self.select_qualified_tables.contains(&last_table);
                 if self.buf.is_empty() && is_ws {
@@ -792,7 +830,7 @@ impl SqlVM {
                     {
                         let alias = std::mem::take(&mut self.buf).to_ascii_lowercase();
                         self.aliases.insert(alias, last_table);
-                        self.state = Clause::JoinAfterTable { last_table };
+                        self.state = Clause::JoinExpectOn;
                         return Ok(());
                     }
                     return Err("expected ON or alias after JOIN table".into());
@@ -1414,6 +1452,7 @@ impl SemanticVM for SqlVM {
             Clause::Start
                 | Clause::SelectAggClose
                 | Clause::JoinKind
+                | Clause::JoinExpectOn
                 | Clause::GroupWaitBy
                 | Clause::OrderWaitBy
                 | Clause::Done
@@ -1427,6 +1466,7 @@ impl SemanticVM for SqlVM {
                 | Clause::FromTable
                 | Clause::JoinTable
                 | Clause::JoinKind
+                | Clause::JoinExpectOn
                 | Clause::SelectDot { .. }
                 | Clause::SelectAggDot { .. }
                 | Clause::OnLhsDot { .. }
@@ -1448,6 +1488,7 @@ impl SemanticVM for SqlVM {
         match self.state {
             Clause::Start => Some("SELECT".into()),
             Clause::JoinKind => Some("JOIN".into()),
+            Clause::JoinExpectOn => Some("ON".into()),
             Clause::GroupWaitBy | Clause::OrderWaitBy => Some("BY".into()),
             Clause::SelectAggClose => Some(")".into()),
             Clause::OnOp { .. } => Some("=".into()),
@@ -1542,6 +1583,9 @@ impl SemanticVM for SqlVM {
             }
             Clause::JoinKind => {
                 f.exact_completions = Self::slice_completions(vec!["JOIN ".into()], &self.buf);
+            }
+            Clause::JoinExpectOn => {
+                f.exact_completions = Self::slice_completions(vec!["ON ".into()], &self.buf);
             }
             Clause::JoinAfterTable { last_table } => {
                 let can_alias = !self.select_qualified_tables.contains(last_table);

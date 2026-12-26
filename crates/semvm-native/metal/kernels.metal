@@ -666,30 +666,39 @@ constant float RHT64_SIGNS[64] = {
      1.f, -1.f,  1.f,  1.f,  1.f,  1.f, -1.f,  1.f
 };
 
-// Fast Walsh-Hadamard RHT-64: `out = (x * signs) @ H_64` in 6 butterfly stages (< 2 us!)
-// Grid: (total_elems / 64, 1, 1), TG: (64, 1, 1)
+// Fast Walsh-Hadamard RHT-64: `out = (x * signs) @ H_64` in 1 SIMD group (32 lanes, 2 floats/lane, ZERO barriers!)
+// Grid: (total_elems / 64, 1, 1), TG: (32, 1, 1)
 kernel void rotate_rht64(
     const device float* x   [[buffer(0)]],
     device float*       out [[buffer(1)]],
     constant ElemArgs&  a   [[buffer(2)]],
     uint tg_pos             [[threadgroup_position_in_grid]],
-    uint tid                [[thread_position_in_threadgroup]]
+    uint lane               [[thread_position_in_threadgroup]]
 ) {
     uint base = tg_pos << 6;
-    if (base + tid >= a.n) return;
-    threadgroup float sh[64];
-    sh[tid] = x[base + tid] * RHT64_SIGNS[tid];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (base + 64u > a.n) return;
+    uint i0 = lane << 1;
+    uint i1 = i0 + 1u;
+    float v0 = x[base + i0] * RHT64_SIGNS[i0];
+    float v1 = x[base + i1] * RHT64_SIGNS[i1];
 
-    for (uint s = 1u; s < 64u; s <<= 1) {
-        uint partner = tid ^ s;
-        float mine = sh[tid];
-        float other = sh[partner];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        sh[tid] = ((tid & s) == 0u) ? (mine + other) : (other - mine);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Stage 0 (s = 1): local butterfly within the lane's pair (i0, i1)
+    float t0 = v0 + v1;
+    float t1 = v0 - v1;
+    v0 = t0;
+    v1 = t1;
+
+    // Stages 1..5 (s = 2, 4, 8, 16, 32 => lane xor 1, 2, 4, 8, 16)
+    for (uint s = 1u; s < 32u; s <<= 1) {
+        float o0 = simd_shuffle_xor(v0, ushort(s));
+        float o1 = simd_shuffle_xor(v1, ushort(s));
+        bool lo = (lane & s) == 0u;
+        v0 = lo ? (v0 + o0) : (o0 - v0);
+        v1 = lo ? (v1 + o1) : (o1 - v1);
     }
-    out[base + tid] = sh[tid] * 0.125f; // 1 / sqrt(64)
+
+    out[base + i0] = v0 * 0.125f; // 1 / sqrt(64)
+    out[base + i1] = v1 * 0.125f;
 }
 
 // Causal Depthwise Conv1d (k=4, F16/BF16 weights `[conv_dim, 4, 1]`) + State Shift + SiLU
@@ -863,10 +872,10 @@ kernel void gdn_rms_norm_gated_silu(
     float inv_rms = rsqrt(total / float(a.head_v_dim) + a.eps);
 
     if (tid < a.head_v_dim) {
-        float wi = load_sb(w, tid, a.is_bf16);
+        float wi = load_sb(w, tid, a.is_bf16 & 1u);
         float zv = z[base + tid];
-        float silu_z = zv / (1.0f + exp(-zv));
-        out[base + tid] = (xv * inv_rms * wi) * silu_z;
+        float act_z = ((a.is_bf16 & 2u) != 0u) ? (1.0f / (1.0f + exp(-zv))) : (zv / (1.0f + exp(-zv)));
+        out[base + tid] = (xv * inv_rms * wi) * act_z;
     }
 }
 
@@ -879,6 +888,201 @@ struct SplitQGateArgs {
     uint _p0;
     uint _p1;
 };
+
+// ============================================================================
+// Composable Multi-Stream Gated Residual (Hyper-Connection) & Per-Layer N-gram (PLE) Kernels
+// ============================================================================
+struct HcStreamArgs {
+    uint hc;
+    uint dim;
+    uint lowrank;
+    uint flags; // bit0: is_bf16, bit1: use_combine
+    float eps;
+    uint _p0;
+    uint _p1;
+    uint _p2;
+};
+
+// Replicate `x[0..dim]` across `hc` residual streams `out[c*dim + i] = x[i]`.
+kernel void tile_stream_f32(
+    const device float* x   [[buffer(0)]],
+    device float*       out [[buffer(1)]],
+    constant HcStreamArgs& a [[buffer(2)]],
+    uint gid                [[thread_position_in_grid]]
+) {
+    uint tot = a.hc * a.dim;
+    if (gid >= tot) return;
+    out[gid] = x[gid % a.dim];
+}
+
+// Zero buffer `out[0..n]`
+kernel void zero_buf_f32(
+    device float*       out [[buffer(0)]],
+    constant ElemArgs&  a   [[buffer(1)]],
+    uint gid                [[thread_position_in_grid]]
+) {
+    if (gid < a.n) out[gid] = 0.0f;
+}
+
+// Group RMSNorm: `hc` independent slices of length `dim`, scaled by `w[c*dim + i]`.
+// Grid: (hc, 1, 1), TG: (256, 1, 1)
+kernel void group_rms_norm_f32(
+    const device float*  x   [[buffer(0)]],
+    const device ushort* w   [[buffer(1)]],
+    device float*        out [[buffer(2)]],
+    constant HcStreamArgs& a [[buffer(3)]],
+    uint tg_pos              [[threadgroup_position_in_grid]],
+    uint tid                 [[thread_position_in_threadgroup]]
+) {
+    uint c = tg_pos;
+    if (c >= a.hc) return;
+    uint base = c * a.dim;
+    float sum = 0.0f;
+    for (uint i = tid; i < a.dim; i += 256u) {
+        float v = x[base + i];
+        sum += v * v;
+    }
+    float sg_s = simd_sum(sum);
+    threadgroup float sh[8];
+    if ((tid & 31u) == 0u) sh[tid >> 5] = sg_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = sh[0] + sh[1] + sh[2] + sh[3] + sh[4] + sh[5] + sh[6] + sh[7];
+    float inv_rms = rsqrt(tot / float(a.dim) + a.eps);
+    uint is_bf16 = a.flags & 1u;
+    for (uint i = tid; i < a.dim; i += 256u) {
+        out[base + i] = x[base + i] * inv_rms * load_sb(w, base + i, is_bf16);
+    }
+}
+
+// Split & activate down-projection of GatedResidual:
+//   w_low[i] = silu(down[i] / hc)  for i < lowrank
+//   inject[c] = 2 * sigmoid(down[lowrank + c] / hc)  for c < hc (when use_combine)
+kernel void hc_silu_scale_inject(
+    const device float* down   [[buffer(0)]],
+    device float*       w_low  [[buffer(1)]],
+    device float*       inject [[buffer(2)]],
+    constant HcStreamArgs& a   [[buffer(3)]],
+    uint gid                   [[thread_position_in_grid]]
+) {
+    float inv_hc = 1.0f / float(a.hc);
+    if (gid < a.lowrank) {
+        float v = down[gid] * inv_hc;
+        w_low[gid] = v / (1.0f + exp(-v));
+    }
+    if (((a.flags & 2u) != 0u) && gid < a.hc) {
+        float v = down[a.lowrank + gid] * inv_hc;
+        inject[gid] = 2.0f / (1.0f + exp(-v));
+    }
+}
+
+// Mix `hc` normalized streams into single `dim` vector:
+//   out[i] = mean_{c=0..hc} (sigmoid(w_up[c*dim + i]) * normed[c*dim + i])
+kernel void hc_mix_streams(
+    const device float* w_up   [[buffer(0)]],
+    const device float* normed [[buffer(1)]],
+    device float*       out    [[buffer(2)]],
+    constant HcStreamArgs& a   [[buffer(3)]],
+    uint gid                   [[thread_position_in_grid]]
+) {
+    if (gid >= a.dim) return;
+    float acc = 0.0f;
+    for (uint c = 0u; c < a.hc; ++c) {
+        uint idx = c * a.dim + gid;
+        float w = 1.0f / (1.0f + exp(-w_up[idx]));
+        acc += w * normed[idx];
+    }
+    out[gid] = acc / float(a.hc);
+}
+
+// Inject sublayer output `sub[0..dim]` into every residual stream:
+//   hyper[c*dim + i] += sub[i] * inject[c]
+kernel void hc_inject_streams(
+    device float*       hyper  [[buffer(0)]],
+    const device float* sub    [[buffer(1)]],
+    const device float* inject [[buffer(2)]],
+    constant HcStreamArgs& a   [[buffer(3)]],
+    uint gid                   [[thread_position_in_grid]]
+) {
+    uint tot = a.hc * a.dim;
+    if (gid >= tot) return;
+    uint c = gid / a.dim;
+    uint i = gid - c * a.dim;
+    hyper[gid] += sub[i] * inject[c];
+}
+
+// Per-Layer N-gram Embedding (PLE) gated value per stream:
+//   dot = sum_i key[c, i] * query[c, i] / sqrt(dim)
+//   gate = sqrt(max(|dot|, 1e-6)) * sign(dot)
+//   gated[c, i] = sigmoid(gate) * val[i]
+// Grid: (hc, 1, 1), TG: (256, 1, 1)
+kernel void ple_gate_mul(
+    const device float* key   [[buffer(0)]],
+    const device float* query [[buffer(1)]],
+    const device float* val   [[buffer(2)]],
+    device float*       gated [[buffer(3)]],
+    constant HcStreamArgs& a  [[buffer(4)]],
+    uint tg_pos               [[threadgroup_position_in_grid]],
+    uint tid                  [[thread_position_in_threadgroup]]
+) {
+    uint c = tg_pos;
+    if (c >= a.hc) return;
+    uint base = c * a.dim;
+    float sum = 0.0f;
+    for (uint i = tid; i < a.dim; i += 256u) {
+        sum += key[base + i] * query[base + i];
+    }
+    float sg_s = simd_sum(sum);
+    threadgroup float sh[8];
+    if ((tid & 31u) == 0u) sh[tid >> 5] = sg_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float dot = (sh[0] + sh[1] + sh[2] + sh[3] + sh[4] + sh[5] + sh[6] + sh[7]) * rsqrt(float(a.dim));
+    float sgn = (dot > 0.0f) ? 1.0f : ((dot < 0.0f) ? -1.0f : 0.0f);
+    float gate = sqrt(max(fabs(dot), 1e-6f)) * sgn;
+    float sig = 1.0f / (1.0f + exp(-gate));
+    for (uint i = tid; i < a.dim; i += 256u) {
+        gated[base + i] = sig * val[i];
+    }
+}
+
+struct PleConvArgs {
+    uint hc_dim;
+    uint k_size;
+    uint dilation;
+    uint is_bf16;
+};
+
+// Causal dilated depthwise Conv1d + SiLU + residual add for PLE:
+//   state layout: [state_len, hc_dim], state_len = (k_size - 1) * dilation
+//   w layout (MLX): [hc_dim, k_size]
+//   hyper[ch] += gated[ch] + silu(conv1d(norm_gated)[ch])
+kernel void ple_dilated_conv1d_silu_add(
+    device float*        hyper      [[buffer(0)]],
+    const device float*  gated      [[buffer(1)]],
+    const device float*  norm_gated [[buffer(2)]],
+    device float*        conv_state [[buffer(3)]],
+    const device ushort* conv_w     [[buffer(4)]],
+    constant PleConvArgs& a         [[buffer(5)]],
+    uint gid                        [[thread_position_in_grid]]
+) {
+    if (gid >= a.hc_dim) return;
+    uint state_len = (a.k_size - 1u) * a.dilation;
+    float x_cur = norm_gated[gid];
+    float acc = 0.0f;
+    for (uint j = 0u; j < a.k_size; ++j) {
+        uint tap = j * a.dilation;
+        float xv = (tap < state_len) ? conv_state[tap * a.hc_dim + gid] : x_cur;
+        float wv = load_sb(conv_w, gid * a.k_size + j, a.is_bf16);
+        acc += xv * wv;
+    }
+    for (uint t = 0u; t + 1u < state_len; ++t) {
+        conv_state[t * a.hc_dim + gid] = conv_state[(t + 1u) * a.hc_dim + gid];
+    }
+    if (state_len > 0u) {
+        conv_state[(state_len - 1u) * a.hc_dim + gid] = x_cur;
+    }
+    float act = acc / (1.0f + exp(-acc));
+    hyper[gid] += gated[gid] + act;
+}
 
 kernel void split_interleaved_q_gate(
     const device float* q_and_gate [[buffer(0)]],
@@ -1650,12 +1854,12 @@ struct ScalelessQkRopeArgs {
     float rms_eps;
     float qk_scale_factor;
     uint  use_rope;        // 1 on RoPE layers, 0 on NoPE layers
-    uint  _p0;
+    uint  rot_dim;         // 0 = full head_dim, else partial Neox RoPE dim (even <= head_dim)
     uint  _p1;
     uint  _p2;
 };
 
-// Scaleless QK RMSNorm + Q*qk_scale_factor + optional RoPE + Ring-Buffer KV store!
+// Scaleless QK RMSNorm + Q*qk_scale_factor + optional RoPE (full or partial rot_dim) + Ring-Buffer KV store!
 // Grid: (n_heads + n_kv_heads, 1, 1), TG: (head_dim, 1, 1)
 kernel void scaleless_qk_rope_kv_store(
     device float*       q       [[buffer(0)]],
@@ -1675,7 +1879,8 @@ kernel void scaleless_qk_rope_kv_store(
     uint sg_id = tid >> 5;
     uint lane  = tid & 31u;
     uint n_sg  = (hd + 31u) >> 5;
-    uint half_hd = hd >> 1;
+    uint rdim  = (a.rot_dim > 0u && a.rot_dim <= hd) ? a.rot_dim : hd;
+    uint half_rot = rdim >> 1;
 
     bool is_q = tg_pos < a.n_heads;
     uint h_idx = is_q ? tg_pos : (tg_pos - a.n_heads);
@@ -1697,14 +1902,14 @@ kernel void scaleless_qk_rope_kv_store(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float out_v = sh_vec[tid];
-    if (a.use_rope != 0u) {
-        uint k = (tid < half_hd) ? tid : (tid - half_hd);
-        float inv_freq = pow(a.rope_theta, -float(k * 2u) / float(hd));
+    if (a.use_rope != 0u && tid < rdim) {
+        uint k = (tid < half_rot) ? tid : (tid - half_rot);
+        float inv_freq = pow(a.rope_theta, -float(k * 2u) / float(rdim));
         float ang = float(a.pos) * inv_freq;
         float c = cos(ang), s = sin(ang);
-        out_v = (tid < half_hd)
-            ? (sh_vec[k] * c - sh_vec[k + half_hd] * s)
-            : (sh_vec[k + half_hd] * c + sh_vec[k] * s);
+        out_v = (tid < half_rot)
+            ? (sh_vec[k] * c - sh_vec[k + half_rot] * s)
+            : (sh_vec[k + half_rot] * c + sh_vec[k] * s);
     }
 
     if (is_q) {
@@ -2266,7 +2471,8 @@ kernel void scaleless_qk_rope_kv_store_batch(
     uint sg_id = tid >> 5;
     uint lane  = tid & 31u;
     uint n_sg  = (hd + 31u) >> 5;
-    uint half_hd = hd >> 1;
+    uint rdim  = (a.rot_dim > 0u && a.rot_dim <= hd) ? a.rot_dim : hd;
+    uint half_rot = rdim >> 1;
 
     uint b_idx = tg_pos.y;
     uint pos   = a.pos + b_idx;
@@ -2291,14 +2497,14 @@ kernel void scaleless_qk_rope_kv_store_batch(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float out_v = sh_vec[tid];
-    if (a.use_rope != 0u) {
-        uint k = (tid < half_hd) ? tid : (tid - half_hd);
-        float inv_freq = pow(a.rope_theta, -float(k * 2u) / float(hd));
+    if (a.use_rope != 0u && tid < rdim) {
+        uint k = (tid < half_rot) ? tid : (tid - half_rot);
+        float inv_freq = pow(a.rope_theta, -float(k * 2u) / float(rdim));
         float ang = float(pos) * inv_freq;
         float c = cos(ang), s = sin(ang);
-        out_v = (tid < half_hd)
-            ? (sh_vec[k] * c - sh_vec[k + half_hd] * s)
-            : (sh_vec[k + half_hd] * c + sh_vec[k] * s);
+        out_v = (tid < half_rot)
+            ? (sh_vec[k] * c - sh_vec[k + half_rot] * s)
+            : (sh_vec[k + half_rot] * c + sh_vec[k] * s);
     }
 
     if (is_q) {
@@ -3044,7 +3250,8 @@ kernel void scaleless_qk_rope_inplace_batch(
     uint sg_id = tid >> 5;
     uint lane  = tid & 31u;
     uint n_sg  = (hd + 31u) >> 5;
-    uint half_hd = hd >> 1;
+    uint rdim  = (a.rot_dim > 0u && a.rot_dim <= hd) ? a.rot_dim : hd;
+    uint half_rot = rdim >> 1;
 
     uint b_idx = tg_pos.y;
     uint pos   = a.pos + b_idx;
@@ -3070,14 +3277,14 @@ kernel void scaleless_qk_rope_inplace_batch(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float out_v = sh_vec[tid];
-    if (a.use_rope != 0u) {
-        uint k = (tid < half_hd) ? tid : (tid - half_hd);
-        float inv_freq = pow(a.rope_theta, -float(k * 2u) / float(hd));
+    if (a.use_rope != 0u && tid < rdim) {
+        uint k = (tid < half_rot) ? tid : (tid - half_rot);
+        float inv_freq = pow(a.rope_theta, -float(k * 2u) / float(rdim));
         float ang = float(pos) * inv_freq;
         float c = cos(ang), s = sin(ang);
-        out_v = (tid < half_hd)
-            ? (sh_vec[k] * c - sh_vec[k + half_hd] * s)
-            : (sh_vec[k + half_hd] * c + sh_vec[k] * s);
+        out_v = (tid < half_rot)
+            ? (sh_vec[k] * c - sh_vec[k + half_rot] * s)
+            : (sh_vec[k + half_rot] * c + sh_vec[k] * s);
     }
     if (is_q) q[off] = out_v;
     else k_buf[off] = out_v;

@@ -339,74 +339,155 @@ pub fn compile_moe_slab_native(model_dir: &Path, mode: &str) -> Result<std::path
     let record_bytes = 2 * gw_len + 4 * gs_len + dw_len + 2 * ds_len;
 
     let mut out_file = File::create(&slab_path).map_err(|e| format!("create {:?}: {}", slab_path, e))?;
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4);
 
     for l in 0..num_layers {
         let switch_prefix = format!("model.layers.{}.mlp.switch_mlp", l);
-        let has_switch = store.resolve_name(&format!("{}.gate_proj.weight", switch_prefix)).is_some();
+        let has_switch = store
+            .resolve_name(&format!("{}.gate_proj.weight", switch_prefix))
+            .is_some();
 
-        for e in 0..num_experts {
-            let mut rec = Vec::with_capacity(record_bytes);
-            for (proj, rows, cols, alt) in [
-                ("gate_proj", moe_inter, hidden_size, "w1"),
-                ("up_proj", moe_inter, hidden_size, "w3"),
-                ("down_proj", hidden_size, moe_inter, "w2"),
-            ] {
-                let fp = if has_switch {
-                    let w_key = store.resolve_name(&format!("{}.{}.weight", switch_prefix, proj)).unwrap();
-                    let (wm, wb_all) = store.tensor_bytes(&w_key)?;
-                    let per_e_w = wb_all.len() / num_experts;
-                    let wb = &wb_all[e * per_e_w..(e + 1) * per_e_w];
-                    let s_key = store.resolve_name(&format!("{}.{}.scales", switch_prefix, proj));
-                    let b_key = store.resolve_name(&format!("{}.{}.biases", switch_prefix, proj));
-                    if let (Some(sk), Some(bk)) = (s_key, b_key) {
-                        let (sm, sb_all) = store.tensor_bytes(&sk)?;
-                        let (_, bb_all) = store.tensor_bytes(&bk)?;
-                        let per_e_s = sb_all.len() / num_experts;
-                        let sb = &sb_all[e * per_e_s..(e + 1) * per_e_s];
-                        let bb = &bb_all[e * per_e_s..(e + 1) * per_e_s];
-                        let n_groups = sm.shape[2];
-                        let gs = cols / n_groups;
-                        let in_bits = ((wm.shape[2] * 32) / cols) as u32;
-                        dequant_expert_matrix(wb, wm.dtype, Some(sb), Some(bb), sm.dtype, rows, cols, in_bits, gs)
-                    } else {
-                        dequant_expert_matrix(wb, wm.dtype, None, None, wm.dtype, rows, cols, 0, 64)
-                    }
-                } else {
-                    // Per-expert keys (`mlp.experts.{e}.{proj}` OR `block_sparse_moe.experts.{e}.{alt}`)
-                    let cand_prefixes = [
-                        format!("model.layers.{}.mlp.experts.{}.{}", l, e, proj),
-                        format!("model.layers.{}.mlp.experts.{}.{}", l, e, alt),
-                        format!("model.layers.{}.block_sparse_moe.experts.{}.{}", l, e, proj),
-                        format!("model.layers.{}.block_sparse_moe.experts.{}.{}", l, e, alt),
-                    ];
-                    let base = cand_prefixes
-                        .iter()
-                        .find(|p| store.resolve_name(&format!("{}.weight", p)).is_some())
-                        .ok_or_else(|| format!("Cannot locate expert weights for layer {} expert {} ({})", l, e, proj))?;
-                    let w_key = store.resolve_name(&format!("{}.weight", base)).unwrap();
-                    let (wm, wb) = store.tensor_bytes(&w_key)?;
-                    if let (Some(sk), Some(bk)) = (
-                        store.resolve_name(&format!("{}.scales", base)),
-                        store.resolve_name(&format!("{}.biases", base)),
-                    ) {
-                        let (sm, sb) = store.tensor_bytes(&sk)?;
-                        let (_, bb) = store.tensor_bytes(&bk)?;
-                        let n_groups = *sm.shape.last().unwrap_or(&1);
-                        let gs = cols / n_groups;
-                        let in_bits = ((wm.shape[1] * 32) / cols) as u32;
-                        dequant_expert_matrix(wb, wm.dtype, Some(sb), Some(bb), sm.dtype, rows, cols, in_bits, gs)
-                    } else {
-                        dequant_expert_matrix(wb, wm.dtype, None, None, wm.dtype, rows, cols, 0, 64)
-                    }
-                };
+        // Parallelize across all experts in layer `l` using direct range `pread()` (works on 5GB+ shards!)
+        let mut layer_buf = vec![0u8; num_experts * record_bytes];
+        let next_e = std::sync::atomic::AtomicUsize::new(0);
+        let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let layer_ptr = layer_buf.as_mut_ptr() as usize;
 
-                let (qw, qs, qb) = quantize_matrix_affine(&fp, rows, cols, bits, apply_rht, clip_sigma);
-                rec.extend_from_slice(&qw);
-                rec.extend_from_slice(&qs);
-                rec.extend_from_slice(&qb);
+        std::thread::scope(|sc| {
+            for _ in 0..n_threads {
+                sc.spawn(|| loop {
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let e = next_e.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if e >= num_experts {
+                        break;
+                    }
+                    let mut rec = Vec::with_capacity(record_bytes);
+                    let res: Result<(), String> = (|| {
+                        for (proj, rows, cols, alt) in [
+                            ("gate_proj", moe_inter, hidden_size, "w1"),
+                            ("up_proj", moe_inter, hidden_size, "w3"),
+                            ("down_proj", hidden_size, moe_inter, "w2"),
+                        ] {
+                            let fp = if has_switch {
+                                let w_key = store
+                                    .resolve_name(&format!("{}.{}.weight", switch_prefix, proj))
+                                    .unwrap();
+                                let wm = store.meta(&w_key).ok_or("missing switch weight meta")?.clone();
+                                let per_e_w = wm.nbytes() / num_experts;
+                                let mut wb = vec![0u8; per_e_w];
+                                store.read_tensor_range(&w_key, e * per_e_w, &mut wb)?;
+                                let s_key = store.resolve_name(&format!("{}.{}.scales", switch_prefix, proj));
+                                let b_key = store.resolve_name(&format!("{}.{}.biases", switch_prefix, proj));
+                                if let (Some(sk), Some(bk)) = (s_key, b_key) {
+                                    let sm = store.meta(&sk).ok_or("missing scales meta")?.clone();
+                                    let per_e_s = sm.nbytes() / num_experts;
+                                    let mut sb = vec![0u8; per_e_s];
+                                    let mut bb = vec![0u8; per_e_s];
+                                    store.read_tensor_range(&sk, e * per_e_s, &mut sb)?;
+                                    store.read_tensor_range(&bk, e * per_e_s, &mut bb)?;
+                                    let n_groups = sm.shape[2];
+                                    let gs = cols / n_groups;
+                                    let in_bits = ((wm.shape[2] * 32) / cols) as u32;
+                                    dequant_expert_matrix(
+                                        &wb,
+                                        wm.dtype,
+                                        Some(&sb),
+                                        Some(&bb),
+                                        sm.dtype,
+                                        rows,
+                                        cols,
+                                        in_bits,
+                                        gs,
+                                    )
+                                } else {
+                                    dequant_expert_matrix(&wb, wm.dtype, None, None, wm.dtype, rows, cols, 0, 64)
+                                }
+                            } else {
+                                let cand_prefixes = [
+                                    format!("model.layers.{}.mlp.experts.{}.{}", l, e, proj),
+                                    format!("model.layers.{}.mlp.experts.{}.{}", l, e, alt),
+                                    format!("model.layers.{}.block_sparse_moe.experts.{}.{}", l, e, proj),
+                                    format!("model.layers.{}.block_sparse_moe.experts.{}.{}", l, e, alt),
+                                ];
+                                let base = cand_prefixes
+                                    .iter()
+                                    .find(|p| store.resolve_name(&format!("{}.weight", p)).is_some())
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "Cannot locate expert weights for layer {} expert {} ({})",
+                                            l, e, proj
+                                        )
+                                    })?;
+                                let w_key = store.resolve_name(&format!("{}.weight", base)).unwrap();
+                                let wm = store.meta(&w_key).ok_or("missing expert weight meta")?.clone();
+                                let mut wb = vec![0u8; wm.nbytes()];
+                                store.read_tensor_range(&w_key, 0, &mut wb)?;
+                                if let (Some(sk), Some(bk)) = (
+                                    store.resolve_name(&format!("{}.scales", base)),
+                                    store.resolve_name(&format!("{}.biases", base)),
+                                ) {
+                                    let sm = store.meta(&sk).ok_or("missing scales meta")?.clone();
+                                    let mut sb = vec![0u8; sm.nbytes()];
+                                    let mut bb = vec![0u8; sm.nbytes()];
+                                    store.read_tensor_range(&sk, 0, &mut sb)?;
+                                    store.read_tensor_range(&bk, 0, &mut bb)?;
+                                    let n_groups = *sm.shape.last().unwrap_or(&1);
+                                    let gs = cols / n_groups;
+                                    let in_bits = ((wm.shape[1] * 32) / cols) as u32;
+                                    dequant_expert_matrix(
+                                        &wb,
+                                        wm.dtype,
+                                        Some(&sb),
+                                        Some(&bb),
+                                        sm.dtype,
+                                        rows,
+                                        cols,
+                                        in_bits,
+                                        gs,
+                                    )
+                                } else {
+                                    dequant_expert_matrix(&wb, wm.dtype, None, None, wm.dtype, rows, cols, 0, 64)
+                                }
+                            };
+
+                            let (qw, qs, qb) =
+                                quantize_matrix_affine(&fp, rows, cols, bits, apply_rht, clip_sigma);
+                            rec.extend_from_slice(&qw);
+                            rec.extend_from_slice(&qs);
+                            rec.extend_from_slice(&qb);
+                        }
+                        debug_assert_eq!(rec.len(), record_bytes);
+                        unsafe {
+                            let dst = (layer_ptr as *mut u8).add(e * record_bytes);
+                            std::ptr::copy_nonoverlapping(rec.as_ptr(), dst, record_bytes);
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = res {
+                        let mut g = first_err.lock().unwrap();
+                        if g.is_none() {
+                            *g = Some(err);
+                        }
+                        break;
+                    }
+                });
             }
-            debug_assert_eq!(rec.len(), record_bytes);
-            out_file.write_all(&rec).map_err(|e| e.to_string())?;
+        });
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+        out_file.write_all(&layer_buf).map_err(|e| e.to_string())?;
+        if (l + 1) % 8 == 0 || l + 1 == num_layers {
+            eprintln!(
+                "  [compile] layer {}/{} ({:.1}s)",
+                l + 1,
+                num_layers,
+                t0.elapsed().as_secs_f64()
+            );
         }
     }
     out_file.sync_all().map_err(|e| e.to_string())?;

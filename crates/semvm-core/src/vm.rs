@@ -244,27 +244,43 @@ impl MaskEngine {
                     }
                 }
                 OpenClass::NewIdentCont => {
+                    let long_ok = vm.can_accept_bytes(b"aaaaaaaaaaaaaaaa");
                     for &tok in &trie.buckets.ident_cont {
-                        mask.insert(tok);
+                        let bytes = trie.token_bytes(tok);
+                        if (long_ok && bytes.len() <= 16) || vm.can_accept_bytes(bytes) {
+                            mask.insert(tok);
+                        }
                     }
                 }
                 OpenClass::IntLiteral => {
+                    let long_ok = vm.can_accept_bytes(b"1111111111111111");
                     for &tok in &trie.buckets.digits {
-                        mask.insert(tok);
+                        let bytes = trie.token_bytes(tok);
+                        if (long_ok && bytes.len() <= 16) || vm.can_accept_bytes(bytes) {
+                            mask.insert(tok);
+                        }
                     }
                     if frontier.allow_leading_ws {
+                        let ws_long_ok = vm.can_accept_bytes(b" 1111111111111111");
                         for &tok in &trie.buckets.ws_digits {
-                            mask.insert(tok);
+                            let bytes = trie.token_bytes(tok);
+                            if (ws_long_ok && bytes.len() <= 17) || vm.can_accept_bytes(bytes) {
+                                mask.insert(tok);
+                            }
                         }
                     }
                 }
                 OpenClass::FloatLiteralStart => {
                     for &tok in &trie.buckets.float_start {
-                        mask.insert(tok);
+                        if vm.can_accept_bytes(trie.token_bytes(tok)) {
+                            mask.insert(tok);
+                        }
                     }
                     if frontier.allow_leading_ws {
                         for &tok in &trie.buckets.ws_float_start {
-                            mask.insert(tok);
+                            if vm.can_accept_bytes(trie.token_bytes(tok)) {
+                                mask.insert(tok);
+                            }
                         }
                     }
                 }
@@ -276,13 +292,32 @@ impl MaskEngine {
                     }
                 }
                 OpenClass::StringBody => {
+                    // Soundness guard (SQL-02 / TOOL-02): fast-path pure printable ASCII ONLY when
+                    // the VM accepts at least 16 more plain bytes AND the token is <= 16 bytes;
+                    // near length caps (e.g. 64-byte SqlVM strings) or for special chars, verify
+                    // exact `vm.can_accept_bytes(bytes)` so `mask ⊆ acceptable_tokens` ALWAYS holds!
+                    let plain_ascii_ok = vm.can_accept_bytes(b"a")
+                        && vm.can_accept_bytes(b"z")
+                        && vm.can_accept_bytes(b"0")
+                        && vm.can_accept_bytes(b" ");
+                    let long_ascii_ok = plain_ascii_ok && vm.can_accept_bytes(b"aaaaaaaaaaaaaaaa");
                     for &tok in &trie.buckets.string_body {
-                        mask.insert(tok);
+                        let bytes = trie.token_bytes(tok);
+                        let is_plain = long_ascii_ok
+                            && bytes.len() <= 16
+                            && bytes
+                                .iter()
+                                .all(|&b| (0x20..=0x7E).contains(&b) && !matches!(b, b'\'' | b'"' | b'\\'));
+                        if is_plain || vm.can_accept_bytes(bytes) {
+                            mask.insert(tok);
+                        }
                     }
                 }
                 OpenClass::StringClose => {
                     for &tok in &trie.buckets.string_close {
-                        mask.insert(tok);
+                        if vm.can_accept_bytes(trie.token_bytes(tok)) {
+                            mask.insert(tok);
+                        }
                     }
                 }
             }

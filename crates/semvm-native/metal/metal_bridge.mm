@@ -314,6 +314,16 @@ void sm_cmd_commit(MetalCmdWrap* w) {
     }
 }
 
+// Discard an uncommitted command buffer without waiting (prevents deadlock on early-error Drop!).
+void sm_cmd_discard(MetalCmdWrap* w) {
+    if (!w) return;
+    @autoreleasepool {
+        end_encoder(w);
+        w->cmd = nil;
+        delete w;
+    }
+}
+
 // Wait for previously committed command buffer to complete and destroy handle
 int32_t sm_cmd_wait_and_destroy(MetalCmdWrap* w) {
     if (!w) return -1;

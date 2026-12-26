@@ -18,8 +18,9 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::json::Json;
+use crate::json::{Json, OrderedMap};
 
 #[derive(Debug, Clone)]
 pub enum Val {
@@ -28,10 +29,11 @@ pub enum Val {
     Bool(bool),
     Int(i64),
     Float(f64),
+    RawNum(String),
     Str(String),
     List(Vec<Val>),
-    Map(BTreeMap<String, Val>),
-    Namespace(Rc<RefCell<BTreeMap<String, Val>>>),
+    Map(OrderedMap<Val>),
+    Namespace(Rc<RefCell<OrderedMap<Val>>>),
 }
 
 impl Val {
@@ -39,8 +41,10 @@ impl Val {
         match j {
             Json::Null => Val::None,
             Json::Bool(b) => Val::Bool(*b),
+            Json::Int(i) => Val::Int(*i),
+            Json::BigNum(s) => Val::RawNum(s.clone()),
             Json::Num(n) => {
-                if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
+                if n.is_finite() && n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
                     Val::Int(*n as i64)
                 } else {
                     Val::Float(*n)
@@ -49,7 +53,7 @@ impl Val {
             Json::Str(s) => Val::Str(s.clone()),
             Json::Arr(a) => Val::List(a.iter().map(Val::from_json).collect()),
             Json::Obj(m) => {
-                let mut out = BTreeMap::new();
+                let mut out = OrderedMap::new();
                 for (k, v) in m {
                     out.insert(k.clone(), Val::from_json(v));
                 }
@@ -64,6 +68,7 @@ impl Val {
             Val::Bool(b) => *b,
             Val::Int(i) => *i != 0,
             Val::Float(f) => *f != 0.0 && !f.is_nan(),
+            Val::RawNum(s) => s != "0" && s != "-0",
             Val::Str(s) => !s.is_empty(),
             Val::List(v) => !v.is_empty(),
             Val::Map(m) => !m.is_empty(),
@@ -81,6 +86,7 @@ impl Val {
             Val::Bool(b) => if *b { "True" } else { "False" }.into(),
             Val::Int(i) => i.to_string(),
             Val::Float(f) => format!("{}", f),
+            Val::RawNum(s) => s.clone(),
             Val::Str(s) => s.clone(),
             Val::List(_) | Val::Map(_) | Val::Namespace(_) => self.to_json_string(),
         }
@@ -91,6 +97,7 @@ impl Val {
             Val::Undefined | Val::None => "null".into(),
             Val::Bool(b) => if *b { "true" } else { "false" }.into(),
             Val::Int(i) => i.to_string(),
+            Val::RawNum(s) => s.clone(),
             Val::Float(f) => {
                 if f.is_finite() {
                     format!("{}", f)
@@ -236,6 +243,15 @@ enum Chunk {
 }
 
 fn tokenize_template(src: &str) -> Result<Vec<Chunk>, String> {
+    // Match Python Jinja2 default `Environment(keep_trailing_newline=False)`:
+    // strip a single trailing newline (`\r\n` or `\n`) from the template source (JIN-01).
+    let src = if let Some(s) = src.strip_suffix("\r\n") {
+        s
+    } else if let Some(s) = src.strip_suffix('\n') {
+        s
+    } else {
+        src
+    };
     let bytes = src.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
@@ -531,6 +547,14 @@ impl ExprParser {
         }
     }
 
+    fn parse_expr_full(&mut self) -> Result<Expr, String> {
+        let e = self.parse_expr()?;
+        if !matches!(self.peek(), Tok::Eof) {
+            return Err(format!("unexpected trailing token {:?} in Jinja expression", self.peek()));
+        }
+        Ok(e)
+    }
+
     fn parse_expr(&mut self) -> Result<Expr, String> {
         let e = self.parse_or()?;
         if self.eat_kw("if") {
@@ -698,9 +722,10 @@ impl ExprParser {
                 break;
             }
         }
-        if matches!(self.peek(), Tok::RParen) {
-            self.next();
+        if !matches!(self.peek(), Tok::RParen) {
+            return Err(format!("expected ')' in call arguments, got {:?}", self.peek()));
         }
+        self.next();
         Ok((args, kwargs))
     }
 
@@ -725,7 +750,10 @@ impl ExprParser {
                         } else {
                             Some(Box::new(self.parse_expr()?))
                         };
-                        if matches!(self.peek(), Tok::RBrack) { self.next(); }
+                        if !matches!(self.peek(), Tok::RBrack) {
+                            return Err(format!("expected ']' in slice, got {:?}", self.peek()));
+                        }
+                        self.next();
                         e = Expr::Slice(Box::new(e), None, end);
                     } else {
                         let first = self.parse_expr()?;
@@ -736,10 +764,16 @@ impl ExprParser {
                             } else {
                                 Some(Box::new(self.parse_expr()?))
                             };
-                            if matches!(self.peek(), Tok::RBrack) { self.next(); }
+                            if !matches!(self.peek(), Tok::RBrack) {
+                                return Err(format!("expected ']' in slice, got {:?}", self.peek()));
+                            }
+                            self.next();
                             e = Expr::Slice(Box::new(e), Some(Box::new(first)), end);
                         } else {
-                            if matches!(self.peek(), Tok::RBrack) { self.next(); }
+                            if !matches!(self.peek(), Tok::RBrack) {
+                                return Err(format!("expected ']' in index, got {:?}", self.peek()));
+                            }
+                            self.next();
                             e = Expr::Index(Box::new(e), Box::new(first));
                         }
                     }
@@ -766,9 +800,32 @@ impl ExprParser {
                 _ => Ok(Expr::Var(s)),
             },
             Tok::LParen => {
-                let inner = self.parse_expr()?;
-                if matches!(self.peek(), Tok::RParen) { self.next(); }
-                Ok(inner)
+                if matches!(self.peek(), Tok::RParen) {
+                    self.next();
+                    return Ok(Expr::List(Vec::new()));
+                }
+                let first = self.parse_expr()?;
+                if matches!(self.peek(), Tok::Comma) {
+                    let mut items = vec![first];
+                    while matches!(self.peek(), Tok::Comma) {
+                        self.next();
+                        if matches!(self.peek(), Tok::RParen | Tok::Eof) {
+                            break;
+                        }
+                        items.push(self.parse_expr()?);
+                    }
+                    if !matches!(self.peek(), Tok::RParen) {
+                        return Err(format!("expected ')' closing tuple, got {:?}", self.peek()));
+                    }
+                    self.next();
+                    Ok(Expr::List(items))
+                } else {
+                    if !matches!(self.peek(), Tok::RParen) {
+                        return Err(format!("expected ')', got {:?}", self.peek()));
+                    }
+                    self.next();
+                    Ok(first)
+                }
             }
             Tok::LBrack => {
                 let mut items = Vec::new();
@@ -776,19 +833,28 @@ impl ExprParser {
                     items.push(self.parse_expr()?);
                     if matches!(self.peek(), Tok::Comma) { self.next(); } else { break; }
                 }
-                if matches!(self.peek(), Tok::RBrack) { self.next(); }
+                if !matches!(self.peek(), Tok::RBrack) {
+                    return Err(format!("expected ']', got {:?}", self.peek()));
+                }
+                self.next();
                 Ok(Expr::List(items))
             }
             Tok::LBrace => {
                 let mut pairs = Vec::new();
                 while !matches!(self.peek(), Tok::RBrace | Tok::Eof) {
                     let k = self.parse_expr()?;
-                    if matches!(self.peek(), Tok::Colon) { self.next(); }
+                    if !matches!(self.peek(), Tok::Colon) {
+                        return Err(format!("expected ':' in dict literal, got {:?}", self.peek()));
+                    }
+                    self.next();
                     let v = self.parse_expr()?;
                     pairs.push((k, v));
                     if matches!(self.peek(), Tok::Comma) { self.next(); } else { break; }
                 }
-                if matches!(self.peek(), Tok::RBrace) { self.next(); }
+                if !matches!(self.peek(), Tok::RBrace) {
+                    return Err(format!("expected '}}', got {:?}", self.peek()));
+                }
+                self.next();
                 Ok(Expr::Dict(pairs))
             }
             other => Err(format!("unexpected token {:?} in Jinja expression", other)),
@@ -837,7 +903,7 @@ fn parse_nodes(chunks: &[Chunk], pos: &mut usize, stop_kws: &[&str]) -> Result<(
                 *pos += 1;
             }
             Chunk::Expr(e) => {
-                let parsed = ExprParser::new(e)?.parse_expr()?;
+                let parsed = ExprParser::new(e)?.parse_expr_full()?;
                 nodes.push(Node::Print(parsed));
                 *pos += 1;
             }
@@ -851,15 +917,16 @@ fn parse_nodes(chunks: &[Chunk], pos: &mut usize, stop_kws: &[&str]) -> Result<(
                     "if" => {
                         let cond_s = stmt[2..].trim();
                         let mut branches = Vec::new();
-                        let cond = ExprParser::new(cond_s)?.parse_expr()?;
+                        let cond = ExprParser::new(cond_s)?.parse_expr_full()?;
                         let (body, mut stopper) = parse_nodes(chunks, pos, &["elif", "else", "endif"])?;
                         branches.push((cond, body));
                         let mut else_body = Vec::new();
+                        let mut closed = false;
                         while let Some(st) = stopper {
                             *pos += 1;
                             let skw = st.split_whitespace().next().unwrap_or("");
                             if skw == "elif" {
-                                let c = ExprParser::new(st[4..].trim())?.parse_expr()?;
+                                let c = ExprParser::new(st[4..].trim())?.parse_expr_full()?;
                                 let (b, next_s) = parse_nodes(chunks, pos, &["elif", "else", "endif"])?;
                                 branches.push((c, b));
                                 stopper = next_s;
@@ -868,8 +935,12 @@ fn parse_nodes(chunks: &[Chunk], pos: &mut usize, stop_kws: &[&str]) -> Result<(
                                 else_body = b;
                                 stopper = next_s;
                             } else {
+                                closed = true;
                                 break;
                             }
+                        }
+                        if !closed {
+                            return Err("unclosed '{% if %}' block: missing '{% endif %}'".into());
                         }
                         nodes.push(Node::If { branches, else_body });
                     }
@@ -882,11 +953,12 @@ fn parse_nodes(chunks: &[Chunk], pos: &mut usize, stop_kws: &[&str]) -> Result<(
                             .split(',')
                             .map(|s| s.trim().to_string())
                             .collect();
-                        let iter = ExprParser::new(rest[in_idx + 4..].trim())?.parse_expr()?;
+                        let iter = ExprParser::new(rest[in_idx + 4..].trim())?.parse_expr_full()?;
                         let (body, stopper) = parse_nodes(chunks, pos, &["endfor"])?;
-                        if stopper.is_some() {
-                            *pos += 1;
+                        if stopper.is_none() {
+                            return Err("unclosed '{% for %}' block: missing '{% endfor %}'".into());
                         }
+                        *pos += 1;
                         nodes.push(Node::For { vars, iter, body });
                     }
                     "set" => {
@@ -895,7 +967,7 @@ fn parse_nodes(chunks: &[Chunk], pos: &mut usize, stop_kws: &[&str]) -> Result<(
                             .find('=')
                             .ok_or_else(|| format!("malformed set: '{}'", stmt))?;
                         let lhs = rest[..eq_idx].trim();
-                        let rhs = ExprParser::new(rest[eq_idx + 1..].trim())?.parse_expr()?;
+                        let rhs = ExprParser::new(rest[eq_idx + 1..].trim())?.parse_expr_full()?;
                         if let Some((obj, attr)) = lhs.split_once('.') {
                             nodes.push(Node::SetAttr {
                                 target: obj.trim().to_string(),
@@ -920,20 +992,27 @@ fn parse_nodes(chunks: &[Chunk], pos: &mut usize, stop_kws: &[&str]) -> Result<(
                             .filter(|p| !p.is_empty())
                             .collect();
                         let (body, stopper) = parse_nodes(chunks, pos, &["endmacro"])?;
-                        if stopper.is_some() {
-                            *pos += 1;
+                        if stopper.is_none() {
+                            return Err(format!("unclosed '{{% macro {} %}}' block: missing '{{% endmacro %}}'", name));
                         }
+                        *pos += 1;
                         nodes.push(Node::Macro { name, params, body });
                     }
                     "generation" => {
                         // HuggingFace training marker: simply render inner body transparently!
                         let (body, stopper) = parse_nodes(chunks, pos, &["endgeneration"])?;
-                        if stopper.is_some() {
-                            *pos += 1;
+                        if stopper.is_none() {
+                            return Err("unclosed '{% generation %}' block: missing '{% endgeneration %}'".into());
                         }
+                        *pos += 1;
                         nodes.extend(body);
                     }
-                    _ => {}
+                    "endif" | "endfor" | "else" | "elif" | "endmacro" | "endgeneration" => {
+                        return Err(format!("unexpected closing Jinja tag '{{% {} %}}'", kw));
+                    }
+                    other => {
+                        return Err(format!("unknown Jinja statement tag '{{% {} %}}'", other));
+                    }
                 }
             }
         }
@@ -995,7 +1074,7 @@ fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Val, String> {
             Ok(Val::List(out))
         }
         Expr::Dict(pairs) => {
-            let mut m = BTreeMap::new();
+            let mut m = OrderedMap::new();
             for (k, v) in pairs {
                 let ks = eval_expr(k, env)?.to_render_string();
                 let vv = eval_expr(v, env)?;
@@ -1122,9 +1201,9 @@ fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Val, String> {
             let v = eval_expr(expr, env)?;
             let mut ev_args = Vec::with_capacity(args.len());
             for a in args { ev_args.push(eval_expr(a, env)?); }
-            let mut ev_kw = BTreeMap::new();
+            let mut ev_kw = OrderedMap::new();
             for (k, kv) in kwargs { ev_kw.insert(k.clone(), eval_expr(kv, env)?); }
-            Ok(apply_filter(v, name, &ev_args, &ev_kw))
+            apply_filter(v, name, &ev_args, &ev_kw)
         }
         Expr::Call { callee, args, kwargs } => {
             // Check method call `obj.method(...)`
@@ -1137,7 +1216,7 @@ fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Val, String> {
             if let Expr::Var(fname) = callee.as_ref() {
                 let mut ev_args = Vec::with_capacity(args.len());
                 for a in args { ev_args.push(eval_expr(a, env)?); }
-                let mut ev_kw = BTreeMap::new();
+                let mut ev_kw = OrderedMap::new();
                 for (k, kv) in kwargs { ev_kw.insert(k.clone(), eval_expr(kv, env)?); }
                 if fname == "namespace" {
                     return Ok(Val::Namespace(Rc::new(RefCell::new(ev_kw))));
@@ -1147,7 +1226,11 @@ fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Val, String> {
                     return Err(format!("Jinja template exception: {}", msg));
                 }
                 if fname == "strftime_now" {
-                    return Ok(Val::Str("2026-12-26".into()));
+                    let fmt = ev_args
+                        .first()
+                        .map(|v| v.to_render_string())
+                        .unwrap_or_else(|| "%Y-%m-%d".into());
+                    return Ok(Val::Str(format_utc_strftime(&fmt)));
                 }
                 if fname == "len" {
                     let n = match ev_args.first() {
@@ -1173,8 +1256,9 @@ fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Val, String> {
                     env.pop_scope();
                     return Ok(Val::Str(out));
                 }
+                return Err(format!("unknown Jinja function '{}'", fname));
             }
-            Ok(Val::Undefined)
+            Err("attempted to call non-callable Jinja expression".into())
         }
     }
 }
@@ -1217,18 +1301,82 @@ fn eval_method(obj: Val, method: &str, args: &[Val]) -> Val {
     }
 }
 
-fn apply_filter(v: Val, name: &str, args: &[Val], kwargs: &BTreeMap<String, Val>) -> Val {
+fn format_utc_strftime(fmt: &str) -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let hour = (rem / 3600) as u32;
+    let min = ((rem % 3600) / 60) as u32;
+    let sec = (rem % 60) as u32;
+    let wday = (days + 4).rem_euclid(7) as usize; // 0=Sun..6=Sat
+
+    // Howard Hinnant civil-from-days (exact UTC proleptic Gregorian)
+    let z = days + 719468;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    if month <= 2 {
+        year += 1;
+    }
+
+    const MON_SHORT: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const MON_LONG: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ];
+    const DAY_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const DAY_LONG: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match chars.next() {
+                Some('Y') => out.push_str(&format!("{:04}", year)),
+                Some('y') => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+                Some('m') => out.push_str(&format!("{:02}", month)),
+                Some('d') => out.push_str(&format!("{:02}", day)),
+                Some('H') => out.push_str(&format!("{:02}", hour)),
+                Some('M') => out.push_str(&format!("{:02}", min)),
+                Some('S') => out.push_str(&format!("{:02}", sec)),
+                Some('b') => out.push_str(MON_SHORT[(month - 1) as usize]),
+                Some('B') => out.push_str(MON_LONG[(month - 1) as usize]),
+                Some('a') => out.push_str(DAY_SHORT[wday]),
+                Some('A') => out.push_str(DAY_LONG[wday]),
+                Some('%') => out.push('%'),
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+                None => out.push('%'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn apply_filter(v: Val, name: &str, args: &[Val], kwargs: &OrderedMap<Val>) -> Result<Val, String> {
     match name {
         "default" | "d" => {
             let def = args.first().cloned().unwrap_or(Val::Str(String::new()));
             let boolean = args.get(1).map(|x| x.is_truthy()).unwrap_or(false);
-            if !v.is_defined() || (boolean && !v.is_truthy()) { def } else { v }
+            Ok(if !v.is_defined() || (boolean && !v.is_truthy()) { def } else { v })
         }
-        "tojson" => Val::Str(v.to_json_string()),
-        "string" => Val::Str(v.to_render_string()),
-        "trim" => Val::Str(v.to_render_string().trim().to_string()),
-        "lower" => Val::Str(v.to_render_string().to_lowercase()),
-        "upper" => Val::Str(v.to_render_string().to_uppercase()),
+        "tojson" => Ok(Val::Str(v.to_json_string())),
+        "string" => Ok(Val::Str(v.to_render_string())),
+        "trim" => Ok(Val::Str(v.to_render_string().trim().to_string())),
+        "lower" => Ok(Val::Str(v.to_render_string().to_lowercase())),
+        "upper" => Ok(Val::Str(v.to_render_string().to_uppercase())),
         "length" => {
             let n = match &v {
                 Val::List(a) => a.len() as i64,
@@ -1236,22 +1384,30 @@ fn apply_filter(v: Val, name: &str, args: &[Val], kwargs: &BTreeMap<String, Val>
                 Val::Str(s) => s.chars().count() as i64,
                 _ => 0,
             };
-            Val::Int(n)
+            Ok(Val::Int(n))
         }
         "replace" => {
             let a = args.first().map(|x| x.to_render_string()).unwrap_or_default();
             let b = args.get(1).map(|x| x.to_render_string()).unwrap_or_default();
-            Val::Str(v.to_render_string().replace(&a, &b))
+            Ok(Val::Str(v.to_render_string().replace(&a, &b)))
         }
         "join" => {
             let sep = args.first().map(|x| x.to_render_string()).unwrap_or_default();
             if let Val::List(items) = v {
                 let ss: Vec<String> = items.iter().map(|x| x.to_render_string()).collect();
-                Val::Str(ss.join(&sep))
+                Ok(Val::Str(ss.join(&sep)))
             } else {
-                Val::Str(v.to_render_string())
+                Ok(Val::Str(v.to_render_string()))
             }
         }
+        "reverse" => match v {
+            Val::Str(s) => Ok(Val::Str(s.chars().rev().collect())),
+            Val::List(mut items) => {
+                items.reverse();
+                Ok(Val::List(items))
+            }
+            other => Ok(other),
+        },
         "unique" => {
             let cs = kwargs.get("case_sensitive").map(|x| x.is_truthy()).unwrap_or(false);
             if let Val::List(items) = v {
@@ -1263,38 +1419,67 @@ fn apply_filter(v: Val, name: &str, args: &[Val], kwargs: &BTreeMap<String, Val>
                     });
                     if !dup { out.push(it); }
                 }
-                Val::List(out)
+                Ok(Val::List(out))
             } else {
-                v
+                Ok(v)
             }
         }
         "sort" => {
             let cs = kwargs.get("case_sensitive").map(|x| x.is_truthy()).unwrap_or(false);
+            let attr = kwargs.get("attribute").map(|x| x.to_render_string());
             if let Val::List(mut items) = v {
                 items.sort_by(|a, b| {
-                    let sa = a.to_render_string();
-                    let sb = b.to_render_string();
-                    if cs { sa.cmp(&sb) } else { sa.to_lowercase().cmp(&sb.to_lowercase()) }
+                    let va = if let Some(ref k) = attr { a.get_attr(k) } else { a.clone() };
+                    let vb = if let Some(ref k) = attr { b.get_attr(k) } else { b.clone() };
+                    if let (Some(fa), Some(fb)) = (va.as_f64(), vb.as_f64()) {
+                        fa.total_cmp(&fb)
+                    } else {
+                        let sa = va.to_render_string();
+                        let sb = vb.to_render_string();
+                        if cs { sa.cmp(&sb) } else { sa.to_lowercase().cmp(&sb.to_lowercase()) }
+                    }
                 });
-                Val::List(items)
+                Ok(Val::List(items))
             } else {
-                v
+                Ok(v)
             }
         }
         "first" => match v {
-            Val::List(a) => a.into_iter().next().unwrap_or(Val::Undefined),
-            _ => Val::Undefined,
+            Val::List(a) => Ok(a.into_iter().next().unwrap_or(Val::Undefined)),
+            _ => Ok(Val::Undefined),
         },
         "last" => match v {
-            Val::List(a) => a.into_iter().last().unwrap_or(Val::Undefined),
-            _ => Val::Undefined,
+            Val::List(a) => Ok(a.into_iter().last().unwrap_or(Val::Undefined)),
+            _ => Ok(Val::Undefined),
         },
         "list" => match v {
-            Val::List(a) => Val::List(a),
-            Val::Str(s) => Val::List(s.chars().map(|c| Val::Str(c.to_string())).collect()),
-            _ => Val::List(Vec::new()),
+            Val::List(a) => Ok(Val::List(a)),
+            Val::Str(s) => Ok(Val::List(s.chars().map(|c| Val::Str(c.to_string())).collect())),
+            Val::Map(m) => Ok(Val::List(m.keys().map(|k| Val::Str(k.clone())).collect())),
+            _ => Ok(Val::List(Vec::new())),
         },
-        _ => v,
+        "int" => Ok(Val::Int(match v {
+            Val::Int(i) => i,
+            Val::Float(f) => f as i64,
+            Val::Bool(b) => if b { 1 } else { 0 },
+            Val::Str(s) => s.trim().parse::<i64>().unwrap_or(0),
+            _ => 0,
+        })),
+        "float" => Ok(Val::Float(match v {
+            Val::Float(f) => f,
+            Val::Int(i) => i as f64,
+            Val::Str(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+            _ => 0.0,
+        })),
+        "items" => match v {
+            Val::Map(m) => Ok(Val::List(
+                m.iter()
+                    .map(|(k, vv)| Val::List(vec![Val::Str(k.clone()), vv.clone()]))
+                    .collect(),
+            )),
+            _ => Ok(Val::List(Vec::new())),
+        },
+        other => Err(format!("unknown Jinja filter '{}'", other)),
     }
 }
 
@@ -1329,7 +1514,7 @@ fn eval_nodes(nodes: &[Node], env: &mut Env, out: &mut String) -> Result<(), Str
                 let len = items.len();
                 for (idx, item) in items.into_iter().enumerate() {
                     env.push_scope();
-                    let mut lp = BTreeMap::new();
+                    let mut lp = OrderedMap::new();
                     lp.insert("index0".into(), Val::Int(idx as i64));
                     lp.insert("index".into(), Val::Int((idx + 1) as i64));
                     lp.insert("first".into(), Val::Bool(idx == 0));
@@ -1409,7 +1594,10 @@ impl JinjaTemplate {
         globals.insert("eos_token".into(), Val::Str(eos_token.to_string()));
         globals.insert("add_generation_prompt".into(), Val::Bool(add_generation_prompt));
         globals.insert("enable_thinking".into(), Val::Bool(enable_thinking));
-        globals.insert("reasoning_effort".into(), Val::Str("low".into()));
+        globals.insert(
+            "reasoning_effort".into(),
+            if enable_thinking { Val::Str("low".into()) } else { Val::None },
+        );
         let mut env = Env::new(globals);
         let mut out = String::new();
         eval_nodes(&self.ast, &mut env, &mut out)?;

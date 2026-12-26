@@ -1,16 +1,117 @@
 //! Zero-dependency fast JSON parser for `config.json`, `.safetensors` headers, `tokenizer.json`,
-//! and `.slab` manifests (RFC 8259 compliant, handles UTF-16 surrogate pairs & scientific floats).
+//! and `.slab` manifests (RFC 8259 compliant, exact `i64` integers, insertion-ordered objects,
+//! UTF-16 surrogate pairs & scientific floats).
 
 use std::collections::HashMap;
+use std::ops::Index;
+
+/// Zero-dependency insertion-ordered string map with O(1) lookup (matches Python `dict` / JSON key order).
+#[derive(Debug, Clone)]
+pub struct OrderedMap<V> {
+    entries: Vec<(String, V)>,
+    index: HashMap<String, usize>,
+}
+
+impl<V> Default for OrderedMap<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> OrderedMap<V> {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(cap),
+            index: HashMap::with_capacity(cap),
+        }
+    }
+
+    pub fn insert(&mut self, key: String, val: V) -> Option<V> {
+        if let Some(&idx) = self.index.get(&key) {
+            Some(std::mem::replace(&mut self.entries[idx].1, val))
+        } else {
+            let idx = self.entries.len();
+            self.index.insert(key.clone(), idx);
+            self.entries.push((key, val));
+            None
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&V> {
+        self.index.get(key).map(|&i| &self.entries[i].1)
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.index.contains_key(key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &V)> {
+        self.entries.iter().map(|(k, v)| (k, v))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.entries.iter().map(|(k, _)| k)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.iter().map(|(_, v)| v)
+    }
+}
+
+impl<V> Index<&str> for OrderedMap<V> {
+    type Output = V;
+    fn index(&self, key: &str) -> &Self::Output {
+        self.get(key).expect("key not found in OrderedMap")
+    }
+}
+
+impl<V> Index<&String> for OrderedMap<V> {
+    type Output = V;
+    fn index(&self, key: &String) -> &Self::Output {
+        self.get(key.as_str()).expect("key not found in OrderedMap")
+    }
+}
+
+impl<'a, V> IntoIterator for &'a OrderedMap<V> {
+    type Item = (&'a String, &'a V);
+    type IntoIter = std::iter::Map<std::slice::Iter<'a, (String, V)>, fn(&'a (String, V)) -> (&'a String, &'a V)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        fn proj<V>(pair: &(String, V)) -> (&String, &V) {
+            (&pair.0, &pair.1)
+        }
+        self.entries.iter().map(proj::<V>)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum Json {
     Null,
     Bool(bool),
+    Int(i64),
     Num(f64),
+    /// Exact lexeme for integers overflowing `i64` (e.g. `9223372036854775809`) or
+    /// non-finite floats (e.g. `1e999`), preventing silent saturation or `null` coercion (TOOL-03).
+    BigNum(String),
     Str(String),
     Arr(Vec<Json>),
-    Obj(HashMap<String, Json>),
+    Obj(OrderedMap<Json>),
 }
 
 impl Json {
@@ -21,6 +122,9 @@ impl Json {
         };
         let v = p.parse_value()?;
         p.skip_ws();
+        if p.pos != p.b.len() {
+            return Err(format!("trailing bytes after JSON value at offset {}", p.pos));
+        }
         Ok(v)
     }
 
@@ -38,16 +142,37 @@ impl Json {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Json::Int(i) => Some(*i),
+            Json::Num(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && n.abs() < 9_007_199_254_740_992.0 =>
+            {
+                Some(*n as i64)
+            }
+            _ => None,
+        }
+    }
+
     pub fn as_f64(&self) -> Option<f64> {
         match self {
+            Json::Int(i) => Some(*i as f64),
             Json::Num(n) => Some(*n),
+            Json::BigNum(s) => s.parse::<f64>().ok().filter(|x| x.is_finite()),
             _ => None,
         }
     }
 
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Json::Num(n) if *n >= 0.0 => Some(*n as u64),
+            Json::Int(i) if *i >= 0 => Some(*i as u64),
+            Json::BigNum(s) => s.parse::<u64>().ok(),
+            Json::Num(n) if n.is_finite() && *n >= 0.0 && *n < 9_007_199_254_740_992.0 => {
+                Some(*n as u64)
+            }
             _ => None,
         }
     }
@@ -70,7 +195,7 @@ impl Json {
         }
     }
 
-    pub fn as_obj(&self) -> Option<&HashMap<String, Json>> {
+    pub fn as_obj(&self) -> Option<&OrderedMap<Json>> {
         match self {
             Json::Obj(m) => Some(m),
             _ => None,
@@ -157,6 +282,9 @@ impl<'a> Parser<'a> {
             if c == b'\\' {
                 break;
             }
+            if c < 0x20 {
+                return Err("unescaped control character in JSON string".into());
+            }
             self.pos += 1;
         }
 
@@ -168,6 +296,9 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             if c == b'"' {
                 return Ok(out);
+            }
+            if c < 0x20 {
+                return Err("unescaped control character in JSON string".into());
             }
             if c == b'\\' {
                 if self.pos >= self.b.len() {
@@ -203,7 +334,7 @@ impl<'a> Parser<'a> {
                             out.push(ch);
                         }
                     }
-                    other => out.push(other as char),
+                    other => return Err(format!("invalid JSON escape '\\{}'", other as char)),
                 }
             } else {
                 // Multi-byte UTF-8 passthrough
@@ -223,26 +354,56 @@ impl<'a> Parser<'a> {
         if self.b[self.pos] == b'-' {
             self.pos += 1;
         }
-        while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
-            self.pos += 1;
+        if self.pos >= self.b.len() || !self.b[self.pos].is_ascii_digit() {
+            return Err("invalid JSON number".into());
         }
-        if self.pos < self.b.len() && self.b[self.pos] == b'.' {
+        if self.b[self.pos] == b'0' {
             self.pos += 1;
+            if self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
+                return Err("leading zero not allowed in JSON number".into());
+            }
+        } else {
             while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
                 self.pos += 1;
             }
         }
+        let mut is_float = false;
+        if self.pos < self.b.len() && self.b[self.pos] == b'.' {
+            is_float = true;
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err("missing fractional digits in JSON number".into());
+            }
+        }
         if self.pos < self.b.len() && matches!(self.b[self.pos], b'e' | b'E') {
+            is_float = true;
             self.pos += 1;
             if self.pos < self.b.len() && matches!(self.b[self.pos], b'+' | b'-') {
                 self.pos += 1;
             }
+            let exp_start = self.pos;
             while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
                 self.pos += 1;
             }
+            if self.pos == exp_start {
+                return Err("missing exponent digits in JSON number".into());
+            }
         }
         let s = std::str::from_utf8(&self.b[start..self.pos]).map_err(|_| "bad num utf8")?;
+        if !is_float {
+            if let Ok(iv) = s.parse::<i64>() {
+                return Ok(Json::Int(iv));
+            }
+            return Ok(Json::BigNum(s.to_string()));
+        }
         let v: f64 = s.parse().map_err(|_| format!("invalid number '{}'", s))?;
+        if !v.is_finite() {
+            return Ok(Json::BigNum(s.to_string()));
+        }
         Ok(Json::Num(v))
     }
 
@@ -273,7 +434,7 @@ impl<'a> Parser<'a> {
 
     fn parse_object(&mut self) -> Result<Json, String> {
         self.pos += 1;
-        let mut map = HashMap::new();
+        let mut map = OrderedMap::new();
         self.skip_ws();
         if self.pos < self.b.len() && self.b[self.pos] == b'}' {
             self.pos += 1;

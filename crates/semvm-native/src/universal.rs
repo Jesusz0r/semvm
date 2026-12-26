@@ -112,7 +112,7 @@ struct ScalelessQkRopeArgs {
     rms_eps: f32,
     qk_scale_factor: f32,
     use_rope: u32,
-    _p0: u32,
+    rot_dim: u32,
     _p1: u32,
     _p2: u32,
 }
@@ -164,6 +164,28 @@ struct SplitQGateArgs {
     head_dim: u32,
     _p0: u32,
     _p1: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct HcStreamArgs {
+    hc: u32,
+    dim: u32,
+    lowrank: u32,
+    flags: u32,
+    eps: f32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct PleConvArgs {
+    hc_dim: u32,
+    k_size: u32,
+    dilation: u32,
+    is_bf16: u32,
 }
 
 #[repr(C)]
@@ -549,8 +571,39 @@ impl KvCacheMode {
     }
 }
 
-#[allow(dead_code)]
-const PREFILL_CHUNK: usize = 64;
+pub const PREFILL_CHUNK_SIZE: usize = 256;
+
+/// Compute safe ring-buffer capacity for a layer with optional sliding window `sw`.
+/// During batched prefill of size `batch_chunk`, positions `[pos_start .. pos_start + B)`
+/// are written before attention reads `[pos_start - sw + 1 .. pos_start + B)`, so the ring
+/// MUST hold at least `sw + B - 1` entries (capped at `max_seq`) to avoid overwriting active history.
+pub fn plan_kv_cap(max_seq: usize, sliding_window: usize, batch_chunk: usize) -> usize {
+    if sliding_window == 0 {
+        max_seq
+    } else {
+        max_seq.min(sliding_window.saturating_add(batch_chunk.saturating_sub(1)))
+    }
+}
+
+/// Validate that `head_dim` is supported by our Metal FWHT kernels (`rht4` / `rht2`).
+pub fn supports_rht_head_dim(head_dim: usize) -> bool {
+    matches!(head_dim, 64 | 96 | 128 | 256)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolGenStatus {
+    Complete,
+    BudgetExhausted,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolGenOutcome {
+    pub tokens: Vec<u32>,
+    pub backtracks: usize,
+    pub status: ToolGenStatus,
+    pub kv_corrupted: bool,
+}
 
 struct PrefillScratch {
     tok_ids: MetalBuf,
@@ -704,6 +757,17 @@ pub struct ModelSpec {
     pub linear_num_value_heads: usize,
     pub linear_key_head_dim: usize,
     pub linear_value_head_dim: usize,
+    pub hc_count: usize,
+    pub hc_lowrank: usize,
+    pub gdn_gate_sigmoid: bool,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub ngram_vocab_size_base: usize,
+    pub ple_embed_dim: usize,
+    pub ple_conv_kernel_size: usize,
+    pub ple_seed: u64,
+    pub ple_eos_token_id: i64,
+    pub ple_layer_ids: Vec<usize>,
 }
 
 impl ModelSpec {
@@ -724,7 +788,10 @@ impl ModelSpec {
         let num_hidden_layers = tc.get("num_hidden_layers").and_then(|x| x.as_usize()).ok_or("missing num_hidden_layers")?;
         let num_attention_heads = tc.get("num_attention_heads").and_then(|x| x.as_usize()).ok_or("missing num_attention_heads")?;
         let num_key_value_heads = tc.get("num_key_value_heads").and_then(|x| x.as_usize()).unwrap_or(num_attention_heads);
-        let head_dim = tc.get("head_dim").and_then(|x| x.as_usize()).unwrap_or(hidden_size / num_attention_heads);
+        let head_dim = tc
+            .get("head_dim")
+            .and_then(|x| x.as_usize())
+            .unwrap_or_else(|| hidden_size / num_attention_heads.max(1));
         let intermediate_size = tc.get("intermediate_size").and_then(|x| x.as_usize()).unwrap_or(hidden_size * 4);
         let vocab_size = tc.get("vocab_size").and_then(|x| x.as_usize()).ok_or("missing vocab_size")?;
 
@@ -839,6 +906,29 @@ impl ModelSpec {
         let linear_num_value_heads = tc.get("linear_num_value_heads").and_then(|x| x.as_usize()).unwrap_or(0);
         let linear_key_head_dim = tc.get("linear_key_head_dim").and_then(|x| x.as_usize()).unwrap_or(0);
         let linear_value_head_dim = tc.get("linear_value_head_dim").and_then(|x| x.as_usize()).unwrap_or(0);
+        let hc_count = tc.get("hc_count").and_then(|x| x.as_usize()).unwrap_or(1).max(1);
+        let hc_lowrank = tc.get("hc_lowrank").and_then(|x| x.as_usize()).unwrap_or(0);
+        let gdn_gate_sigmoid = tc
+            .get("output_gate_type")
+            .and_then(|x| x.as_str())
+            .map(|s| s == "sigmoid")
+            .unwrap_or(false);
+        let ngram_size = tc.get("ngram_size").and_then(|x| x.as_usize()).unwrap_or(0);
+        let heads_per_ngram = tc.get("heads_per_ngram").and_then(|x| x.as_usize()).unwrap_or(0);
+        let ngram_vocab_size_base = tc.get("ngram_vocab_size_base").and_then(|x| x.as_usize()).unwrap_or(0);
+        let ple_embed_dim = tc.get("ple_embed_dim").and_then(|x| x.as_usize()).unwrap_or(0);
+        let ple_conv_kernel_size = tc.get("ple_conv_kernel_size").and_then(|x| x.as_usize()).unwrap_or(4);
+        let ple_seed = tc.get("seed").and_then(|x| x.as_u64()).unwrap_or(1234);
+        let ple_eos_token_id = match tc.get("eos_token_id").or_else(|| root.get("eos_token_id")) {
+            Some(Json::Arr(a)) => a.first().and_then(|x| x.as_i64()).unwrap_or(0),
+            Some(v) => v.as_i64().unwrap_or(0),
+            None => 0,
+        };
+        let ple_layer_ids: Vec<usize> = tc
+            .get("ple_layer_ids")
+            .and_then(|x| x.as_arr())
+            .map(|a| a.iter().filter_map(|v| v.as_usize()).collect())
+            .unwrap_or_default();
 
         Ok(Self {
             model_type,
@@ -877,7 +967,61 @@ impl ModelSpec {
             linear_num_value_heads,
             linear_key_head_dim,
             linear_value_head_dim,
+            hc_count,
+            hc_lowrank,
+            gdn_gate_sigmoid,
+            ngram_size,
+            heads_per_ngram,
+            ngram_vocab_size_base,
+            ple_embed_dim,
+            ple_conv_kernel_size,
+            ple_seed,
+            ple_eos_token_id,
+            ple_layer_ids,
         })
+    }
+
+    /// Strict model geometry and Metal kernel precondition validation (GEO-01).
+    pub fn validate(&self, max_seq: usize) -> Result<(), String> {
+        if max_seq == 0 {
+            return Err("invalid max_seq: must be > 0".into());
+        }
+        if self.hidden_size == 0 || self.num_hidden_layers == 0 || self.vocab_size == 0 {
+            return Err(format!(
+                "invalid model dimensions: hidden={}, layers={}, vocab={}",
+                self.hidden_size, self.num_hidden_layers, self.vocab_size
+            ));
+        }
+        if self.num_attention_heads == 0 || self.num_key_value_heads == 0 {
+            return Err(format!(
+                "invalid attention head counts: n_heads={}, n_kv_heads={}",
+                self.num_attention_heads, self.num_key_value_heads
+            ));
+        }
+        if self.num_attention_heads % self.num_key_value_heads != 0 {
+            return Err(format!(
+                "incompatible GQA geometry: n_heads={} is not divisible by n_kv_heads={}",
+                self.num_attention_heads, self.num_key_value_heads
+            ));
+        }
+        if self.head_dim == 0 || self.head_dim % 2 != 0 || self.head_dim > 256 {
+            return Err(format!(
+                "unsupported head_dim={} (must be even and in 2..=256)",
+                self.head_dim
+            ));
+        }
+        if self.rot_dim == 0 || self.rot_dim % 2 != 0 || self.rot_dim > self.head_dim {
+            return Err(format!(
+                "unsupported rot_dim={} for head_dim={} (must be even and <= head_dim)",
+                self.rot_dim, self.head_dim
+            ));
+        }
+        if self.layer_use_rope.len() < self.num_hidden_layers
+            || self.layer_sliding_window.len() < self.num_hidden_layers
+        {
+            return Err("layer schedule vectors shorter than num_hidden_layers".into());
+        }
+        Ok(())
     }
 }
 
@@ -987,6 +1131,7 @@ enum LayerMixer {
         q_norm: Option<(MetalBuf, bool)>,
         k_norm: Option<(MetalBuf, bool)>,
         kv_cap: usize,
+        oldest_resident: usize,
         k_cache: MetalBuf,
         v_cache: MetalBuf,
         k_scales: MetalBuf,
@@ -1011,13 +1156,291 @@ enum LayerMixer {
     },
 }
 
+struct HyperConnection {
+    hc_norm: MetalBuf,
+    hc_norm_bf16: bool,
+    down: UniversalLinear,
+    up: UniversalLinear,
+    use_combine: bool,
+}
+
+impl HyperConnection {
+    fn load(
+        store: &SafetensorsStore,
+        ctx: &MetalCtx,
+        prefix: &str,
+        hc_dim: usize,
+        lowrank: usize,
+        use_combine: bool,
+    ) -> Result<Self, String> {
+        let (nm, hc_norm) = store.load_metal_flex(ctx, &format!("{}.hc_norm.weight", prefix))?;
+        let down = UniversalLinear::load_auto(store, ctx, &format!("{}.input_mix_weight_down", prefix), hc_dim)?;
+        let up = UniversalLinear::load_auto(store, ctx, &format!("{}.input_mix_weight_up", prefix), lowrank)?;
+        Ok(Self {
+            hc_norm,
+            hc_norm_bf16: nm.dtype == DType::BF16,
+            down,
+            up,
+            use_combine,
+        })
+    }
+}
+
+enum LayerNormKind {
+    Standard(MetalBuf, bool),
+    Hyper(HyperConnection),
+}
+
+struct PleTableRef {
+    w_key: String,
+    s_key: Option<String>,
+    b_key: Option<String>,
+    bits: u32,
+    group_size: usize,
+    is_bf16: bool,
+    w_row_bytes: usize,
+    sb_row_bytes: usize,
+}
+
+/// Zero-RAM MMAP/NVMe Per-Layer N-gram Embedding (PLE / Engram) module.
+/// Keeps multi-GB n-gram embedding tables on SSD (`pread()` ~1 KB/token) using 0 MB GPU RAM!
+struct ZeroRamPleLayer {
+    ngram_size: usize,
+    heads_per_ngram: usize,
+    head_dim: usize,
+    eos_id: i64,
+    mults: Vec<i64>,
+    sizes: Vec<i64>,
+    tables: Vec<PleTableRef>,
+    token_hist: Vec<i64>,
+    key_proj: UniversalLinear,
+    value_proj: UniversalLinear,
+    norm_key: (MetalBuf, bool),
+    norm_query: (MetalBuf, bool),
+    norm_conv: (MetalBuf, bool),
+    conv1d_w: (MetalBuf, bool),
+    conv_state: MetalBuf,
+    conv_k: usize,
+    conv_dilation: usize,
+}
+
+fn ple_is_prime(v: u64) -> bool {
+    if v < 2 { return false; }
+    if v % 2 == 0 { return v == 2; }
+    let mut d = 3u64;
+    while d * d <= v {
+        if v % d == 0 { return false; }
+        d += 2;
+    }
+    true
+}
+
+fn ple_nth_prime_after(start: u64, count: usize) -> u64 {
+    let mut p = start;
+    for _ in 0..count {
+        p += 1;
+        while !ple_is_prime(p) {
+            p += 1;
+        }
+    }
+    p
+}
+
+fn ple_splitmix64(mut v: u64) -> u64 {
+    v = v.wrapping_add(0x9E3779B97F4A7C15);
+    v = (v ^ (v >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    v = (v ^ (v >> 27)).wrapping_mul(0x94D049BB133111EB);
+    v ^ (v >> 31)
+}
+
+impl ZeroRamPleLayer {
+    fn load(
+        store: &SafetensorsStore,
+        ctx: &MetalCtx,
+        layer_prefix: &str,
+        ple_index: usize,
+        spec: &ModelSpec,
+    ) -> Result<Self, String> {
+        let pp = format!("{}.ple", layer_prefix);
+        let ngram_size = spec.ngram_size.max(2);
+        let heads_per_ngram = spec.heads_per_ngram.max(1);
+        let ngram_heads = (ngram_size - 1) * heads_per_ngram;
+        let head_dim = spec.ple_embed_dim / ngram_heads.max(1);
+        let hc_dim = spec.hc_count * spec.hidden_size;
+
+        let mut sizes = Vec::with_capacity(ngram_heads);
+        let mut tables = Vec::with_capacity(ngram_heads);
+        for h in 0..ngram_heads {
+            let g = ple_index * ngram_heads + h;
+            let sz = ple_nth_prime_after(spec.ngram_vocab_size_base.saturating_sub(1) as u64, g + 1);
+            sizes.push(sz as i64);
+
+            let tbase = format!("{}.ple_embedding.ngram_embedding.{}", pp, h);
+            let w_key = store
+                .resolve_name(&format!("{}.weight", tbase))
+                .ok_or_else(|| format!("missing PLE n-gram table '{}.weight'", tbase))?;
+            let wm = store.meta(&w_key).ok_or("missing PLE weight meta")?.clone();
+            let s_key = store.resolve_name(&format!("{}.scales", tbase));
+            let b_key = store.resolve_name(&format!("{}.biases", tbase));
+            let (bits, group_size, is_bf16, w_row_bytes, sb_row_bytes) =
+                if let (Some(ref sk), Some(_)) = (&s_key, &b_key) {
+                    let sm = store.meta(sk).ok_or("missing PLE scales meta")?;
+                    let n_groups = *sm.shape.last().unwrap_or(&1);
+                    let gs = head_dim / n_groups.max(1);
+                    let b = ((wm.shape[1] * 32) / head_dim.max(1)) as u32;
+                    (b, gs, sm.dtype == DType::BF16, wm.shape[1] * 4, n_groups * 2)
+                } else {
+                    (0, head_dim, wm.dtype == DType::BF16, head_dim * 2, 0)
+                };
+            tables.push(PleTableRef {
+                w_key,
+                s_key,
+                b_key,
+                bits,
+                group_size,
+                is_bf16,
+                w_row_bytes,
+                sb_row_bytes,
+            });
+        }
+
+        let half = ((i64::MAX as u64) / (spec.vocab_size.max(1) as u64) / 2).max(1);
+        let seed = spec.ple_seed.wrapping_add(10007u64.wrapping_mul(ple_index as u64));
+        let mults: Vec<i64> = (0..ngram_size)
+            .map(|i| {
+                let sm = ple_splitmix64(
+                    seed.wrapping_add(0x9E3779B97F4A7C15u64.wrapping_mul((i + 1) as u64)),
+                );
+                (2 * (sm % half) + 1) as i64
+            })
+            .collect();
+
+        let key_proj = UniversalLinear::load_auto(store, ctx, &format!("{}.key_proj", pp), spec.ple_embed_dim)?;
+        let value_proj = UniversalLinear::load_auto(store, ctx, &format!("{}.value_proj", pp), spec.ple_embed_dim)?;
+        let (km, kb) = store.load_metal_flex(ctx, &format!("{}.norm_key.weight", pp))?;
+        let (qm, qb) = store.load_metal_flex(ctx, &format!("{}.norm_query.weight", pp))?;
+        let (cm, cb) = store.load_metal_flex(ctx, &format!("{}.norm_conv.weight", pp))?;
+        let (wm, wb) = store.load_metal_flex(ctx, &format!("{}.conv1d.weight", pp))?;
+
+        let conv_k = spec.ple_conv_kernel_size.max(1);
+        let conv_dilation = ngram_size;
+        let state_len = (conv_k - 1) * conv_dilation;
+        let conv_state = ctx.alloc((state_len * hc_dim * 4).max(16))?;
+
+        Ok(Self {
+            ngram_size,
+            heads_per_ngram,
+            head_dim,
+            eos_id: spec.ple_eos_token_id,
+            mults,
+            sizes,
+            tables,
+            token_hist: vec![spec.ple_eos_token_id; ngram_size - 1],
+            key_proj,
+            value_proj,
+            norm_key: (kb, km.dtype == DType::BF16),
+            norm_query: (qb, qm.dtype == DType::BF16),
+            norm_conv: (cb, cm.dtype == DType::BF16),
+            conv1d_w: (wb, wm.dtype == DType::BF16),
+            conv_state,
+            conv_k,
+            conv_dilation,
+        })
+    }
+
+    fn reset(&mut self) {
+        for x in &mut self.token_hist {
+            *x = self.eos_id;
+        }
+        let len = self.conv_state.len();
+        unsafe {
+            std::ptr::write_bytes(self.conv_state.as_mut_ptr(), 0, len);
+        }
+    }
+
+    /// Execute 0-RAM n-gram `pread()` lookup for 1 token directly into `out_f32[0..ple_embed_dim]`!
+    fn lookup_into(&mut self, store: &SafetensorsStore, token_id: u32, out_f32: &mut [f32]) -> Result<(), String> {
+        let n = self.ngram_size;
+        let eos = self.eos_id;
+        let mut tokens = vec![eos; n];
+        tokens[0] = token_id as i64;
+        if n >= 2 {
+            tokens[1] = self.token_hist[n - 2];
+        }
+        for s in 2..n {
+            tokens[s] = if tokens[s - 1] == eos {
+                eos
+            } else {
+                self.token_hist[n - 1 - s]
+            };
+        }
+        if n >= 2 {
+            for i in 0..n - 2 {
+                self.token_hist[i] = self.token_hist[i + 1];
+            }
+            self.token_hist[n - 2] = token_id as i64;
+        }
+
+        let mut mixed = tokens[0].wrapping_mul(self.mults[0]);
+        let mut w_buf = Vec::new();
+        let mut s_buf = Vec::new();
+        let mut b_buf = Vec::new();
+
+        for s in 1..n {
+            mixed ^= tokens[s].wrapping_mul(self.mults[s]);
+            let lo = (s - 1) * self.heads_per_ngram;
+            for h in lo..lo + self.heads_per_ngram {
+                let row = mixed.rem_euclid(self.sizes[h]) as usize;
+                let t = &self.tables[h];
+                let dst = &mut out_f32[h * self.head_dim..(h + 1) * self.head_dim];
+                w_buf.resize(t.w_row_bytes, 0);
+                store.read_tensor_range(&t.w_key, row * t.w_row_bytes, &mut w_buf)?;
+                if t.bits == 0 {
+                    let u16s = unsafe {
+                        std::slice::from_raw_parts(w_buf.as_ptr() as *const u16, self.head_dim)
+                    };
+                    for i in 0..self.head_dim {
+                        dst[i] = if t.is_bf16 {
+                            f32::from_bits((u16s[i] as u32) << 16)
+                        } else {
+                            f16_to_f32(u16s[i])
+                        };
+                    }
+                } else {
+                    s_buf.resize(t.sb_row_bytes, 0);
+                    b_buf.resize(t.sb_row_bytes, 0);
+                    store.read_tensor_range(t.s_key.as_ref().unwrap(), row * t.sb_row_bytes, &mut s_buf)?;
+                    store.read_tensor_range(t.b_key.as_ref().unwrap(), row * t.sb_row_bytes, &mut b_buf)?;
+                    let n_groups = self.head_dim / t.group_size;
+                    let s_u16 = unsafe { std::slice::from_raw_parts(s_buf.as_ptr() as *const u16, n_groups) };
+                    let b_u16 = unsafe { std::slice::from_raw_parts(b_buf.as_ptr() as *const u16, n_groups) };
+                    let mask = (1u32 << t.bits) - 1;
+                    for c in 0..self.head_dim {
+                        let g = c / t.group_size;
+                        let sc = if t.is_bf16 { f32::from_bits((s_u16[g] as u32) << 16) } else { f16_to_f32(s_u16[g]) };
+                        let bi = if t.is_bf16 { f32::from_bits((b_u16[g] as u32) << 16) } else { f16_to_f32(b_u16[g]) };
+                        let bit_off = c * (t.bits as usize);
+                        let bo = bit_off >> 3;
+                        let sh = bit_off & 7;
+                        let mut wd = w_buf[bo] as u32;
+                        if sh + (t.bits as usize) > 8 && bo + 1 < w_buf.len() {
+                            wd |= (w_buf[bo + 1] as u32) << 8;
+                        }
+                        dst[c] = ((wd >> sh) & mask) as f32 * sc + bi;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 struct UniversalLayer {
-    in_norm: MetalBuf,
-    in_norm_bf16: bool,
-    post_norm: MetalBuf,
-    post_norm_bf16: bool,
+    in_norm: LayerNormKind,
+    post_norm: LayerNormKind,
     pre_ffn_norm: Option<(MetalBuf, bool)>,
     post_ffn_norm: Option<(MetalBuf, bool)>,
+    ple: Option<ZeroRamPleLayer>,
     mixer: LayerMixer,
     ffn: LayerFfn,
 }
@@ -1125,6 +1548,14 @@ struct UniversalPipes {
     embed_batch_gguf: LazyPipe,
     qmv_gguf: LazyPipe,
     qmm_simd_gguf: LazyPipe,
+    tile_stream_f32: LazyPipe,
+    zero_buf_f32: LazyPipe,
+    group_rms_norm_f32: LazyPipe,
+    hc_silu_scale_inject: LazyPipe,
+    hc_mix_streams: LazyPipe,
+    hc_inject_streams: LazyPipe,
+    ple_gate_mul: LazyPipe,
+    ple_dilated_conv1d_silu_add: LazyPipe,
 }
 
 impl UniversalPipes {
@@ -1190,6 +1621,14 @@ impl UniversalPipes {
             embed_batch_gguf: LazyPipe::new("embed_batch_gguf"),
             qmv_gguf: LazyPipe::new("qmv_gguf"),
             qmm_simd_gguf: LazyPipe::new("qmm_simd_gguf"),
+            tile_stream_f32: LazyPipe::new("tile_stream_f32"),
+            zero_buf_f32: LazyPipe::new("zero_buf_f32"),
+            group_rms_norm_f32: LazyPipe::new("group_rms_norm_f32"),
+            hc_silu_scale_inject: LazyPipe::new("hc_silu_scale_inject"),
+            hc_mix_streams: LazyPipe::new("hc_mix_streams"),
+            hc_inject_streams: LazyPipe::new("hc_inject_streams"),
+            ple_gate_mul: LazyPipe::new("ple_gate_mul"),
+            ple_dilated_conv1d_silu_add: LazyPipe::new("ple_dilated_conv1d_silu_add"),
         }
     }
 }
@@ -1229,15 +1668,30 @@ pub struct UniversalEngine {
     pipes: UniversalPipes,
     embed: UniversalLinear,
     lm_head: Option<UniversalLinear>,
-    final_norm: MetalBuf,
-    final_norm_bf16: bool,
+    final_norm: Option<(MetalBuf, bool)>,
+    final_hc_mixer: Option<HyperConnection>,
     layers: Vec<UniversalLayer>,
+    ple_store: Option<SafetensorsStore>,
     arena: Option<MetalSlabArena>,
     spectral: Option<SpectralHeadBufs>,
 
     // Reusable scratch
     dummy: MetalBuf,
     h: MetalBuf,
+    hyper: MetalBuf,
+    hc_normed: MetalBuf,
+    hc_down: MetalBuf,
+    hc_w_low: MetalBuf,
+    hc_w_up: MetalBuf,
+    hc_inject: MetalBuf,
+    sub_out: MetalBuf,
+    ple_emb: MetalBuf,
+    ple_key_raw: MetalBuf,
+    ple_key: MetalBuf,
+    ple_val: MetalBuf,
+    ple_query: MetalBuf,
+    ple_gated: MetalBuf,
+    ple_norm_conv: MetalBuf,
     norm_out: MetalBuf,
     q_and_gate_buf: MetalBuf,
     q_buf: MetalBuf,
@@ -1290,6 +1744,7 @@ pub struct UniversalEngine {
     pub active_kv_mode: KvCacheMode,
     pub kv_cache_bytes: usize,
     pub kv_len: usize,
+    rht_mean_prefix_len: usize,
     pub load_ms: f64,
 }
 
@@ -1302,6 +1757,7 @@ impl UniversalEngine {
         let t0 = Instant::now();
         let gf = GgufFile::open(gguf_path)?;
         let spec = gf.build_model_spec()?;
+        spec.validate(opts.max_seq)?;
         let ctx = MetalCtx::new()?;
         let pipes = Self::build_pipes();
 
@@ -1317,7 +1773,7 @@ impl UniversalEngine {
         let total_fp16_kv: usize = (0..spec.num_hidden_layers)
             .map(|l| {
                 let sw = spec.layer_sliding_window[l] as usize;
-                let cap = if sw > 0 { opts.max_seq.min(sw) } else { opts.max_seq };
+                let cap = plan_kv_cap(opts.max_seq, sw, PREFILL_CHUNK_SIZE);
                 2 * spec.num_key_value_heads * cap * spec.head_dim * 2
             })
             .sum();
@@ -1325,19 +1781,32 @@ impl UniversalEngine {
             KvCacheMode::Auto => {
                 let ws = ctx.info().working_set_bytes as usize;
                 if (file_bytes + total_fp16_kv) * 10 > ws * 8 || total_fp16_kv > 512 * 1024 * 1024 {
-                    KvCacheMode::Rht4
+                    if supports_rht_head_dim(spec.head_dim) {
+                        KvCacheMode::Rht4
+                    } else {
+                        KvCacheMode::Q8
+                    }
                 } else {
                     KvCacheMode::Fp16
                 }
             }
-            explicit => explicit,
+            explicit => {
+                if explicit.uses_rht() && !supports_rht_head_dim(spec.head_dim) {
+                    return Err(format!(
+                        "KV mode '{}' requires head_dim in {{64, 96, 128, 256}}, got head_dim={}",
+                        explicit.name(),
+                        spec.head_dim
+                    ));
+                }
+                explicit
+            }
         };
 
         let mut kv_cache_bytes = 0usize;
         let mut layers = Vec::with_capacity(spec.num_hidden_layers);
         for l in 0..spec.num_hidden_layers {
             let sw = spec.layer_sliding_window[l] as usize;
-            let kv_cap = if sw > 0 { opts.max_seq.min(sw) } else { opts.max_seq };
+            let kv_cap = plan_kv_cap(opts.max_seq, sw, PREFILL_CHUNK_SIZE);
             let data_bytes = spec.num_key_value_heads * kv_cap * active_kv_mode.data_bytes_per_vec(spec.head_dim);
             let scale_bytes = if active_kv_mode.has_scales() { spec.num_key_value_heads * kv_cap * 2 } else { 16 };
             let mu_bytes = if active_kv_mode.uses_rht() { spec.num_key_value_heads * spec.head_dim * 4 } else { 16 };
@@ -1377,18 +1846,26 @@ impl UniversalEngine {
             } else {
                 None
             };
+            match (&q_norm, &k_norm) {
+                (Some((_, qbf)), Some((_, kbf))) if qbf != kbf => {
+                    return Err(format!("layer {}: q_norm/k_norm dtype mismatch", l));
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(format!("layer {}: asymmetric q_norm/k_norm is not supported", l));
+                }
+                _ => {}
+            }
 
             let gate = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_gate.weight", p), None)?;
             let up = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_up.weight", p), None)?;
             let down = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_down.weight", p), None)?;
 
             layers.push(UniversalLayer {
-                in_norm,
-                in_norm_bf16,
-                post_norm,
-                post_norm_bf16,
+                in_norm: LayerNormKind::Standard(in_norm, in_norm_bf16),
+                post_norm: LayerNormKind::Standard(post_norm, post_norm_bf16),
                 pre_ffn_norm,
                 post_ffn_norm,
+                ple: None,
                 mixer: LayerMixer::Attention {
                     q_proj,
                     k_proj,
@@ -1399,6 +1876,7 @@ impl UniversalEngine {
                     q_norm,
                     k_norm,
                     kv_cap,
+                    oldest_resident: 0,
                     k_cache: ctx.alloc(data_bytes)?,
                     v_cache: ctx.alloc(data_bytes)?,
                     k_scales: ctx.alloc(scale_bytes)?,
@@ -1418,6 +1896,20 @@ impl UniversalEngine {
         Ok(Self {
             dummy: ctx.alloc(64)?,
             h: ctx.alloc(h_dim * 4)?,
+            hyper: ctx.alloc(16)?,
+            hc_normed: ctx.alloc(16)?,
+            hc_down: ctx.alloc(16)?,
+            hc_w_low: ctx.alloc(16)?,
+            hc_w_up: ctx.alloc(16)?,
+            hc_inject: ctx.alloc(16)?,
+            sub_out: ctx.alloc(16)?,
+            ple_emb: ctx.alloc(16)?,
+            ple_key_raw: ctx.alloc(16)?,
+            ple_key: ctx.alloc(16)?,
+            ple_val: ctx.alloc(16)?,
+            ple_query: ctx.alloc(16)?,
+            ple_gated: ctx.alloc(16)?,
+            ple_norm_conv: ctx.alloc(16)?,
             norm_out: ctx.alloc(h_dim * 4)?,
             q_and_gate_buf: ctx.alloc(16)?,
             q_buf: ctx.alloc(q_dim * 4)?,
@@ -1471,14 +1963,16 @@ impl UniversalEngine {
             pipes,
             embed,
             lm_head,
-            final_norm,
-            final_norm_bf16,
+            final_norm: Some((final_norm, final_norm_bf16)),
+            final_hc_mixer: None,
             layers,
+            ple_store: None,
             arena: None,
             spectral: None,
             active_kv_mode,
             kv_cache_bytes,
             kv_len: 0,
+            rht_mean_prefix_len: 0,
             load_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })
     }
@@ -1489,6 +1983,7 @@ impl UniversalEngine {
         }
         let t0 = Instant::now();
         let spec = ModelSpec::detect(model_dir)?;
+        spec.validate(opts.max_seq)?;
         let ctx = MetalCtx::new()?;
         let store = SafetensorsStore::open_dir(model_dir)?;
         let pipes = Self::build_pipes();
@@ -1499,14 +1994,28 @@ impl UniversalEngine {
         } else {
             None
         };
-        let (fnm, final_norm) = store.load_metal_flex(&ctx, "model.norm.weight")?;
-        let final_norm_bf16 = fnm.dtype == DType::BF16;
+        let hc_dim = spec.hc_count * spec.hidden_size;
+        let (final_norm, final_hc_mixer) =
+            if store.resolve_name("model.hyper_connection_mixer.hc_norm.weight").is_some() {
+                let mixer = HyperConnection::load(
+                    &store,
+                    &ctx,
+                    "model.hyper_connection_mixer",
+                    hc_dim,
+                    spec.hc_lowrank,
+                    false,
+                )?;
+                (None, Some(mixer))
+            } else {
+                let (fnm, fn_buf) = store.load_metal_flex(&ctx, "model.norm.weight")?;
+                (Some((fn_buf, fnm.dtype == DType::BF16)), None)
+            };
 
         // Hardware-relative auto KV-cache planner!
         let total_fp16_kv: usize = (0..spec.num_hidden_layers)
             .map(|l| {
                 let sw = spec.layer_sliding_window[l] as usize;
-                let cap = if sw > 0 { opts.max_seq.min(sw) } else { opts.max_seq };
+                let cap = plan_kv_cap(opts.max_seq, sw, PREFILL_CHUNK_SIZE);
                 2 * spec.num_key_value_heads * cap * spec.head_dim * 2
             })
             .sum();
@@ -1523,25 +2032,83 @@ impl UniversalEngine {
                     }
                 }
                 if (ckpt_bytes + total_fp16_kv) * 10 > ws * 8 || total_fp16_kv > 512 * 1024 * 1024 {
-                    KvCacheMode::Rht4
+                    if supports_rht_head_dim(spec.head_dim) {
+                        KvCacheMode::Rht4
+                    } else {
+                        KvCacheMode::Q8
+                    }
                 } else {
                     KvCacheMode::Fp16
                 }
             }
-            explicit => explicit,
+            explicit => {
+                if explicit.uses_rht() && !supports_rht_head_dim(spec.head_dim) {
+                    return Err(format!(
+                        "KV mode '{}' requires head_dim in {{64, 96, 128, 256}}, got head_dim={}",
+                        explicit.name(),
+                        spec.head_dim
+                    ));
+                }
+                explicit
+            }
         };
 
         let mut kv_cache_bytes = 0usize;
         let mut layers = Vec::with_capacity(spec.num_hidden_layers);
         let mut has_moe_layers = false;
         let mut has_fused_q_gate = false;
+        let mut has_hyper_conn = final_hc_mixer.is_some();
+        let mut has_ple = false;
         let mut max_conv_dim = 0usize;
         let mut max_val_dim = 0usize;
 
         for l in 0..spec.num_hidden_layers {
             let p = format!("model.layers.{}", l);
-            let (inm, in_norm) = store.load_metal_flex(&ctx, &format!("{}.input_layernorm.weight", p))?;
-            let (pnm, post_norm) = store.load_metal_flex(&ctx, &format!("{}.post_attention_layernorm.weight", p))?;
+            let in_norm = if store
+                .resolve_name(&format!("{}.attn_hyper_connection.hc_norm.weight", p))
+                .is_some()
+            {
+                has_hyper_conn = true;
+                LayerNormKind::Hyper(HyperConnection::load(
+                    &store,
+                    &ctx,
+                    &format!("{}.attn_hyper_connection", p),
+                    hc_dim,
+                    spec.hc_lowrank,
+                    true,
+                )?)
+            } else {
+                let (inm, b) = store.load_metal_flex(&ctx, &format!("{}.input_layernorm.weight", p))?;
+                LayerNormKind::Standard(b, inm.dtype == DType::BF16)
+            };
+            let post_norm = if store
+                .resolve_name(&format!("{}.mlp_hyper_connection.hc_norm.weight", p))
+                .is_some()
+            {
+                has_hyper_conn = true;
+                LayerNormKind::Hyper(HyperConnection::load(
+                    &store,
+                    &ctx,
+                    &format!("{}.mlp_hyper_connection", p),
+                    hc_dim,
+                    spec.hc_lowrank,
+                    true,
+                )?)
+            } else {
+                let (pnm, b) = store.load_metal_flex(&ctx, &format!("{}.post_attention_layernorm.weight", p))?;
+                LayerNormKind::Standard(b, pnm.dtype == DType::BF16)
+            };
+            let ple = if store.resolve_name(&format!("{}.ple.key_proj.weight", p)).is_some() {
+                has_ple = true;
+                let ple_idx = spec
+                    .ple_layer_ids
+                    .iter()
+                    .position(|&id| id == l + 1)
+                    .unwrap_or(0);
+                Some(ZeroRamPleLayer::load(&store, &ctx, &p, ple_idx, &spec)?)
+            } else {
+                None
+            };
             let pre_ffn_norm = if store.resolve_name(&format!("{}.pre_feedforward_layernorm.weight", p)).is_some() {
                 let (m, b) = store.load_metal_flex(&ctx, &format!("{}.pre_feedforward_layernorm.weight", p))?;
                 Some((b, m.dtype == DType::BF16))
@@ -1594,7 +2161,7 @@ impl UniversalEngine {
                 }
             } else {
                 let sw = spec.layer_sliding_window[l] as usize;
-                let kv_cap = if sw > 0 { opts.max_seq.min(sw) } else { opts.max_seq };
+                let kv_cap = plan_kv_cap(opts.max_seq, sw, PREFILL_CHUNK_SIZE);
                 let data_bytes = spec.num_key_value_heads * kv_cap * active_kv_mode.data_bytes_per_vec(spec.head_dim);
                 let scale_bytes = if active_kv_mode.has_scales() {
                     spec.num_key_value_heads * kv_cap * 2
@@ -1633,6 +2200,15 @@ impl UniversalEngine {
                 } else {
                     None
                 };
+                match (&q_norm, &k_norm) {
+                    (Some((_, qbf)), Some((_, kbf))) if qbf != kbf => {
+                        return Err(format!("layer {}: q_norm/k_norm dtype mismatch", l));
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(format!("layer {}: asymmetric q_norm/k_norm is not supported", l));
+                    }
+                    _ => {}
+                }
                 LayerMixer::Attention {
                     q_proj,
                     k_proj,
@@ -1643,6 +2219,7 @@ impl UniversalEngine {
                     q_norm,
                     k_norm,
                     kv_cap,
+                    oldest_resident: 0,
                     k_cache: ctx.alloc(data_bytes)?,
                     v_cache: ctx.alloc(data_bytes)?,
                     k_scales: ctx.alloc(scale_bytes)?,
@@ -1692,37 +2269,46 @@ impl UniversalEngine {
                     && l + 2 < spec.num_hidden_layers;
                 let (down, down_t) = if can_sparse {
                     let cache_path = model_dir.join(format!(".semvm_cache/w_down_t_l{}.safetensors", l));
-                    if cache_path.exists() {
-                        if let Ok(sf) = SafetensorsFile::open(&cache_path) {
-                            if let (Ok((_, wt)), Ok((_, st)), Ok((_, bt))) = (
-                                sf.load_metal(&ctx, "w"),
-                                sf.load_metal(&ctx, "s"),
-                                sf.load_metal(&ctx, "b"),
-                            ) {
-                                (None, Some(SparseDownT { w_t: wt, s_t: st, b_t: bt }))
+                    let d_ff = gate.out_dim;
+                    let d_m = spec.hidden_size;
+                    let loaded_cached = if cache_path.exists() && d_m % 64 == 0 {
+                        SafetensorsFile::open(&cache_path).ok().and_then(|sf| {
+                            let (wm, wt) = sf.load_metal(&ctx, "w").ok()?;
+                            let (sm, st) = sf.load_metal(&ctx, "s").ok()?;
+                            let (bm, bt) = sf.load_metal(&ctx, "b").ok()?;
+                            if wm.dtype == DType::U32
+                                && wm.shape == vec![d_ff, d_m / 8]
+                                && sm.dtype == DType::F16
+                                && sm.shape == vec![d_ff, d_m / 64]
+                                && bm.dtype == DType::F16
+                                && bm.shape == vec![d_ff, d_m / 64]
+                            {
+                                Some(SparseDownT { w_t: wt, s_t: st, b_t: bt })
                             } else {
-                                let d = UniversalLinear::load_auto(&store, &ctx, &format!("{}.mlp.down_proj", p), gate.out_dim)?;
-                                let dt = compile_down_t_q4(&ctx, &d)?;
-                                (None, Some(dt))
+                                None
                             }
-                        } else {
-                            let d = UniversalLinear::load_auto(&store, &ctx, &format!("{}.mlp.down_proj", p), gate.out_dim)?;
-                            let dt = compile_down_t_q4(&ctx, &d)?;
-                            (None, Some(dt))
-                        }
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(dt) = loaded_cached {
+                        (None, Some(dt))
                     } else {
                         let d = UniversalLinear::load_auto(&store, &ctx, &format!("{}.mlp.down_proj", p), gate.out_dim)?;
-                        if d.bits == 4 && d.group_size == 64 {
+                        if d.bits == 4 && d.group_size == 64 && d.out_dim % 64 == 0 {
                             let dt = compile_down_t_q4(&ctx, &d)?;
                             let _ = std::fs::create_dir_all(model_dir.join(".semvm_cache"));
-                            let _ = crate::safetensors::write_safetensors(
-                                &cache_path,
+                            let tmp_path = cache_path.with_extension("safetensors.tmp");
+                            if crate::safetensors::write_safetensors(
+                                &tmp_path,
                                 &[
                                     ("w", DType::U32, &[d.in_dim, d.out_dim / 8], dt.w_t.as_slice::<u8>(dt.w_t.len())),
                                     ("s", DType::F16, &[d.in_dim, d.out_dim / 64], dt.s_t.as_slice::<u8>(dt.s_t.len())),
                                     ("b", DType::F16, &[d.in_dim, d.out_dim / 64], dt.b_t.as_slice::<u8>(dt.b_t.len())),
                                 ],
-                            );
+                            ).is_ok() {
+                                let _ = std::fs::rename(&tmp_path, &cache_path);
+                            }
                             (None, Some(dt))
                         } else {
                             (Some(d), None)
@@ -1737,16 +2323,15 @@ impl UniversalEngine {
 
             layers.push(UniversalLayer {
                 in_norm,
-                in_norm_bf16: inm.dtype == DType::BF16,
                 post_norm,
-                post_norm_bf16: pnm.dtype == DType::BF16,
                 pre_ffn_norm,
                 post_ffn_norm,
+                ple,
                 mixer,
                 ffn,
             });
         }
-        drop(store);
+        let ple_store = if has_ple { Some(store) } else { drop(store); None };
 
         let (arena, active_profile) = if let Some(ref mp) = opts.slab_manifest {
             let m = crate::nvme_arena::SlabManifest::load(mp)?;
@@ -1766,20 +2351,14 @@ impl UniversalEngine {
         let spectral = if opts.use_spectral_head {
             let sp_path = model_dir.join(".semvm_cache/spectral_lm_head.safetensors");
             if sp_path.exists() {
-                let sf = SafetensorsFile::open(&sp_path)?;
-                let (vm, v_r) = sf.load_metal(&ctx, "v_r")?;
-                let (_, u_r_w) = sf.load_metal(&ctx, "u_r_w")?;
-                let (_, u_r_s) = sf.load_metal(&ctx, "u_r_s")?;
-                let (_, u_r_b) = sf.load_metal(&ctx, "u_r_b")?;
-                Some(SpectralHeadBufs {
-                    v_r,
-                    u_r_w,
-                    u_r_s,
-                    u_r_b,
-                    rank: vm.shape[1],
-                    n_buckets: 512,
-                    top_k: 3,
-                })
+                let active_head = lm_head.as_ref().unwrap_or(&embed);
+                match Self::load_validated_spectral(&ctx, &sp_path, model_dir, &spec, active_head) {
+                    Ok(sp) => Some(sp),
+                    Err(e) => {
+                        eprintln!("[semvm] warning: ignoring incompatible spectral_lm_head cache: {}", e);
+                        None
+                    }
+                }
             } else {
                 None
             }
@@ -1797,10 +2376,27 @@ impl UniversalEngine {
         let n_v_heads = spec.linear_num_value_heads.max(4);
         let gpu_ready_ev = ctx.create_event()?;
         let cpu_ready_ev = ctx.create_event()?;
+        let hc_bytes = if has_hyper_conn { hc_dim * 4 } else { 16 };
+        let hc_down_bytes = if has_hyper_conn { (spec.hc_lowrank + spec.hc_count).max(16) * 4 } else { 16 };
+        let ple_emb_bytes = if has_ple { spec.ple_embed_dim.max(16) * 4 } else { 16 };
 
         Ok(Self {
             dummy: ctx.alloc(64)?,
             h: ctx.alloc(h_dim * 4)?,
+            hyper: ctx.alloc(hc_bytes)?,
+            hc_normed: ctx.alloc(hc_bytes)?,
+            hc_down: ctx.alloc(hc_down_bytes)?,
+            hc_w_low: ctx.alloc(if has_hyper_conn { spec.hc_lowrank.max(16) * 4 } else { 16 })?,
+            hc_w_up: ctx.alloc(hc_bytes)?,
+            hc_inject: ctx.alloc(if has_hyper_conn { spec.hc_count.max(4) * 4 } else { 16 })?,
+            sub_out: ctx.alloc(if has_hyper_conn { h_dim * 4 } else { 16 })?,
+            ple_emb: ctx.alloc(ple_emb_bytes)?,
+            ple_key_raw: ctx.alloc(if has_ple { hc_dim * 4 } else { 16 })?,
+            ple_key: ctx.alloc(if has_ple { hc_dim * 4 } else { 16 })?,
+            ple_val: ctx.alloc(if has_ple { h_dim * 4 } else { 16 })?,
+            ple_query: ctx.alloc(if has_ple { hc_dim * 4 } else { 16 })?,
+            ple_gated: ctx.alloc(if has_ple { hc_dim * 4 } else { 16 })?,
+            ple_norm_conv: ctx.alloc(if has_ple { hc_dim * 4 } else { 16 })?,
             norm_out: ctx.alloc(h_dim * 4)?,
             q_and_gate_buf: ctx.alloc(if has_fused_q_gate { q_dim * 2 * 4 } else { 16 })?,
             q_buf: ctx.alloc(q_dim * 4)?,
@@ -1855,14 +2451,102 @@ impl UniversalEngine {
             embed,
             lm_head,
             final_norm,
-            final_norm_bf16,
+            final_hc_mixer,
             layers,
+            ple_store,
             arena,
             spectral,
             active_kv_mode,
             kv_cache_bytes,
             kv_len: 0,
+            rht_mean_prefix_len: 0,
             load_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Strict contract validation for `.semvm_cache/spectral_lm_head.safetensors` + `.json` (ART-01, ART-02).
+    fn load_validated_spectral(
+        ctx: &MetalCtx,
+        sp_path: &Path,
+        model_dir: &Path,
+        spec: &ModelSpec,
+        active_head: &UniversalLinear,
+    ) -> Result<SpectralHeadBufs, String> {
+        if active_head.gguf_type != 0 || active_head.bits != 4 || active_head.group_size != 64 {
+            return Err(format!(
+                "active lm_head must be MLX Q4 g=64 (got gguf_type={}, bits={}, g={})",
+                active_head.gguf_type, active_head.bits, active_head.group_size
+            ));
+        }
+        if spec.hidden_size % 64 != 0 {
+            return Err(format!(
+                "spectral lm_head requires hidden_size divisible by 64, got {}",
+                spec.hidden_size
+            ));
+        }
+        let meta_path = model_dir.join(".semvm_cache/spectral_lm_head.json");
+        if !meta_path.exists() {
+            return Err("missing mandatory spectral_lm_head.json metadata".into());
+        }
+        let txt = std::fs::read_to_string(&meta_path)
+            .map_err(|e| format!("read spectral_lm_head.json: {}", e))?;
+        let meta = Json::parse(&txt)?;
+        let version = meta.get("version").and_then(|x| x.as_usize()).ok_or("spectral_lm_head.json missing version")?;
+        if version != 1 {
+            return Err(format!("unsupported spectral_lm_head version {}", version));
+        }
+        let ub = meta.get("u_bits").and_then(|x| x.as_usize()).ok_or("missing u_bits")?;
+        let tk = meta.get("top_k").and_then(|x| x.as_usize()).ok_or("missing top_k")?;
+        let nb = meta.get("n_buckets").and_then(|x| x.as_usize()).ok_or("missing n_buckets")?;
+        let m_rank = meta.get("rank").and_then(|x| x.as_usize()).ok_or("missing rank")?;
+        let m_vocab = meta.get("vocab_size").and_then(|x| x.as_usize()).ok_or("missing vocab_size")?;
+        let m_hidden = meta
+            .get("d_model")
+            .or_else(|| meta.get("hidden_size"))
+            .and_then(|x| x.as_usize())
+            .ok_or("missing d_model/hidden_size")?;
+        if ub != 4 || tk != 3 || nb != 512 {
+            return Err(format!("spectral metadata mismatch: u_bits={} top_k={} n_buckets={}", ub, tk, nb));
+        }
+        if m_vocab != spec.vocab_size || m_hidden != spec.hidden_size {
+            return Err(format!(
+                "spectral dims ({}, {}) != model dims ({}, {})",
+                m_vocab, m_hidden, spec.vocab_size, spec.hidden_size
+            ));
+        }
+
+        let sf = SafetensorsFile::open(sp_path)?;
+        let (vm, v_r) = sf.load_metal(ctx, "v_r")?;
+        let (uwm, u_r_w) = sf.load_metal(ctx, "u_r_w")?;
+        let (usm, u_r_s) = sf.load_metal(ctx, "u_r_s")?;
+        let (ubm, u_r_b) = sf.load_metal(ctx, "u_r_b")?;
+        if vm.dtype != DType::F16 || vm.shape.len() != 2 || vm.shape[0] != spec.hidden_size {
+            return Err(format!(
+                "v_r must be F16 [{}, rank], got {:?} {:?}",
+                spec.hidden_size, vm.dtype, vm.shape
+            ));
+        }
+        let rank = vm.shape[1];
+        if rank != m_rank || rank == 0 || rank > 1024 || rank % 64 != 0 {
+            return Err(format!("spectral rank {} invalid (meta={}, must be multiple of 64 in 64..=1024)", rank, m_rank));
+        }
+        if uwm.dtype != DType::U32 || uwm.shape != vec![spec.vocab_size, rank / 8] {
+            return Err(format!("u_r_w shape/dtype mismatch: {:?} {:?}", uwm.dtype, uwm.shape));
+        }
+        if usm.dtype != DType::F16 || usm.shape != vec![spec.vocab_size, rank / 64] {
+            return Err(format!("u_r_s shape/dtype mismatch: {:?} {:?}", usm.dtype, usm.shape));
+        }
+        if ubm.dtype != DType::F16 || ubm.shape != vec![spec.vocab_size, rank / 64] {
+            return Err(format!("u_r_b shape/dtype mismatch: {:?} {:?}", ubm.dtype, ubm.shape));
+        }
+        Ok(SpectralHeadBufs {
+            v_r,
+            u_r_w,
+            u_r_s,
+            u_r_b,
+            rank,
+            n_buckets: 512,
+            top_k: 3,
         })
     }
 
@@ -1871,9 +2555,13 @@ impl UniversalEngine {
     }
 
     pub fn has_recurrent_layers(&self) -> bool {
-        self.layers
-            .iter()
-            .any(|l| matches!(l.mixer, LayerMixer::GatedDeltaNet { .. }))
+        self.layers.iter().any(|l| {
+            matches!(l.mixer, LayerMixer::GatedDeltaNet { .. }) || l.ple.is_some()
+        })
+    }
+
+    pub fn has_ple(&self) -> bool {
+        self.ple_store.is_some()
     }
 
     pub fn is_streaming_arena(&self) -> bool {
@@ -1890,20 +2578,54 @@ impl UniversalEngine {
         }
     }
 
-    pub fn reset_state(&mut self) {
-        self.kv_len = 0;
+    /// Advance logical `kv_len` and monotonically update each Attention layer's persistent
+    /// physical ring frontier `oldest_resident` (KV-02 cumulative rewind safety!).
+    fn record_kv_advance(&mut self, new_kv_len: usize) {
+        self.kv_len = new_kv_len;
         for layer in &mut self.layers {
-            if let LayerMixer::GatedDeltaNet {
-                conv_state,
-                rec_state,
+            if let LayerMixer::Attention {
+                kv_cap,
+                oldest_resident,
                 ..
             } = &mut layer.mixer
             {
-                let c_len = conv_state.len();
-                let r_len = rec_state.len();
-                unsafe {
-                    std::ptr::write_bytes(conv_state.as_mut_ptr(), 0, c_len);
-                    std::ptr::write_bytes(rec_state.as_mut_ptr(), 0, r_len);
+                if new_kv_len > *kv_cap {
+                    *oldest_resident = (*oldest_resident).max(new_kv_len - *kv_cap);
+                }
+            }
+        }
+    }
+
+    pub fn reset_state(&mut self) {
+        self.kv_len = 0;
+        self.rht_mean_prefix_len = 0;
+        for layer in &mut self.layers {
+            if let Some(ref mut ple) = layer.ple {
+                ple.reset();
+            }
+            match &mut layer.mixer {
+                LayerMixer::Attention {
+                    oldest_resident,
+                    k_mu,
+                    ..
+                } => {
+                    *oldest_resident = 0;
+                    let mu_len = k_mu.len();
+                    unsafe {
+                        std::ptr::write_bytes(k_mu.as_mut_ptr(), 0, mu_len);
+                    }
+                }
+                LayerMixer::GatedDeltaNet {
+                    conv_state,
+                    rec_state,
+                    ..
+                } => {
+                    let c_len = conv_state.len();
+                    let r_len = rec_state.len();
+                    unsafe {
+                        std::ptr::write_bytes(conv_state.as_mut_ptr(), 0, c_len);
+                        std::ptr::write_bytes(rec_state.as_mut_ptr(), 0, r_len);
+                    }
                 }
             }
         }
@@ -1913,12 +2635,58 @@ impl UniversalEngine {
         self.reset_state();
     }
 
-    pub fn kv_rewind(&mut self, new_pos: usize) {
+    /// Check whether rewinding KV cache in-place to `new_pos` is mathematically sound:
+    /// - rejects `new_pos > kv_len` (KV-02),
+    /// - rejects partial rewind on recurrent GatedDeltaNet/PLE models,
+    /// - verifies every Attention layer's persistent physical ring frontier `oldest_resident`
+    ///   still retains `[max(0, new_pos+1-W) .. new_pos)` even after prior rewinds (KV-02)!
+    pub fn can_rewind_to(&self, new_pos: usize) -> bool {
+        if new_pos == 0 {
+            return true;
+        }
+        if new_pos > self.kv_len {
+            return false;
+        }
+        if new_pos < self.kv_len && self.has_recurrent_layers() {
+            return false;
+        }
+        if self.active_kv_mode.uses_rht() && new_pos < self.rht_mean_prefix_len {
+            return false;
+        }
+        for (l, layer) in self.layers.iter().enumerate() {
+            if let LayerMixer::Attention { oldest_resident, .. } = &layer.mixer {
+                if *oldest_resident > 0 {
+                    let sw = self.spec.layer_sliding_window[l] as usize;
+                    if sw > 0 {
+                        let needed_start = new_pos.saturating_sub(sw.saturating_sub(1));
+                        if needed_start < *oldest_resident {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub fn kv_rewind(&mut self, new_pos: usize) -> Result<(), String> {
         if new_pos == 0 {
             self.reset_state();
-        } else {
-            self.kv_len = new_pos.min(self.opts.max_seq);
+            return Ok(());
         }
+        if !self.can_rewind_to(new_pos) {
+            return Err(format!(
+                "unsafe kv_rewind to {} from kv_len={} (rht_prefix={}, recurrent={})",
+                new_pos,
+                self.kv_len,
+                self.rht_mean_prefix_len,
+                self.has_recurrent_layers()
+            ));
+        }
+        self.kv_len = new_pos;
+        Ok(())
     }
 
     fn encode_linear(&self, cmd: &mut MetalCmd, lin: &UniversalLinear, x: &MetalBuf, out: &MetalBuf, add_residual: bool) {
@@ -2040,18 +2808,179 @@ impl UniversalEngine {
             let sr = ScalelessRmsArgs { dim: h_dim, eps: self.spec.rms_norm_eps, _p0: 0, _p1: 0 };
             cmd.dispatch(self.pipes.rms_norm_scaleless_inplace.get(&self.ctx), (1, 1, 1), (256, 1, 1), &[&self.h], &sr);
         }
+        if self.spec.hc_count > 1 {
+            let hc = self.spec.hc_count as u32;
+            let ha = HcStreamArgs {
+                hc,
+                dim: h_dim,
+                lowrank: self.spec.hc_lowrank as u32,
+                flags: 0,
+                eps: self.spec.rms_norm_eps,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+            };
+            cmd.dispatch(
+                self.pipes.tile_stream_f32.get(&self.ctx),
+                ((hc * h_dim + 255) / 256, 1, 1),
+                (256, 1, 1),
+                &[&self.h, &self.hyper],
+                &ha,
+            );
+        }
+    }
+
+    fn encode_hc_pre(&self, cmd: &mut MetalCmd, hc: &HyperConnection) {
+        let n_hc = self.spec.hc_count as u32;
+        let h_dim = self.spec.hidden_size as u32;
+        let lr = self.spec.hc_lowrank as u32;
+        let flags = (if hc.hc_norm_bf16 { 1u32 } else { 0u32 })
+            | (if hc.use_combine { 2u32 } else { 0u32 });
+        let ha = HcStreamArgs {
+            hc: n_hc,
+            dim: h_dim,
+            lowrank: lr,
+            flags,
+            eps: self.spec.rms_norm_eps,
+            _p0: 0,
+            _p1: 0,
+            _p2: 0,
+        };
+        cmd.dispatch(
+            self.pipes.group_rms_norm_f32.get(&self.ctx),
+            (n_hc, 1, 1),
+            (256, 1, 1),
+            &[&self.hyper, &hc.hc_norm, &self.hc_normed],
+            &ha,
+        );
+        self.encode_linear(cmd, &hc.down, &self.hc_normed, &self.hc_down, false);
+        let n_act = lr.max(n_hc);
+        cmd.dispatch(
+            self.pipes.hc_silu_scale_inject.get(&self.ctx),
+            ((n_act + 255) / 256, 1, 1),
+            (256, 1, 1),
+            &[&self.hc_down, &self.hc_w_low, &self.hc_inject],
+            &ha,
+        );
+        self.encode_linear(cmd, &hc.up, &self.hc_w_low, &self.hc_w_up, false);
+        cmd.dispatch(
+            self.pipes.hc_mix_streams.get(&self.ctx),
+            ((h_dim + 255) / 256, 1, 1),
+            (256, 1, 1),
+            &[&self.hc_w_up, &self.hc_normed, &self.norm_out],
+            &ha,
+        );
+    }
+
+    fn encode_hc_inject(&self, cmd: &mut MetalCmd) {
+        let n_hc = self.spec.hc_count as u32;
+        let h_dim = self.spec.hidden_size as u32;
+        let ha = HcStreamArgs {
+            hc: n_hc,
+            dim: h_dim,
+            lowrank: self.spec.hc_lowrank as u32,
+            flags: 0,
+            eps: self.spec.rms_norm_eps,
+            _p0: 0,
+            _p1: 0,
+            _p2: 0,
+        };
+        cmd.dispatch(
+            self.pipes.hc_inject_streams.get(&self.ctx),
+            ((n_hc * h_dim + 255) / 256, 1, 1),
+            (256, 1, 1),
+            &[&self.hyper, &self.sub_out, &self.hc_inject],
+            &ha,
+        );
+    }
+
+    fn encode_ple_layer(&self, cmd: &mut MetalCmd, ple: &ZeroRamPleLayer) {
+        let n_hc = self.spec.hc_count as u32;
+        let h_dim = self.spec.hidden_size as u32;
+        let hc_dim = n_hc * h_dim;
+        self.encode_linear(cmd, &ple.key_proj, &self.ple_emb, &self.ple_key_raw, false);
+        let ha_k = HcStreamArgs {
+            hc: n_hc,
+            dim: h_dim,
+            lowrank: 0,
+            flags: if ple.norm_key.1 { 1 } else { 0 },
+            eps: self.spec.rms_norm_eps,
+            _p0: 0,
+            _p1: 0,
+            _p2: 0,
+        };
+        cmd.dispatch(
+            self.pipes.group_rms_norm_f32.get(&self.ctx),
+            (n_hc, 1, 1),
+            (256, 1, 1),
+            &[&self.ple_key_raw, &ple.norm_key.0, &self.ple_key],
+            &ha_k,
+        );
+        self.encode_linear(cmd, &ple.value_proj, &self.ple_emb, &self.ple_val, false);
+        let ha_q = HcStreamArgs {
+            flags: if ple.norm_query.1 { 1 } else { 0 },
+            ..ha_k
+        };
+        cmd.dispatch(
+            self.pipes.group_rms_norm_f32.get(&self.ctx),
+            (n_hc, 1, 1),
+            (256, 1, 1),
+            &[&self.hyper, &ple.norm_query.0, &self.ple_query],
+            &ha_q,
+        );
+        cmd.dispatch(
+            self.pipes.ple_gate_mul.get(&self.ctx),
+            (n_hc, 1, 1),
+            (256, 1, 1),
+            &[&self.ple_key, &self.ple_query, &self.ple_val, &self.ple_gated],
+            &ha_k,
+        );
+        let ha_c = HcStreamArgs {
+            flags: if ple.norm_conv.1 { 1 } else { 0 },
+            ..ha_k
+        };
+        cmd.dispatch(
+            self.pipes.group_rms_norm_f32.get(&self.ctx),
+            (n_hc, 1, 1),
+            (256, 1, 1),
+            &[&self.ple_gated, &ple.norm_conv.0, &self.ple_norm_conv],
+            &ha_c,
+        );
+        let ca = PleConvArgs {
+            hc_dim,
+            k_size: ple.conv_k as u32,
+            dilation: ple.conv_dilation as u32,
+            is_bf16: if ple.conv1d_w.1 { 1 } else { 0 },
+        };
+        cmd.dispatch(
+            self.pipes.ple_dilated_conv1d_silu_add.get(&self.ctx),
+            ((hc_dim + 255) / 256, 1, 1),
+            (256, 1, 1),
+            &[
+                &self.hyper,
+                &self.ple_gated,
+                &self.ple_norm_conv,
+                &ple.conv_state,
+                &ple.conv1d_w.0,
+            ],
+            &ca,
+        );
     }
 
     fn encode_final_norm(&self, cmd: &mut MetalCmd) {
-        self.encode_rms(
-            cmd,
-            &self.h,
-            &self.final_norm,
-            self.final_norm_bf16,
-            self.spec.rms_norm_eps,
-            self.spec.final_norm_offset,
-            &self.norm_out,
-        );
+        if let Some(ref mixer) = self.final_hc_mixer {
+            self.encode_hc_pre(cmd, mixer);
+        } else if let Some((ref fn_w, fn_bf16)) = self.final_norm {
+            self.encode_rms(
+                cmd,
+                &self.h,
+                fn_w,
+                fn_bf16,
+                self.spec.rms_norm_eps,
+                self.spec.final_norm_offset,
+                &self.norm_out,
+            );
+        }
     }
 
     /// Encode layer `l` input norm + composable mixer (`Attention` OR `GatedDeltaNet`) + post norm +
@@ -2061,16 +2990,28 @@ impl UniversalEngine {
         let h_dim = self.spec.hidden_size as u32;
         let q_dim = (self.spec.num_attention_heads * self.spec.head_dim) as u32;
 
-        // 1. Input RMSNorm
-        self.encode_rms(
-            cmd,
-            &self.h,
-            &layer.in_norm,
-            layer.in_norm_bf16,
-            self.spec.rms_norm_eps,
-            self.spec.norm_weight_offset,
-            &self.norm_out,
-        );
+        // 0. Optional Zero-RAM Per-Layer N-gram Embedding (PLE) residual enrichment
+        if let Some(ref ple) = layer.ple {
+            self.encode_ple_layer(cmd, ple);
+        }
+
+        // 1. Input RMSNorm OR Multi-Stream HyperConnection
+        match &layer.in_norm {
+            LayerNormKind::Standard(w, bf16) => {
+                self.encode_rms(
+                    cmd,
+                    &self.h,
+                    w,
+                    *bf16,
+                    self.spec.rms_norm_eps,
+                    self.spec.norm_weight_offset,
+                    &self.norm_out,
+                );
+            }
+            LayerNormKind::Hyper(hc) => {
+                self.encode_hc_pre(cmd, hc);
+            }
+        }
 
         // 2. Composable Sequence Mixer
         match &layer.mixer {
@@ -2176,7 +3117,8 @@ impl UniversalEngine {
                     num_v_heads: n_v as u32,
                     head_v_dim: dv as u32,
                     eps: self.spec.rms_norm_eps,
-                    is_bf16: if *norm_bf16 { 1 } else { 0 },
+                    is_bf16: (if *norm_bf16 { 1 } else { 0 })
+                        | (if self.spec.gdn_gate_sigmoid { 2 } else { 0 }),
                 };
                 cmd.dispatch(
                     self.pipes.gdn_rms_norm_gated_silu.get(&self.ctx),
@@ -2186,16 +3128,28 @@ impl UniversalEngine {
                     &ng_args,
                 );
 
-                self.encode_linear(cmd, out_proj, &self.gdn_norm, &self.h, true);
-                self.encode_rms(
-                    cmd,
-                    &self.h,
-                    &layer.post_norm,
-                    layer.post_norm_bf16,
-                    self.spec.rms_norm_eps,
-                    self.spec.norm_weight_offset,
-                    &self.norm_out,
-                );
+                if matches!(layer.in_norm, LayerNormKind::Hyper(_)) {
+                    self.encode_linear(cmd, out_proj, &self.gdn_norm, &self.sub_out, false);
+                    self.encode_hc_inject(cmd);
+                } else {
+                    self.encode_linear(cmd, out_proj, &self.gdn_norm, &self.h, true);
+                }
+                match &layer.post_norm {
+                    LayerNormKind::Standard(w, bf16) => {
+                        self.encode_rms(
+                            cmd,
+                            &self.h,
+                            w,
+                            *bf16,
+                            self.spec.rms_norm_eps,
+                            self.spec.norm_weight_offset,
+                            &self.norm_out,
+                        );
+                    }
+                    LayerNormKind::Hyper(hc) => {
+                        self.encode_hc_pre(cmd, hc);
+                    }
+                }
             }
             LayerMixer::Attention {
                 q_proj,
@@ -2212,6 +3166,7 @@ impl UniversalEngine {
                 k_scales,
                 v_scales,
                 k_mu,
+                oldest_resident: _,
             } => {
                 if *q_fused_gate {
                     self.encode_linear(cmd, q_proj, &self.norm_out, &self.q_and_gate_buf, false);
@@ -2340,7 +3295,7 @@ impl UniversalEngine {
                             rms_eps: self.spec.rms_norm_eps,
                             qk_scale_factor: self.spec.qk_scale_factor,
                             use_rope: if self.spec.layer_use_rope[l] { 1 } else { 0 },
-                            _p0: 0,
+                            rot_dim: if self.spec.layer_use_rope[l] { self.spec.rot_dim as u32 } else { 0 },
                             _p1: 0,
                             _p2: 0,
                         };
@@ -2415,7 +3370,7 @@ impl UniversalEngine {
                             rms_eps: self.spec.rms_norm_eps,
                             qk_scale_factor: self.spec.qk_scale_factor,
                             use_rope: if self.spec.layer_use_rope[l] { 1 } else { 0 },
-                            _p0: 0,
+                            rot_dim: if self.spec.layer_use_rope[l] { self.spec.rot_dim as u32 } else { 0 },
                             _p1: 0,
                             _p2: 0,
                         };
@@ -2456,8 +3411,11 @@ impl UniversalEngine {
                             &rope_args,
                         );
                     }
-                    if self.active_kv_mode.uses_rht() && pos == 0 {
-                        let ma = KMeanArgs {
+                    // Causal sink-anchored RHT-KV (`k_mu = k[0]` ONLY at pos == 0 — RHT-01):
+                    // 100% causal, 100% partition-invariant across 16 / 8+8 / 1+15 / 1+1+...,
+                    // and mathematically lossless (0.0 quantization error) on the pos==0 attention sink!
+                    if pos == 0 && self.active_kv_mode.uses_rht() {
+                        let km_args = KMeanArgs {
                             n_kv_heads: self.spec.num_key_value_heads as u32,
                             head_dim: self.spec.head_dim as u32,
                             batch: 1,
@@ -2468,7 +3426,7 @@ impl UniversalEngine {
                             (self.spec.num_key_value_heads as u32, 1, 1),
                             (self.spec.head_dim as u32, 1, 1),
                             &[&self.k_buf, k_mu],
-                            &ma,
+                            &km_args,
                         );
                     }
                     let st_args = KvStoreArgs {
@@ -2523,18 +3481,39 @@ impl UniversalEngine {
                     );
                 }
 
-                // Output projection + Sandwich Norm OR standard Post-Attn Norm
-                if let Some((ref pre_ffn, pre_bf16)) = layer.pre_ffn_norm {
+                // Output projection + Sandwich Norm OR HyperConnection OR standard Post-Attn Norm
+                if matches!(layer.in_norm, LayerNormKind::Hyper(_)) {
+                    self.encode_linear(cmd, o_proj, &self.attn_out, &self.sub_out, false);
+                    self.encode_hc_inject(cmd);
+                    match &layer.post_norm {
+                        LayerNormKind::Standard(w, bf16) => {
+                            self.encode_rms(
+                                cmd,
+                                &self.h,
+                                w,
+                                *bf16,
+                                self.spec.rms_norm_eps,
+                                self.spec.norm_weight_offset,
+                                &self.norm_out,
+                            );
+                        }
+                        LayerNormKind::Hyper(hc) => {
+                            self.encode_hc_pre(cmd, hc);
+                        }
+                    }
+                } else if let Some((ref pre_ffn, pre_bf16)) = layer.pre_ffn_norm {
                     self.encode_linear(cmd, o_proj, &self.attn_out, &self.norm_out, false);
-                    self.encode_rms(
-                        cmd,
-                        &self.norm_out,
-                        &layer.post_norm,
-                        layer.post_norm_bf16,
-                        self.spec.post_norm_eps,
-                        self.spec.norm_weight_offset,
-                        &self.sh_out,
-                    );
+                    if let LayerNormKind::Standard(ref pw, pbf) = layer.post_norm {
+                        self.encode_rms(
+                            cmd,
+                            &self.norm_out,
+                            pw,
+                            pbf,
+                            self.spec.post_norm_eps,
+                            self.spec.norm_weight_offset,
+                            &self.sh_out,
+                        );
+                    }
                     let add_args = ElemArgs { n: h_dim, _p0: 0, _p1: 0, _p2: 0 };
                     cmd.dispatch(self.pipes.add_inplace.get(&self.ctx), ((h_dim + 255) / 256, 1, 1), (256, 1, 1), &[&self.h, &self.sh_out], &add_args);
                     self.encode_rms(
@@ -2548,15 +3527,17 @@ impl UniversalEngine {
                     );
                 } else {
                     self.encode_linear(cmd, o_proj, &self.attn_out, &self.h, true);
-                    self.encode_rms(
-                        cmd,
-                        &self.h,
-                        &layer.post_norm,
-                        layer.post_norm_bf16,
-                        self.spec.rms_norm_eps,
-                        self.spec.norm_weight_offset,
-                        &self.norm_out,
-                    );
+                    if let LayerNormKind::Standard(ref pw, pbf) = layer.post_norm {
+                        self.encode_rms(
+                            cmd,
+                            &self.h,
+                            pw,
+                            pbf,
+                            self.spec.rms_norm_eps,
+                            self.spec.norm_weight_offset,
+                            &self.norm_out,
+                        );
+                    }
                 }
             }
         }
@@ -2657,7 +3638,7 @@ impl UniversalEngine {
         let use_rht = m.rht_block_size == 64;
         let x_in = if use_rht {
             let ea = ElemArgs { n: h_dim, _p0: 0, _p1: 0, _p2: 0 };
-            cmd.dispatch(self.pipes.rotate_rht64.get(&self.ctx), (h_dim / 64, 1, 1), (64, 1, 1), &[&self.norm_out, &self.x_rot], &ea);
+            cmd.dispatch(self.pipes.rotate_rht64.get(&self.ctx), (h_dim / 64, 1, 1), (32, 1, 1), &[&self.norm_out, &self.x_rot], &ea);
             &self.x_rot
         } else {
             &self.norm_out
@@ -2678,10 +3659,24 @@ impl UniversalEngine {
         let mid_in = if use_rht {
             let tot = (self.spec.top_k * self.spec.moe_intermediate_size) as u32;
             let ea = ElemArgs { n: tot, _p0: 0, _p1: 0, _p2: 0 };
-            cmd.dispatch(self.pipes.rotate_rht64.get(&self.ctx), (tot / 64, 1, 1), (64, 1, 1), &[&self.moe_mid, &self.moe_mid_rot], &ea);
+            cmd.dispatch(self.pipes.rotate_rht64.get(&self.ctx), (tot / 64, 1, 1), (32, 1, 1), &[&self.moe_mid, &self.moe_mid_rot], &ea);
             &self.moe_mid_rot
         } else {
             &self.moe_mid
+        };
+        let is_hc_ffn = matches!(self.layers[l].post_norm, LayerNormKind::Hyper(_));
+        let dst_buf = if is_hc_ffn {
+            let za = ElemArgs { n: h_dim, _p0: 0, _p1: 0, _p2: 0 };
+            cmd.dispatch(
+                self.pipes.zero_buf_f32.get(&self.ctx),
+                ((h_dim + 255) / 256, 1, 1),
+                (256, 1, 1),
+                &[&self.sub_out],
+                &za,
+            );
+            &self.sub_out
+        } else {
+            &self.h
         };
         cmd.dispatch_with_offsets(
             self.pipes.switch_down_generic.get(&self.ctx),
@@ -2694,10 +3689,13 @@ impl UniversalEngine {
                 (&self.top_w, 0),
                 (&self.sh_out, 0),
                 (&self.sh_gate_val, 0),
-                (&self.h, 0),
+                (dst_buf, 0),
             ],
             &sw_args,
         );
+        if is_hc_ffn {
+            self.encode_hc_inject(cmd);
+        }
     }
 
     fn encode_layer_dense_ffn(&self, cmd: &mut MetalCmd, l: usize) {
@@ -2873,6 +3871,21 @@ impl UniversalEngine {
     ///   (`gpu_ready_ev` <-> `cpu_ready_ev`) + async Lookahead Prefetch directly into `MTLBuffer` slots!
     /// `head_mode`: 0 = backbone only, 1 = greedy argmax head, 2 = full logits, 3 = spectral/full sample head.
     fn forward_one(&mut self, token_id: u32, pos: usize, head_mode: u8) -> Result<usize, String> {
+        if (token_id as usize) >= self.spec.vocab_size {
+            return Err(format!(
+                "token_id {} out of range for vocab_size {}",
+                token_id, self.spec.vocab_size
+            ));
+        }
+        // Populate Zero-RAM PLE n-gram embedding on CPU via direct `pread()` (~1 KB/token, 0 MB GPU RAM!)
+        if let Some(ref pstore) = self.ple_store {
+            let out_slice = self.ple_emb.as_mut_slice::<f32>(self.spec.ple_embed_dim);
+            for layer in &mut self.layers {
+                if let Some(ref mut ple) = layer.ple {
+                    ple.lookup_into(pstore, token_id, out_slice)?;
+                }
+            }
+        }
         if !self.is_streaming_arena() {
             let mut cmd = self.ctx.begin_cmd()?;
             self.encode_backbone(&mut cmd, token_id, pos);
@@ -2900,7 +3913,8 @@ impl UniversalEngine {
             .filter(|&l| matches!(self.layers[l].ffn, LayerFfn::SlabMoe { .. }))
             .collect();
         let base_seq = self.event_seq;
-        self.event_seq += moe_layers.len() as u64;
+        let final_seq = base_seq + moe_layers.len() as u64;
+        self.event_seq = final_seq;
 
         let mut cmd = self.ctx.begin_cmd()?;
         self.encode_embed(&mut cmd, token_id);
@@ -2939,14 +3953,34 @@ impl UniversalEngine {
         let mut prev_slots = vec![0u32; k];
         let mut active_slots = vec![0u32; k];
         let mut prev_layer: Option<usize> = None;
+        let mut loop_err: Option<String> = None;
+        const GPU_EVENT_TIMEOUT_SECS: u64 = 30;
 
         for (mi, &l) in moe_layers.iter().enumerate() {
             let seq = base_seq + mi as u64 + 1;
+            let wait_t0 = Instant::now();
+            let mut spins = 0u32;
             while self.gpu_ready_ev.value() < seq {
-                std::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+                if spins & 0x0FFF == 0 {
+                    if wait_t0.elapsed().as_secs() >= GPU_EVENT_TIMEOUT_SECS {
+                        loop_err = Some(format!(
+                            "Metal streaming timeout waiting for GPU router event seq={} (layer {})",
+                            seq, l
+                        ));
+                        break;
+                    }
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+            if loop_err.is_some() {
+                break;
             }
             if let Some(pl) = prev_layer {
                 arena.unpin_layer(pl, &prev_slots);
+                prev_layer = None;
             }
             let base_i = l * k;
             let eids: Vec<u32> = self.top_ids_all.as_slice::<u32>(n_layers * k)[base_i..base_i + k].to_vec();
@@ -2954,7 +3988,10 @@ impl UniversalEngine {
                 let la: Vec<u32> = self.la_ids_all.as_slice::<u32>(n_layers * k)[base_i..base_i + k].to_vec();
                 arena.prefetch_async(l + 1, &la);
             }
-            arena.resolve_and_pin(l, &eids, &mut active_slots)?;
+            if let Err(e) = arena.resolve_and_pin(l, &eids, &mut active_slots) {
+                loop_err = Some(e);
+                break;
+            }
             self.slot_ids_all.as_mut_slice::<u32>(n_layers * k)[base_i..base_i + k]
                 .copy_from_slice(&active_slots);
             self.cpu_ready_ev.signal_cpu(seq);
@@ -2963,10 +4000,30 @@ impl UniversalEngine {
             prev_layer = Some(l);
         }
 
-        pending.wait()?;
+        if let Some(err) = loop_err {
+            // Safe GPU abort (IO-02): point remaining layers to valid slot 0 with zero router weights
+            // before signalling `final_seq` so GPU never reads out-of-bounds or stale weights, then drain!
+            let all_slots = self.slot_ids_all.as_mut_slice::<u32>(n_layers * k);
+            for s in all_slots.iter_mut() {
+                *s = 0;
+            }
+            let w_slice = self.top_w.as_mut_slice::<f32>(k);
+            for w in w_slice.iter_mut() {
+                *w = 0.0;
+            }
+            self.cpu_ready_ev.signal_cpu(final_seq);
+            let _ = pending.wait();
+            if let Some(pl) = prev_layer {
+                arena.unpin_layer(pl, &prev_slots);
+            }
+            return Err(err);
+        }
+
+        let wait_res = pending.wait();
         if let Some(pl) = prev_layer {
             arena.unpin_layer(pl, &prev_slots);
         }
+        wait_res?;
         Ok(n_cands)
     }
 
@@ -3015,14 +4072,23 @@ impl UniversalEngine {
     }
 
     fn can_batch_prefill(&self) -> bool {
+        // `flash_attn_simd_compressed` allocates sh_tmp[128] so compressed batched prefill requires head_dim <= 128 (RHT-03).
+        if self.active_kv_mode != KvCacheMode::Fp32 && self.spec.head_dim > 128 {
+            return false;
+        }
+        if self.spec.hc_count > 1 || self.has_ple() {
+            return false;
+        }
         self.layers.iter().all(|l| {
-            matches!(l.mixer, LayerMixer::Attention { q_fused_gate: false, .. })
+            matches!(l.in_norm, LayerNormKind::Standard(_, _))
+                && matches!(l.post_norm, LayerNormKind::Standard(_, _))
+                && matches!(l.mixer, LayerMixer::Attention { q_fused_gate: false, .. })
                 && matches!(l.ffn, LayerFfn::Dense { down: Some(_), .. })
         })
     }
 
     fn prefill_chunk_size(&self) -> usize {
-        256
+        PREFILL_CHUNK_SIZE
     }
 
     fn ensure_prefill_scratch(&mut self) -> Result<(), String> {
@@ -3169,6 +4235,14 @@ impl UniversalEngine {
         if pos_start + batch > self.opts.max_seq {
             return Err("KV cache overflow".into());
         }
+        for &tok in chunk {
+            if (tok as usize) >= self.spec.vocab_size {
+                return Err(format!(
+                    "token_id {} out of range for vocab_size {}",
+                    tok, self.spec.vocab_size
+                ));
+            }
+        }
         self.ensure_prefill_scratch()?;
         {
             let sc = self.prefill_scratch.as_mut().unwrap();
@@ -3245,11 +4319,17 @@ impl UniversalEngine {
             else {
                 continue;
             };
+            let LayerNormKind::Standard(ref in_norm, in_norm_bf16) = layer.in_norm else {
+                continue;
+            };
+            let LayerNormKind::Standard(ref post_norm, post_norm_bf16) = layer.post_norm else {
+                continue;
+            };
             self.encode_rms_batch(
                 &mut cmd,
                 &sc.h_b,
-                &layer.in_norm,
-                layer.in_norm_bf16,
+                in_norm,
+                in_norm_bf16,
                 self.spec.rms_norm_eps,
                 self.spec.norm_weight_offset,
                 &sc.norm_b,
@@ -3274,7 +4354,7 @@ impl UniversalEngine {
                         rms_eps: self.spec.rms_norm_eps,
                         qk_scale_factor: self.spec.qk_scale_factor,
                         use_rope: if self.spec.layer_use_rope[l] { 1 } else { 0 },
-                        _p0: 0,
+                        rot_dim: if self.spec.layer_use_rope[l] { self.spec.rot_dim as u32 } else { 0 },
                         _p1: 0,
                         _p2: 0,
                     };
@@ -3365,7 +4445,7 @@ impl UniversalEngine {
                         rms_eps: self.spec.rms_norm_eps,
                         qk_scale_factor: self.spec.qk_scale_factor,
                         use_rope: if self.spec.layer_use_rope[l] { 1 } else { 0 },
-                        _p0: 0,
+                        rot_dim: if self.spec.layer_use_rope[l] { self.spec.rot_dim as u32 } else { 0 },
                         _p1: 0,
                         _p2: 0,
                     };
@@ -3406,19 +4486,21 @@ impl UniversalEngine {
                         &rope_args,
                     );
                 }
-                if self.active_kv_mode.uses_rht() && pos_start == 0 {
-                    let ma = KMeanArgs {
+                // Causal sink-anchored RHT-KV (`k_mu = k[0]` ONLY at pos_start == 0 — RHT-01):
+                // 100% causal, 100% partition-invariant across 16 / 8+8 / 1+15, and lossless on pos==0 sink!
+                if pos_start == 0 && self.active_kv_mode.uses_rht() {
+                    let km_args = KMeanArgs {
                         n_kv_heads: self.spec.num_key_value_heads as u32,
                         head_dim: self.spec.head_dim as u32,
-                        batch: batch as u32,
-                        start_b: if batch >= 4 { 1 } else { 0 },
+                        batch: 1,
+                        start_b: 0,
                     };
                     cmd.dispatch(
                         self.pipes.kv_init_k_mean.get(&self.ctx),
                         (self.spec.num_key_value_heads as u32, 1, 1),
                         (self.spec.head_dim as u32, 1, 1),
                         &[&sc.k_b, k_mu],
-                        &ma,
+                        &km_args,
                     );
                 }
                 let st_args = KvStoreArgs {
@@ -3472,8 +4554,8 @@ impl UniversalEngine {
                 self.encode_rms_batch(
                     &mut cmd,
                     &sc.norm_b,
-                    &layer.post_norm,
-                    layer.post_norm_bf16,
+                    post_norm,
+                    post_norm_bf16,
                     self.spec.post_norm_eps,
                     self.spec.norm_weight_offset,
                     &sc.sh_out_b,
@@ -3497,8 +4579,8 @@ impl UniversalEngine {
                 self.encode_rms_batch(
                     &mut cmd,
                     &sc.h_b,
-                    &layer.post_norm,
-                    layer.post_norm_bf16,
+                    post_norm,
+                    post_norm_bf16,
                     self.spec.rms_norm_eps,
                     self.spec.norm_weight_offset,
                     &sc.norm_b,
@@ -3537,23 +4619,36 @@ impl UniversalEngine {
         // 3. Extract last token's hidden state -> `self.h` and run final RMSNorm -> `self.norm_out`!
         let cp_args = CopyRowArgs { dim: h_dim, src_row: (batch - 1) as u32, _p0: 0, _p1: 0 };
         cmd.dispatch(self.pipes.copy_row_f32.get(&self.ctx), ((h_dim + 255) / 256, 1, 1), (256, 1, 1), &[&sc.h_b, &self.h], &cp_args);
-        self.encode_rms(
-            &mut cmd,
-            &self.h,
-            &self.final_norm,
-            self.final_norm_bf16,
-            self.spec.rms_norm_eps,
-            self.spec.final_norm_offset,
-            &self.norm_out,
-        );
+        self.encode_final_norm(&mut cmd);
         cmd.commit_and_wait()?;
-        self.kv_len += batch;
+        self.record_kv_advance(pos_start + batch);
         Ok(())
     }
 
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), String> {
         if tokens.is_empty() {
             return Ok(());
+        }
+        // Validate total context capacity and ALL token IDs upfront BEFORE opening any MetalCmd or mutating kv_len!
+        let end_pos = self
+            .kv_len
+            .checked_add(tokens.len())
+            .ok_or_else(|| "KV cache length overflow".to_string())?;
+        if end_pos > self.opts.max_seq {
+            return Err(format!(
+                "KV cache overflow: kv_len={} + tokens={} > max_seq={}",
+                self.kv_len,
+                tokens.len(),
+                self.opts.max_seq
+            ));
+        }
+        for (i, &tok) in tokens.iter().enumerate() {
+            if (tok as usize) >= self.spec.vocab_size {
+                return Err(format!(
+                    "prefill token[{}]={} out of range for vocab_size {}",
+                    i, tok, self.spec.vocab_size
+                ));
+            }
         }
         if tokens.len() >= 4 && self.can_batch_prefill() {
             let chunk_sz = self.prefill_chunk_size();
@@ -3562,36 +4657,28 @@ impl UniversalEngine {
                     self.prefill_chunk_batched(chunk)?;
                 } else {
                     for &tok in chunk {
-                        if self.kv_len >= self.opts.max_seq {
-                            return Err("KV cache overflow".into());
-                        }
                         self.forward_one(tok, self.kv_len, 0)?;
-                        self.kv_len += 1;
+                        self.record_kv_advance(self.kv_len + 1);
                     }
                 }
             }
             return Ok(());
         }
-        if self.is_streaming_arena() {
+        if self.is_streaming_arena() || self.has_ple() {
             for &tok in tokens {
-                if self.kv_len >= self.opts.max_seq {
-                    return Err("KV cache overflow".into());
-                }
                 self.forward_one(tok, self.kv_len, 0)?;
-                self.kv_len += 1;
+                self.record_kv_advance(self.kv_len + 1);
             }
             return Ok(());
         }
         for chunk in tokens.chunks(16) {
+            let base_pos = self.kv_len;
             let mut cmd = self.ctx.begin_cmd()?;
-            for &tok in chunk {
-                if self.kv_len >= self.opts.max_seq {
-                    return Err("KV cache overflow".into());
-                }
-                self.encode_backbone(&mut cmd, tok, self.kv_len);
-                self.kv_len += 1;
+            for (idx, &tok) in chunk.iter().enumerate() {
+                self.encode_backbone(&mut cmd, tok, base_pos + idx);
             }
             cmd.commit_and_wait()?;
+            self.record_kv_advance(base_pos + chunk.len());
         }
         Ok(())
     }
@@ -3616,7 +4703,7 @@ impl UniversalEngine {
             return Err("KV cache overflow".into());
         }
         self.forward_one(token_id, self.kv_len, 1)?;
-        self.kv_len += 1;
+        self.record_kv_advance(self.kv_len + 1);
         Ok(self.argmax_out.as_slice::<u32>(1)[0])
     }
 
@@ -3624,8 +4711,16 @@ impl UniversalEngine {
     /// Returns `Some(sparse_logits)` on fast-path or `None` if caller should use `current_full_logits()`.
     pub fn try_current_sparse_logits(&mut self, allowed_ids: &[u32]) -> Result<Option<&[f32]>, String> {
         let n = allowed_ids.len();
-        if n == 0 || n > 16384 {
+        if n == 0 || n > 16384 || self.spec.hidden_size % 64 != 0 {
             return Ok(None);
+        }
+        for &id in allowed_ids {
+            if (id as usize) >= self.spec.vocab_size {
+                return Err(format!(
+                    "sparse lm_head candidate id {} out of range ({})",
+                    id, self.spec.vocab_size
+                ));
+            }
         }
         let head = self.lm_head.as_ref().unwrap_or(&self.embed);
         if head.gguf_type != 0 || head.bits != 4 || head.group_size != 64 {
@@ -3701,7 +4796,7 @@ impl UniversalEngine {
             return Err("KV cache overflow".into());
         }
         let n_cands = self.forward_one(token_id, self.kv_len, 3)?;
-        self.kv_len += 1;
+        self.record_kv_advance(self.kv_len + 1);
         if n_cands > 0 {
             let ids = self.cand_ids.as_slice::<u32>(n_cands);
             let logits = self.cand_logits.as_slice::<f32>(n_cands);
@@ -3717,12 +4812,27 @@ impl UniversalEngine {
         if tokens.len() < 2 {
             return Err("need >= 2 tokens for PPL".into());
         }
+        if tokens.len() > self.opts.max_seq {
+            return Err(format!(
+                "eval_ppl sequence length {} exceeds max_seq {}",
+                tokens.len(),
+                self.opts.max_seq
+            ));
+        }
+        for (i, &t) in tokens.iter().enumerate() {
+            if (t as usize) >= self.spec.vocab_size {
+                return Err(format!(
+                    "eval_ppl token[{}]={} out of range for vocab_size {}",
+                    i, t, self.spec.vocab_size
+                ));
+            }
+        }
         self.reset_state();
         let mut total_nll = 0.0f64;
         let n = tokens.len() - 1;
         for i in 0..n {
             self.forward_one(tokens[i], self.kv_len, 2)?;
-            self.kv_len += 1;
+            self.record_kv_advance(self.kv_len + 1);
             let logits = self.full_logits.as_slice::<f32>(self.spec.vocab_size);
             let target = tokens[i + 1] as usize;
             let mut mx = f32::NEG_INFINITY;
@@ -3747,12 +4857,15 @@ impl UniversalEngine {
         vm: V,
         trie: &TokenTrie,
         max_tokens: usize,
-        cfg: SearchConfig,
+        mut cfg: SearchConfig,
     ) -> Result<(Vec<u32>, ConstrainedStats), String> {
         let t0 = Instant::now();
         self.reset_state();
         self.prefill(prompt_tokens)?;
         let prompt_len = self.kv_len;
+        if self.has_recurrent_layers() {
+            cfg.max_backtracks = 0;
+        }
 
         let mut ctrl = SearchController::new(vm, self.spec.vocab_size, cfg);
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
@@ -3765,22 +4878,21 @@ impl UniversalEngine {
             let decision = if n_sparse > 0 && n_sparse <= 4096 {
                 let allowed: Vec<u32> = ctrl.current_allowed_ids().to_vec();
                 if let Some(sparse_scores) = self.try_current_sparse_logits(&allowed)? {
-                    let owned = sparse_scores.to_vec();
-                    ctrl.step_sparse_head(&owned, trie)
+                    ctrl.step_sparse_head(sparse_scores, trie)
                 } else {
-                    let logits = self.current_full_logits()?.to_vec();
-                    ctrl.step_logits(&logits, trie)
+                    let logits = self.current_full_logits()?;
+                    ctrl.step_logits(logits, trie)
                 }
             } else {
-                let logits = self.current_full_logits()?.to_vec();
-                ctrl.step_logits(&logits, trie)
+                let logits = self.current_full_logits()?;
+                ctrl.step_logits(logits, trie)
             };
 
             match decision {
                 StepDecision::Emit { token_id, .. } => {
                     generated.push(token_id);
                     self.forward_one(token_id, self.kv_len, 0)?;
-                    self.kv_len += 1;
+                    self.record_kv_advance(self.kv_len + 1);
                     forward_calls += 1;
                 }
                 StepDecision::Backtrack {
@@ -3788,12 +4900,16 @@ impl UniversalEngine {
                     next_token_id,
                     ..
                 } => {
+                    let target_pos = prompt_len + rewind_to_step;
+                    if !self.can_rewind_to(target_pos) {
+                        break;
+                    }
                     backtracks += 1;
                     generated.truncate(rewind_to_step);
-                    self.kv_rewind(prompt_len + rewind_to_step);
+                    self.kv_rewind(target_pos)?;
                     generated.push(next_token_id);
                     self.forward_one(next_token_id, self.kv_len, 0)?;
-                    self.kv_len += 1;
+                    self.record_kv_advance(self.kv_len + 1);
                     forward_calls += 1;
                 }
                 StepDecision::Finish { .. } | StepDecision::Failed { .. } => {
@@ -3843,38 +4959,143 @@ impl UniversalEngine {
         vm: ToolCallVM,
         trie: &TokenTrie,
         max_tokens: usize,
-    ) -> Result<(Vec<u32>, usize), String> {
+    ) -> Result<ToolGenOutcome, String> {
         let base_kv = self.kv_len;
-        let mut ctrl = SearchController::new(vm, self.spec.vocab_size, SearchConfig::default());
+        let mut cfg = SearchConfig::default();
+        if self.has_recurrent_layers() {
+            cfg.max_backtracks = 0;
+        }
+        let mut ctrl = SearchController::new(vm, self.spec.vocab_size, cfg);
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
         let mut backtracks = 0usize;
+        let mut status = ToolGenStatus::BudgetExhausted;
+        let mut kv_corrupted = false;
 
         while generated.len() < max_tokens {
             if ctrl.vm.is_complete() {
+                status = ToolGenStatus::Complete;
                 break;
             }
-            let logits = self.current_full_logits()?.to_vec();
-            match ctrl.step_logits(&logits, trie) {
+            let logits = self.current_full_logits()?;
+            match ctrl.step_logits(logits, trie) {
                 StepDecision::Emit { token_id, .. } => {
                     generated.push(token_id);
                     self.forward_one(token_id, self.kv_len, 0)?;
-                    self.kv_len += 1;
+                    self.record_kv_advance(self.kv_len + 1);
+                    if ctrl.vm.is_complete() {
+                        status = ToolGenStatus::Complete;
+                        break;
+                    }
                 }
                 StepDecision::Backtrack {
                     rewind_to_step,
                     next_token_id,
                     ..
                 } => {
+                    let target_pos = base_kv + rewind_to_step;
+                    if !self.can_rewind_to(target_pos) {
+                        status = ToolGenStatus::Failed;
+                        kv_corrupted = true;
+                        break;
+                    }
                     backtracks += 1;
                     generated.truncate(rewind_to_step);
-                    self.kv_rewind(base_kv + rewind_to_step);
+                    self.kv_rewind(target_pos)?;
                     generated.push(next_token_id);
                     self.forward_one(next_token_id, self.kv_len, 0)?;
-                    self.kv_len += 1;
+                    self.record_kv_advance(self.kv_len + 1);
+                    if ctrl.vm.is_complete() {
+                        status = ToolGenStatus::Complete;
+                        break;
+                    }
                 }
-                StepDecision::Finish { .. } | StepDecision::Failed { .. } => break,
+                StepDecision::Finish { .. } => {
+                    status = if ctrl.vm.is_complete() {
+                        ToolGenStatus::Complete
+                    } else {
+                        ToolGenStatus::Failed
+                    };
+                    break;
+                }
+                StepDecision::Failed { .. } => {
+                    status = ToolGenStatus::Failed;
+                    break;
+                }
             }
         }
-        Ok((generated, backtracks))
+        if status == ToolGenStatus::BudgetExhausted && ctrl.vm.is_complete() {
+            status = ToolGenStatus::Complete;
+        }
+        Ok(ToolGenOutcome {
+            tokens: generated,
+            backtracks,
+            status,
+            kv_corrupted,
+        })
+    }
+}
+
+#[cfg(test)]
+mod kv02_tests {
+    use super::*;
+
+    #[test]
+    fn validation_p0_kv02_cumulative_rewind_monotonic_oldest_resident() {
+        let gguf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/gguf/Qwen3-1.7B-Q4_K_M.gguf");
+        if !gguf_path.exists() || MetalCtx::new().is_err() {
+            return;
+        }
+        let mut eng = UniversalEngine::load(
+            &gguf_path,
+            UniversalOptions {
+                max_seq: 512,
+                sparse_alpha: 0.0,
+                use_spectral_head: false,
+                slab_manifest: None,
+                kv_mode: KvCacheMode::Fp16,
+                profile: "auto".into(),
+                ram_budget_gb: None,
+                io_threads: 2,
+            },
+        )
+        .unwrap();
+
+        // Reproduce exact P0 #2 fixture: layer 0 with W=64, logical kv_cap=319, physical buffer unchanged!
+        eng.spec.layer_sliding_window[0] = 64;
+        if let LayerMixer::Attention { kv_cap, .. } = &mut eng.layers[0].mixer {
+            *kv_cap = 319;
+        }
+
+        let seq: Vec<u32> = (0..512).map(|i| 20 + (i as u32 % 89)).collect();
+        eng.prefill(&seq).unwrap();
+
+        // 512 - 319 = 193 -> 255 needs 192 (< 193) -> MUST reject!
+        assert!(!eng.can_rewind_to(255), "512 -> 255 must be rejected (KV-02)");
+        assert!(eng.kv_rewind(255).is_err());
+
+        // 512 -> 256 needs 193 (>= 193) -> MUST accept!
+        assert!(eng.can_rewind_to(256), "512 -> 256 must be accepted");
+        eng.kv_rewind(256).unwrap();
+
+        // Insert 1 token (kv_len becomes 257 <= kv_cap=319): oldest_resident MUST remain 193!
+        eng.prefill(&[42]).unwrap();
+        assert_eq!(eng.kv_len, 257);
+
+        // Cumulative rewind 257 -> 255 MUST STILL BE REJECTED because index 192 was overwritten!
+        assert!(
+            !eng.can_rewind_to(255),
+            "cumulative rewind 257 -> 255 must be rejected (KV-02)"
+        );
+        assert!(eng.kv_rewind(255).is_err());
+
+        // Rewind 257 -> 256 is still safe (needs >= 193)
+        assert!(eng.can_rewind_to(256));
+        eng.kv_rewind(256).unwrap();
+
+        // After reset_state(), oldest_resident resets to 0
+        eng.reset_state();
+        assert_eq!(eng.kv_len, 0);
+        eng.prefill(&seq[..300]).unwrap();
+        assert!(eng.can_rewind_to(255), "after reset and only 300 tokens (< 319), 255 is resident");
     }
 }

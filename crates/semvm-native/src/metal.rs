@@ -76,6 +76,7 @@ extern "C" {
         push_slot: u32,
     );
     fn sm_cmd_commit(w: *mut OpaqueCmd);
+    fn sm_cmd_discard(w: *mut OpaqueCmd);
     fn sm_cmd_wait_and_destroy(w: *mut OpaqueCmd) -> i32;
     fn sm_cmd_commit_and_wait(w: *mut OpaqueCmd) -> i32;
 }
@@ -414,7 +415,8 @@ impl MetalCmd {
 impl Drop for MetalCmd {
     fn drop(&mut self) {
         if let Some(raw) = self.raw.take() {
-            unsafe { sm_cmd_wait_and_destroy(raw.as_ptr()) };
+            // Uncommitted command buffer: MUST discard without waitUntilCompleted (prevents deadlock!).
+            unsafe { sm_cmd_discard(raw.as_ptr()) };
         }
     }
 }

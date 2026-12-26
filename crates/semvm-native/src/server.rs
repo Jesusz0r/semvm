@@ -11,8 +11,9 @@
 //!
 //! Advanced features matching `mlx_lm.server` & `ollama`:
 //!   - Configurable context window (`--ctx-size N`, per-request `num_ctx`)
-//!   - Automatic **Prefix KV-Cache Reuse** across multi-turn chats (zero redundant prefill!)
-//!   - Full sampler (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `stop`, `seed`, `max_tokens`/`num_predict`)
+//!   - Automatic **Prefix KV-Cache Reuse** across multi-turn chats with exact committed-KV tracking
+//!   - Streaming UTF-8 multibyte accumulator + Stop-Sequence holdback buffer (HTTP-01, HTTP-02)
+//!   - Strict JSON-Schema OpenAI Tool-Calling validation + SemVM Layer 3 constrained decoding (SSE & JSON)
 //!   - 100% model-agnostic via `UniversalEngine` (Safetensors MLX mixed-precision, native GGUF, Dense, MoE, and Hybrid Linear-Attention)!
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,7 +28,7 @@ use crate::json::Json;
 use crate::metal::process_rss_bytes;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::tokenizer::BpeTokenizer;
-use crate::universal::{KvCacheMode, UniversalEngine, UniversalOptions};
+use crate::universal::{KvCacheMode, ToolGenStatus, UniversalEngine, UniversalOptions};
 
 pub struct ServeConfig {
     pub host: String,
@@ -52,52 +53,280 @@ struct ServerState {
     total_gen_tokens: u64,
 }
 
-pub(crate) fn parse_tool_specs(tools_json: &[Json], force_name: Option<&str>) -> Vec<ToolSpec> {
+/// Streaming UTF-8 byte accumulator + stop-sequence holdback buffer (HTTP-01, HTTP-02).
+/// Guarantees:
+/// - Never splits multibyte UTF-8 characters across BPE tokens into `\u{FFFD}`
+/// - Never emits stop-sequence bytes in streaming chunks or non-streaming text
+/// - Stops at the earliest occurrence of any stop string, even if embedded mid-token
+pub(crate) struct StreamEmitter {
+    pending_bytes: Vec<u8>,
+    pending_text: String,
+    stops: Vec<String>,
+    max_stop_len: usize,
+    strip_first_space: bool,
+    seen_any_text: bool,
+}
+
+impl StreamEmitter {
+    pub(crate) fn new(stops: Vec<String>, strip_first_space: bool) -> Self {
+        let stops: Vec<String> = stops.into_iter().filter(|s| !s.is_empty()).collect();
+        let max_stop_len = stops.iter().map(|s| s.len()).max().unwrap_or(0);
+        Self {
+            pending_bytes: Vec::new(),
+            pending_text: String::new(),
+            stops,
+            max_stop_len,
+            strip_first_space,
+            seen_any_text: false,
+        }
+    }
+
+    fn drain_valid_utf8(&mut self, flush_incomplete: bool) {
+        while !self.pending_bytes.is_empty() {
+            match std::str::from_utf8(&self.pending_bytes) {
+                Ok(s) => {
+                    let owned = s.to_string();
+                    self.pending_bytes.clear();
+                    self.push_text_piece(&owned);
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        let owned = std::str::from_utf8(&self.pending_bytes[..valid])
+                            .unwrap()
+                            .to_string();
+                        self.pending_bytes.drain(..valid);
+                        self.push_text_piece(&owned);
+                        continue;
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        self.pending_bytes.drain(..err_len);
+                        self.push_text_piece("\u{FFFD}");
+                    } else if flush_incomplete {
+                        self.pending_bytes.clear();
+                        self.push_text_piece("\u{FFFD}");
+                    } else {
+                        // Incomplete multi-byte UTF-8 sequence at end of token: wait for next token!
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_text_piece(&mut self, piece: &str) {
+        if piece.is_empty() {
+            return;
+        }
+        if !self.seen_any_text {
+            self.seen_any_text = true;
+            if self.strip_first_space && piece.starts_with(' ') {
+                self.pending_text.push_str(&piece[1..]);
+                return;
+            }
+        }
+        self.pending_text.push_str(piece);
+    }
+
+    /// Push raw token bytes; returns `(safe_delta_to_emit, hit_stop)`.
+    pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> (String, bool) {
+        self.pending_bytes.extend_from_slice(bytes);
+        self.drain_valid_utf8(false);
+
+        if !self.stops.is_empty() {
+            let mut earliest: Option<usize> = None;
+            for st in &self.stops {
+                if let Some(idx) = self.pending_text.find(st.as_str()) {
+                    earliest = Some(match earliest {
+                        Some(cur) => cur.min(idx),
+                        None => idx,
+                    });
+                }
+            }
+            if let Some(cut) = earliest {
+                let out = self.pending_text[..cut].to_string();
+                self.pending_text.clear();
+                self.pending_bytes.clear();
+                return (out, true);
+            }
+        }
+
+        if self.max_stop_len <= 1 {
+            return (std::mem::take(&mut self.pending_text), false);
+        }
+        let hold = self.max_stop_len - 1;
+        if self.pending_text.len() <= hold {
+            return (String::new(), false);
+        }
+        let mut split = self.pending_text.len() - hold;
+        while split > 0 && !self.pending_text.is_char_boundary(split) {
+            split -= 1;
+        }
+        if split == 0 {
+            return (String::new(), false);
+        }
+        let emit = self.pending_text[..split].to_string();
+        self.pending_text.drain(..split);
+        (emit, false)
+    }
+
+    /// Flush remaining buffered text on EOS or max_tokens.
+    pub(crate) fn finish(&mut self) -> String {
+        self.drain_valid_utf8(true);
+        if !self.stops.is_empty() {
+            let mut earliest: Option<usize> = None;
+            for st in &self.stops {
+                if let Some(idx) = self.pending_text.find(st.as_str()) {
+                    earliest = Some(match earliest {
+                        Some(cur) => cur.min(idx),
+                        None => idx,
+                    });
+                }
+            }
+            if let Some(cut) = earliest {
+                let out = self.pending_text[..cut].to_string();
+                self.pending_text.clear();
+                return out;
+            }
+        }
+        std::mem::take(&mut self.pending_text)
+    }
+}
+
+/// Strictly validate and compile OpenAI `tools` JSON-Schema definitions into `ToolSpec`s (TOOL-04).
+/// Uses a strict POSITIVE ALLOWLIST of supported schema keywords on both `parameters` and each
+/// property, rejects contradictory `type` vs `enum` (e.g. `type: integer` + `enum: ["wrong"]`),
+/// rejects unsupported constraints (`minProperties`, `minimum`, `pattern`, etc.), and verifies
+/// `required ⊆ properties` + forced function name existence.
+pub(crate) fn parse_tool_specs(tools_json: &[Json], force_name: Option<&str>) -> Result<Vec<ToolSpec>, String> {
+    const ALLOWED_PARAMS_KEYS: &[&str] = &[
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "description",
+        "title",
+        "$schema",
+    ];
+    const ALLOWED_PROP_KEYS: &[&str] = &["type", "description", "title", "enum", "default"];
+
     let mut specs = Vec::new();
-    for item in tools_json {
+    let mut seen_names = std::collections::HashSet::new();
+    for (idx, item) in tools_json.iter().enumerate() {
         let f = item.get("function").unwrap_or(item);
-        let Some(name) = f.get("name").and_then(|x| x.as_str()) else {
-            continue;
-        };
+        let name = f
+            .get("name")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("tools[{}]: missing non-empty function.name", idx))?;
+        if !seen_names.insert(name.to_string()) {
+            return Err(format!("duplicate tool name '{}'", name));
+        }
         if let Some(req_name) = force_name {
             if name != req_name {
                 continue;
             }
         }
+
         let mut required_set = std::collections::HashSet::new();
-        if let Some(req_arr) = f
-            .get("parameters")
-            .and_then(|p| p.get("required"))
-            .and_then(|x| x.as_arr())
-        {
-            for r in req_arr {
-                if let Some(rs) = r.as_str() {
+        if let Some(params_val) = f.get("parameters") {
+            let params_obj = params_val
+                .as_obj()
+                .ok_or_else(|| format!("tool '{}': parameters must be a JSON object", name))?;
+            for (pk, pv) in params_obj {
+                if !ALLOWED_PARAMS_KEYS.contains(&pk.as_str()) {
+                    return Err(format!(
+                        "tool '{}': unsupported parameters schema keyword '{}'",
+                        name, pk
+                    ));
+                }
+                if pk == "type" && pv.as_str() != Some("object") {
+                    return Err(format!(
+                        "tool '{}': parameters.type must be 'object'",
+                        name
+                    ));
+                }
+            }
+            if let Some(req_val) = params_obj.get("required") {
+                let req_arr = req_val
+                    .as_arr()
+                    .ok_or_else(|| format!("tool '{}': parameters.required must be an array", name))?;
+                for r in req_arr {
+                    let rs = r
+                        .as_str()
+                        .ok_or_else(|| format!("tool '{}': required entries must be strings", name))?;
                     required_set.insert(rs.to_string());
                 }
             }
         }
+
         let mut params = Vec::new();
-        if let Some(props) = f
-            .get("parameters")
-            .and_then(|p| p.get("properties"))
-            .and_then(|x| x.as_obj())
-        {
-            let mut keys: Vec<&String> = props.keys().collect();
-            keys.sort();
-            for k in keys {
-                let pv = &props[k];
-                let ptype = if let Some(en) = pv.get("enum").and_then(|x| x.as_arr()) {
-                    let vals: Vec<String> = en
-                        .iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect();
-                    if vals.is_empty() { ParamType::String } else { ParamType::Enum(vals) }
+        let mut prop_names = std::collections::HashSet::new();
+        if let Some(props_val) = f.get("parameters").and_then(|p| p.get("properties")) {
+            let props = props_val
+                .as_obj()
+                .ok_or_else(|| format!("tool '{}': parameters.properties must be an object", name))?;
+            for (k, pv) in props {
+                let pobj = pv
+                    .as_obj()
+                    .ok_or_else(|| format!("tool '{}': property '{}' schema must be an object", name, k))?;
+                for (pk, _) in pobj {
+                    if !ALLOWED_PROP_KEYS.contains(&pk.as_str()) {
+                        return Err(format!(
+                            "tool '{}': property '{}' uses unsupported JSON-Schema keyword '{}'",
+                            name, k, pk
+                        ));
+                    }
+                }
+                prop_names.insert(k.clone());
+                let explicit_ty = pobj.get("type").map(|v| {
+                    v.as_str().ok_or_else(|| {
+                        format!("tool '{}': property '{}' type must be a string", name, k)
+                    })
+                }).transpose()?;
+
+                let ptype = if let Some(en_val) = pobj.get("enum") {
+                    if let Some(ty) = explicit_ty {
+                        if ty != "string" {
+                            return Err(format!(
+                                "tool '{}': property '{}' enum only supports type 'string', got '{}'",
+                                name, k, ty
+                            ));
+                        }
+                    }
+                    let en = en_val
+                        .as_arr()
+                        .ok_or_else(|| format!("tool '{}': property '{}' enum must be an array", name, k))?;
+                    if en.is_empty() {
+                        return Err(format!("tool '{}': property '{}' enum must not be empty", name, k));
+                    }
+                    let mut vals = Vec::with_capacity(en.len());
+                    for item in en {
+                        let s = item.as_str().ok_or_else(|| {
+                            format!(
+                                "tool '{}': property '{}' enum only supports string values",
+                                name, k
+                            )
+                        })?;
+                        vals.push(s.to_string());
+                    }
+                    ParamType::Enum(vals)
                 } else {
-                    match pv.get("type").and_then(|x| x.as_str()).unwrap_or("string") {
+                    let ty = explicit_ty.ok_or_else(|| {
+                        format!("tool '{}': property '{}' missing string 'type'", name, k)
+                    })?;
+                    match ty {
+                        "string" => ParamType::String,
                         "integer" => ParamType::Integer,
                         "number" => ParamType::Number,
                         "boolean" => ParamType::Boolean,
-                        _ => ParamType::String,
+                        other => {
+                            return Err(format!(
+                                "tool '{}': property '{}' has unsupported schema type '{}' (supported: string, integer, number, boolean, string enum)",
+                                name, k, other
+                            ));
+                        }
                     }
                 };
                 params.push(ToolParam {
@@ -107,12 +336,71 @@ pub(crate) fn parse_tool_specs(tools_json: &[Json], force_name: Option<&str>) ->
                 });
             }
         }
+        for req in &required_set {
+            if !prop_names.contains(req) {
+                return Err(format!(
+                    "tool '{}': required property '{}' is not defined in parameters.properties",
+                    name, req
+                ));
+            }
+        }
         specs.push(ToolSpec {
             name: name.to_string(),
             params,
         });
     }
-    specs
+    if let Some(req_name) = force_name {
+        if specs.is_empty() {
+            return Err(format!("tool_choice requested unknown function '{}'", req_name));
+        }
+    }
+    if specs.is_empty() {
+        return Err("tools array is empty".into());
+    }
+    Ok(specs)
+}
+
+/// Final post-generation validation of `(fn_name, args_json)` against compiled `ToolSpec`s (TOOL-04).
+pub(crate) fn validate_tool_call_args(
+    specs: &[ToolSpec],
+    fn_name: &str,
+    args_json_str: &str,
+) -> Result<(), String> {
+    let spec = specs
+        .iter()
+        .find(|s| s.name == fn_name)
+        .ok_or_else(|| format!("generated unknown tool '{}'", fn_name))?;
+    let parsed = Json::parse(args_json_str)?;
+    let obj = parsed
+        .as_obj()
+        .ok_or_else(|| "tool arguments must be a JSON object".to_string())?;
+    for (k, v) in obj {
+        let param = spec
+            .params
+            .iter()
+            .find(|p| p.name == *k)
+            .ok_or_else(|| format!("unexpected undeclared argument '{}'", k))?;
+        let ok = match &param.ptype {
+            ParamType::String => matches!(v, Json::Str(_)),
+            ParamType::Integer => match v {
+                Json::Int(_) => true,
+                Json::BigNum(s) => !s.contains('.') && !s.contains('e') && !s.contains('E'),
+                _ => false,
+            },
+            ParamType::Number => matches!(v, Json::Int(_) | Json::Num(_) | Json::BigNum(_)),
+            ParamType::Boolean => matches!(v, Json::Bool(_)),
+            ParamType::Enum(vals) => v.as_str().map(|s| vals.iter().any(|e| e == s)).unwrap_or(false),
+        };
+        if !ok {
+            return Err(format!("argument '{}' failed final schema type check", k));
+        }
+    }
+    for p in &spec.params {
+        if p.required && !obj.contains_key(&p.name) {
+            return Err(format!("missing required argument '{}'", p.name));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn extract_tool_call_json(raw: &str) -> Option<(String, String)> {
@@ -222,7 +510,7 @@ fn format_messages(
     messages: &[Json],
     tools: Option<&[Json]>,
     disable_thinking: bool,
-) -> String {
+) -> Result<String, String> {
     tok.apply_chat_template(messages, tools, true, !disable_thinking)
 }
 
@@ -296,21 +584,74 @@ fn handle_generate_request(
     if let Some(tc) = body.get("tool_choice") {
         match tc {
             Json::Str(s) if s == "required" => force_tool_vm = true,
+            Json::Str(s) if s == "auto" || s == "none" => {}
             Json::Obj(_) => {
-                force_tool_vm = true;
-                forced_fn_name = tc
+                let tc_type = tc.get("type").and_then(|x| x.as_str());
+                let fname = tc
                     .get("function")
                     .and_then(|f| f.get("name"))
                     .and_then(|x| x.as_str())
-                    .map(|s| s.to_string());
+                    .filter(|s| !s.is_empty());
+                if tc_type != Some("function") || fname.is_none() {
+                    write_http_json(
+                        stream,
+                        "400 Bad Request",
+                        "{\"error\":\"tool_choice object requires type='function' and non-empty function.name\"}",
+                    );
+                    return;
+                }
+                force_tool_vm = true;
+                forced_fn_name = fname.map(|s| s.to_string());
             }
-            _ => {}
+            _ => {
+                write_http_json(
+                    stream,
+                    "400 Bad Request",
+                    "{\"error\":\"invalid tool_choice (expected 'auto', 'none', 'required', or {type:'function', function:{name:...}})\"}",
+                );
+                return;
+            }
         }
     }
 
+    // Validate tool schemas & forced tool name BEFORE prefill so invalid requests return HTTP 400 (TOOL-04)!
+    let validated_tool_specs: Option<Vec<ToolSpec>> = if force_tool_vm && !is_ollama && is_chat {
+        let Some(t_arr) = tools_arr else {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                "{\"error\":\"tool_choice requires a non-empty tools array\"}",
+            );
+            return;
+        };
+        match parse_tool_specs(t_arr, forced_fn_name.as_deref()) {
+            Ok(specs) => Some(specs),
+            Err(e) => {
+                write_http_json(
+                    stream,
+                    "400 Bad Request",
+                    &format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     let prompt = if is_chat {
         if let Some(msgs) = body.get("messages").and_then(|x| x.as_arr()) {
-            format_messages(&state.tok, msgs, tools_arr, disable_thinking)
+            match format_messages(&state.tok, msgs, tools_arr, disable_thinking) {
+                Ok(p) => p,
+                Err(e) => {
+                    write_http_json(
+                        stream,
+                        "400 Bad Request",
+                        &format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+                    );
+                    return;
+                }
+            }
         } else {
             write_http_json(stream, "400 Bad Request", "{\"error\":\"missing messages array\"}");
             return;
@@ -329,7 +670,7 @@ fn handle_generate_request(
         prompt_ids = prompt_ids[prompt_ids.len() - avail_ctx..].to_vec();
     }
 
-    // Automatic Prefix KV-Cache Reuse!
+    // Automatic Prefix KV-Cache Reuse with strict causality & ring-residency verification (KV-02, KV-03, RHT-01)!
     let t_req = Instant::now();
     let mut lcp = 0usize;
     if !state.engine.has_recurrent_layers() && !state.cached_tokens.is_empty() {
@@ -340,69 +681,135 @@ fn handle_generate_request(
             lcp += 1;
         }
     }
-    state.engine.kv_rewind(lcp);
+    if !state.engine.can_rewind_to(lcp) {
+        lcp = 0;
+    }
+    if let Err(e) = state.engine.kv_rewind(lcp) {
+        state.engine.reset_state();
+        state.cached_tokens.clear();
+        write_http_json(
+            stream,
+            "500 Internal Server Error",
+            &format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+        );
+        return;
+    }
     let to_prefill = &prompt_ids[lcp..];
     let t_pf = Instant::now();
     if let Err(e) = state.engine.prefill(to_prefill) {
+        state.engine.reset_state();
+        state.cached_tokens.clear();
         write_http_json(stream, "500 Internal Server Error", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
         return;
     }
     let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
 
     let mut history = prompt_ids.clone();
+    let mut committed_tokens = prompt_ids.clone();
     let mut sampler = Sampler::new(sp);
     let req_id = format!("chatcmpl-semvm-{}", state.total_requests + 1);
     let created = unix_ts();
     let model_name = state.model_name.clone();
     let max_gen = max_tokens.min(state.ctx_size.saturating_sub(prompt_ids.len()).max(1));
 
-    // Layer 3 SemVM Constrained OpenAI Tool-Calling Path (100% schema-valid JSON + types + O(1) kv_rewind!)
-    if force_tool_vm && !is_ollama && is_chat {
-        if let Some(t_arr) = tools_arr {
-            let specs = parse_tool_specs(t_arr, forced_fn_name.as_deref());
-            if !specs.is_empty() {
-                if state.trie.is_none() {
-                    state.trie = Some(state.tok.build_trie(state.engine.spec.vocab_size));
-                }
-                let trie = state.trie.as_ref().unwrap();
-                let use_xml = state.tok.has_token("<tool_call>");
-                let (open_tag, close_tag) = if use_xml {
-                    ("<tool_call>\n", "\n</tool_call>")
-                } else {
-                    ("", "")
-                };
-                let vm = ToolCallVM::new(specs, open_tag, close_tag);
-                let t_dec = Instant::now();
-                match state.engine.generate_tool_call(vm, trie, max_gen) {
-                    Ok((gen_ids, backtracks)) => {
-                        let dec_s = t_dec.elapsed().as_secs_f64();
-                        let raw_text = state.tok.decode(&gen_ids, false);
-                        history.extend_from_slice(&gen_ids);
-                        state.cached_tokens = history.clone();
-                        state.total_requests += 1;
-                        state.total_gen_tokens += gen_ids.len() as u64;
-                        let tps = gen_ids.len() as f64 / dec_s.max(1e-6);
-                        let metal_mb = state.engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0);
-                        if let Some((fn_name, fn_args)) = extract_tool_call_json(&raw_text) {
-                            let call_id = format!("call_semvm_{}", state.total_requests);
-                            eprintln!(
-                                "[semvm-serve tool-vm] {} | tool={} | gen={} tok ({:.2} t/s) | backtracks={} | metal={:.1}MB",
-                                path, fn_name, gen_ids.len(), tps, backtracks, metal_mb
-                            );
-                            let resp_body = format!(
-                                "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{{\"prefix_reused_tokens\":{},\"prefill_ms\":{:.2},\"tokens_per_second\":{:.2},\"semvm_backtracks\":{}}}}}",
-                                req_id, created, json_escape(&model_name), call_id, json_escape(&fn_name), json_escape(&fn_args),
-                                prompt_ids.len(), gen_ids.len(), prompt_ids.len() + gen_ids.len(), lcp, prefill_ms, tps, backtracks
-                            );
-                            write_http_json(stream, "200 OK", &resp_body);
-                            return;
+    // Layer 3 SemVM Constrained OpenAI Tool-Calling Path (TOOL-05, TOOL-06)
+    if let Some(specs) = validated_tool_specs {
+        if state.trie.is_none() {
+            state.trie = Some(state.tok.build_trie(state.engine.spec.vocab_size));
+        }
+        let trie = state.trie.as_ref().unwrap();
+        let use_xml = state.tok.has_token("<tool_call>");
+        let (open_tag, close_tag) = if use_xml {
+            ("<tool_call>\n", "\n</tool_call>")
+        } else {
+            ("", "")
+        };
+        let vm = ToolCallVM::new(specs.clone(), open_tag, close_tag);
+        let t_dec = Instant::now();
+        match state.engine.generate_tool_call(vm, trie, max_gen) {
+            Ok(outcome) => {
+                let dec_s = t_dec.elapsed().as_secs_f64();
+                let gen_ids = outcome.tokens;
+                let backtracks = outcome.backtracks;
+                if outcome.kv_corrupted || outcome.status != ToolGenStatus::Complete {
+                    state.engine.reset_state();
+                    state.cached_tokens.clear();
+                    let err_msg = match outcome.status {
+                        ToolGenStatus::BudgetExhausted => {
+                            format!("constrained tool call did not complete within max_tokens={}", max_gen)
                         }
-                    }
-                    Err(e) => {
-                        write_http_json(stream, "500 Internal Server Error", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
-                        return;
-                    }
+                        _ => "constrained tool call generation failed to satisfy schema".into(),
+                    };
+                    write_http_json(
+                        stream,
+                        "422 Unprocessable Entity",
+                        &format!("{{\"error\":\"{}\"}}", json_escape(&err_msg)),
+                    );
+                    return;
                 }
+                let raw_text = state.tok.decode(&gen_ids, false);
+                let Some((fn_name, fn_args)) = extract_tool_call_json(&raw_text) else {
+                    state.engine.reset_state();
+                    state.cached_tokens.clear();
+                    write_http_json(
+                        stream,
+                        "500 Internal Server Error",
+                        "{\"error\":\"generated tool call could not be parsed as valid JSON\"}",
+                    );
+                    return;
+                };
+                if let Err(ve) = validate_tool_call_args(&specs, &fn_name, &fn_args) {
+                    state.engine.reset_state();
+                    state.cached_tokens.clear();
+                    write_http_json(
+                        stream,
+                        "500 Internal Server Error",
+                        &format!("{{\"error\":\"{}\"}}", json_escape(&ve)),
+                    );
+                    return;
+                }
+                // Every token emitted by `generate_tool_call` was fed into `forward_one`, so KV matches `committed_tokens`!
+                committed_tokens.extend_from_slice(&gen_ids);
+                state.cached_tokens = committed_tokens;
+                state.total_requests += 1;
+                state.total_gen_tokens += gen_ids.len() as u64;
+                let tps = gen_ids.len() as f64 / dec_s.max(1e-6);
+                let metal_mb = state.engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0);
+                let call_id = format!("call_semvm_{}", state.total_requests);
+                eprintln!(
+                    "[semvm-serve tool-vm] {} | tool={} | gen={} tok ({:.2} t/s) | backtracks={} | metal={:.1}MB",
+                    path, fn_name, gen_ids.len(), tps, backtracks, metal_mb
+                );
+                if is_stream {
+                    // OpenAI-compatible SSE streaming tool_calls chunks (TOOL-06)!
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+                    let chunk1 = format!(
+                        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"index\":0,\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                        req_id, created, json_escape(&model_name), call_id, json_escape(&fn_name), json_escape(&fn_args)
+                    );
+                    let chunk2 = format!(
+                        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
+                        req_id, created, json_escape(&model_name), prompt_ids.len(), gen_ids.len(), prompt_ids.len() + gen_ids.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(chunk1.as_bytes());
+                    let _ = stream.write_all(chunk2.as_bytes());
+                    let _ = stream.flush();
+                } else {
+                    let resp_body = format!(
+                        "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{{\"prefix_reused_tokens\":{},\"prefill_ms\":{:.2},\"tokens_per_second\":{:.2},\"semvm_backtracks\":{}}}}}",
+                        req_id, created, json_escape(&model_name), call_id, json_escape(&fn_name), json_escape(&fn_args),
+                        prompt_ids.len(), gen_ids.len(), prompt_ids.len() + gen_ids.len(), lcp, prefill_ms, tps, backtracks
+                    );
+                    write_http_json(stream, "200 OK", &resp_body);
+                }
+                return;
+            }
+            Err(e) => {
+                state.engine.reset_state();
+                state.cached_tokens.clear();
+                write_http_json(stream, "500 Internal Server Error", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
+                return;
             }
         }
     }
@@ -414,6 +821,9 @@ fn handle_generate_request(
             ct
         );
         if stream.write_all(hdr.as_bytes()).is_err() {
+            // Prefill already mutated GPU KV cache: reset cleanly so cached_tokens never diverges (KV-03)!
+            state.engine.reset_state();
+            state.cached_tokens.clear();
             return;
         }
     }
@@ -422,17 +832,60 @@ fn handle_generate_request(
     let mut gen_ids: Vec<u32> = Vec::with_capacity(max_tokens.min(1024));
     let mut full_text = String::new();
     let mut finish_reason = "length";
+    let mut decode_err: Option<String> = None;
+    let strip_first = state.tok.mode != crate::tokenizer::TokenizerMode::ByteLevelBpe;
+    let mut emitter = StreamEmitter::new(stops, strip_first);
+
+    let emit_chunk = |stream: &mut TcpStream, piece: &str| -> bool {
+        if !is_stream || piece.is_empty() {
+            return true;
+        }
+        let chunk = if is_ollama {
+            if is_chat {
+                format!(
+                    "{{\"model\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"done\":false}}\n",
+                    json_escape(&model_name),
+                    json_escape(piece)
+                )
+            } else {
+                format!(
+                    "{{\"model\":\"{}\",\"response\":\"{}\",\"done\":false}}\n",
+                    json_escape(&model_name),
+                    json_escape(piece)
+                )
+            }
+        } else if is_chat {
+            format!(
+                "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                req_id, created, json_escape(&model_name), json_escape(piece)
+            )
+        } else {
+            format!(
+                "data: {{\"id\":\"{}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"{}\",\"finish_reason\":null}}]}}\n\n",
+                req_id, created, json_escape(&model_name), json_escape(piece)
+            )
+        };
+        stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
+    };
 
     for step in 0..max_gen {
         let next_tok = if step == 0 {
             state.engine.sample_current(&mut sampler, &history)
         } else {
             let prev = *gen_ids.last().unwrap();
-            state.engine.step_sample(prev, &mut sampler, &history)
+            let res = state.engine.step_sample(prev, &mut sampler, &history);
+            if res.is_ok() {
+                // Only `prev` was actually fed through the GPU backbone into KV cache (KV-03)!
+                committed_tokens.push(prev);
+            }
+            res
         };
         let tok_id = match next_tok {
             Ok(id) => id,
-            Err(_) => break,
+            Err(e) => {
+                decode_err = Some(e);
+                break;
+            }
         };
         if state.tok.is_eos(tok_id) {
             finish_reason = "stop";
@@ -440,37 +893,15 @@ fn handle_generate_request(
         }
         gen_ids.push(tok_id);
         history.push(tok_id);
-        let piece = state.tok.decode(&[tok_id], true);
-        full_text.push_str(&piece);
-
-        let hit_stop = stops.iter().any(|s| !s.is_empty() && full_text.ends_with(s.as_str()));
-        if is_stream && !piece.is_empty() {
-            let chunk = if is_ollama {
-                if is_chat {
-                    format!(
-                        "{{\"model\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"done\":false}}\n",
-                        json_escape(&model_name),
-                        json_escape(&piece)
-                    )
-                } else {
-                    format!(
-                        "{{\"model\":\"{}\",\"response\":\"{}\",\"done\":false}}\n",
-                        json_escape(&model_name),
-                        json_escape(&piece)
-                    )
-                }
-            } else if is_chat {
-                format!(
-                    "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
-                    req_id, created, json_escape(&model_name), json_escape(&piece)
-                )
-            } else {
-                format!(
-                    "data: {{\"id\":\"{}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"{}\",\"finish_reason\":null}}]}}\n\n",
-                    req_id, created, json_escape(&model_name), json_escape(&piece)
-                )
-            };
-            if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+        let raw_bytes = if state.tok.is_special(tok_id) {
+            &[]
+        } else {
+            state.tok.token_bytes(tok_id)
+        };
+        let (piece, hit_stop) = emitter.push_bytes(raw_bytes);
+        if !piece.is_empty() {
+            full_text.push_str(&piece);
+            if !emit_chunk(stream, &piece) {
                 break;
             }
         }
@@ -480,20 +911,40 @@ fn handle_generate_request(
         }
     }
 
+    if let Some(err) = decode_err {
+        // Invalidate KV state so future requests never reuse corrupted cache (KV-03)!
+        state.engine.reset_state();
+        state.cached_tokens.clear();
+        if !is_stream {
+            write_http_json(
+                stream,
+                "500 Internal Server Error",
+                &format!("{{\"error\":\"{}\"}}", json_escape(&err)),
+            );
+        } else {
+            let err_chunk = if is_ollama {
+                format!("{{\"error\":\"{}\",\"done\":true}}\n", json_escape(&err))
+            } else {
+                format!("data: {{\"error\":\"{}\"}}\n\ndata: [DONE]\n\n", json_escape(&err))
+            };
+            let _ = stream.write_all(err_chunk.as_bytes());
+            let _ = stream.flush();
+        }
+        return;
+    }
+
+    let rem = emitter.finish();
+    if !rem.is_empty() {
+        full_text.push_str(&rem);
+        let _ = emit_chunk(stream, &rem);
+    }
+
     let dec_s = t_dec.elapsed().as_secs_f64();
     let total_ns = t_req.elapsed().as_nanos() as u64;
-    state.cached_tokens = history;
+    // Store ONLY tokens actually committed to the KV cache (`committed_tokens.len() == engine.kv_len`)!
+    state.cached_tokens = committed_tokens;
     state.total_requests += 1;
     state.total_gen_tokens += gen_ids.len() as u64;
-
-    // Trim stop suffix for non-streaming response
-    for s in &stops {
-        if !s.is_empty() && full_text.ends_with(s.as_str()) {
-            let new_len = full_text.len() - s.len();
-            full_text.truncate(new_len);
-            break;
-        }
-    }
 
     let tps = gen_ids.len() as f64 / dec_s.max(1e-6);
     let metal_mb = state.engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0);

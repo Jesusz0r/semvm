@@ -5,7 +5,8 @@
 //! `kv_rewind` O(1) engine.
 //!
 //! Mathematically guarantees:
-//!   1. 100% valid JSON syntax (zero trailing commas, zero unescaped quotes, zero truncation)
+//!   1. 100% RFC 8259 valid JSON syntax (zero trailing commas, zero leading-zero numbers,
+//!      proper `\uXXXX` / `\b` / `\f` escapes, full multibyte UTF-8 support, zero truncation)
 //!   2. Closed-set exact function name selection (zero hallucinated tool names!)
 //!   3. Strict JSON-Schema parameter typing per function (`string`, `integer`, `number`, `boolean`, `enum`)
 //!   4. Required-key tracking (refuses closing `}` until all `required` parameters are emitted!)
@@ -34,30 +35,58 @@ pub struct ToolSpec {
     pub params: Vec<ToolParam>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrEscape {
+    None,
+    Slash,
+    UnicodeHex(u8), // remaining hex digits (1..=4)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumPhase {
+    AfterMinus,
+    LeadingZero,
+    IntDigits,
+    AfterDot,
+    FracDigits,
+    AfterExp,
+    AfterExpSign,
+    ExpDigits,
+}
+
+impl NumPhase {
+    fn is_complete(self) -> bool {
+        matches!(
+            self,
+            Self::LeadingZero | Self::IntDigits | Self::FracDigits | Self::ExpDigits
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
     /// Expect exact fixed prefix (e.g. `{"name": "` or `<tool_call>\n{"name": "`)
     Prefix { target: String, pos: usize },
-    /// Selecting one of the declared tool names (partial prefix typed so far)
-    SelectName { buf: String },
+    /// Selecting one of the declared tool names (partial UTF-8 byte prefix typed so far)
+    SelectName { buf: Vec<u8> },
     /// After tool name, expect `", "arguments": {`
     AfterName { pos: usize },
-    /// Inside arguments object: ready for a key `"param"` (or `}` if all required keys emitted)
-    ArgKeyStart,
-    /// Typing parameter name inside `"..."`
-    ArgKeyName { buf: String },
+    /// Inside arguments object: ready for a key `"param"` (or `}` ONLY if `allow_close && all_required_satisfied`)
+    ArgKeyStart { allow_close: bool },
+    /// Typing parameter name inside `"..."` (UTF-8 byte prefix)
+    ArgKeyName { buf: Vec<u8> },
     /// Expect `: ` (or `:` with optional whitespace) after `"key"`
     ArgColon { seen_colon: bool },
     /// Expect value matching `cur_param` type
     ArgValStart,
-    /// Typing string value inside `"..."`
-    ArgValStr { escape: bool },
-    /// Typing integer/number value
-    ArgValNum { buf: String, allow_dot: bool, seen_dot: bool },
+    /// Typing RFC 8259 string value inside `"..."` with escape & UTF-8 continuation tracking
+    ArgValStr { escape: StrEscape, utf8_rem: u8 },
+    /// Typing RFC 8259 integer/number value (no leading zeros, scientific notation for Number)
+    ArgValNum { phase: NumPhase, allow_float: bool },
     /// Typing boolean `true`/`false`
-    ArgValBool { buf: String },
-    /// Typing enum string value inside `"..."`
-    ArgValEnum { buf: String, allowed: Vec<String> },
+    ArgValBool { buf: Vec<u8> },
+    /// Typing enum string value inside `"..."` (UTF-8 byte prefix)
+    ArgValEnum { buf: Vec<u8>, allowed: Vec<String> },
     /// After a parameter value: expect `,` (if more params remain) or `}` (if all required emitted)
     AfterArgVal,
     /// Expect closing suffix (e.g. `}` or `}\n</tool_call>`)
@@ -78,14 +107,66 @@ pub struct ToolCallVM {
 
 const AFTER_NAME_LITERAL: &str = "\", \"arguments\": {";
 
+/// Canonical RFC 8259 JSON string body escaping for closed-set identifiers & enums (TOOL-02).
+fn json_escape_body(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[inline]
+fn is_escaped_quote(buf: &[u8]) -> bool {
+    let mut bs = 0usize;
+    for &b in buf.iter().rev() {
+        if b == b'\\' {
+            bs += 1;
+        } else {
+            break;
+        }
+    }
+    bs % 2 == 1
+}
+
 impl ToolCallVM {
     /// Build a `ToolCallVM` with optional wrapper tags (e.g. `("<tool_call>\n", "\n</tool_call>")` for Qwen
     /// or `("", "")` for raw JSON tool call!).
     pub fn new(tools: Vec<ToolSpec>, open_tag: &str, close_tag: &str) -> Self {
+        let escaped_tools: Vec<ToolSpec> = tools
+            .into_iter()
+            .map(|t| ToolSpec {
+                name: json_escape_body(&t.name),
+                params: t
+                    .params
+                    .into_iter()
+                    .map(|p| ToolParam {
+                        name: json_escape_body(&p.name),
+                        ptype: match p.ptype {
+                            ParamType::Enum(vals) => {
+                                ParamType::Enum(vals.into_iter().map(|v| json_escape_body(&v)).collect())
+                            }
+                            other => other,
+                        },
+                        required: p.required,
+                    })
+                    .collect(),
+            })
+            .collect();
         let prefix = format!("{}{{\"name\": \"", open_tag);
         let suffix = format!("}}{}", close_tag);
         Self {
-            tools,
+            tools: escaped_tools,
             suffix_str: suffix,
             state: State::Prefix { target: prefix, pos: 0 },
             selected_tool: None,
@@ -115,13 +196,12 @@ impl ToolCallVM {
     }
 
     fn advance_byte(&mut self, b: u8) -> Result<(), String> {
-        let ch = b as char;
         match self.state.clone() {
             State::Prefix { target, pos } => {
                 let tb = target.as_bytes();
                 if pos < tb.len() && tb[pos] == b {
                     if pos + 1 == tb.len() {
-                        self.state = State::SelectName { buf: String::new() };
+                        self.state = State::SelectName { buf: Vec::new() };
                     } else {
                         self.state = State::Prefix { target, pos: pos + 1 };
                     }
@@ -131,8 +211,8 @@ impl ToolCallVM {
                 }
             }
             State::SelectName { mut buf } => {
-                if b == b'"' {
-                    if let Some(idx) = self.tools.iter().position(|t| t.name == buf) {
+                if b == b'"' && !is_escaped_quote(&buf) {
+                    if let Some(idx) = self.tools.iter().position(|t| t.name.as_bytes() == buf.as_slice()) {
                         self.selected_tool = Some(idx);
                         self.used_params = vec![false; self.tools[idx].params.len()];
                         // We already consumed the closing `"` of the name!
@@ -142,12 +222,12 @@ impl ToolCallVM {
                         Err("unknown tool name".into())
                     }
                 } else {
-                    buf.push(ch);
-                    if self.tools.iter().any(|t| t.name.starts_with(&buf)) {
+                    buf.push(b);
+                    if self.tools.iter().any(|t| t.name.as_bytes().starts_with(&buf)) {
                         self.state = State::SelectName { buf };
                         Ok(())
                     } else {
-                        Err("invalid tool name char".into())
+                        Err("invalid tool name byte".into())
                     }
                 }
             }
@@ -155,7 +235,7 @@ impl ToolCallVM {
                 let ab = AFTER_NAME_LITERAL.as_bytes();
                 if pos < ab.len() && ab[pos] == b {
                     if pos + 1 == ab.len() {
-                        self.state = State::ArgKeyStart;
+                        self.state = State::ArgKeyStart { allow_close: true };
                     } else {
                         self.state = State::AfterName { pos: pos + 1 };
                     }
@@ -166,13 +246,13 @@ impl ToolCallVM {
                     Err("after_name mismatch".into())
                 }
             }
-            State::ArgKeyStart => {
+            State::ArgKeyStart { allow_close } => {
                 if matches!(b, b' ' | b'\n' | b'\t') {
                     Ok(())
                 } else if b == b'"' && !self.unused_params().is_empty() {
-                    self.state = State::ArgKeyName { buf: String::new() };
+                    self.state = State::ArgKeyName { buf: Vec::new() };
                     Ok(())
-                } else if b == b'}' && self.all_required_satisfied() {
+                } else if b == b'}' && allow_close && self.all_required_satisfied() {
                     self.state = State::Suffix { target: self.suffix_str.clone(), pos: 0 };
                     Ok(())
                 } else {
@@ -180,8 +260,12 @@ impl ToolCallVM {
                 }
             }
             State::ArgKeyName { mut buf } => {
-                if b == b'"' {
-                    let found = self.unused_params().iter().find(|(_, p)| p.name == buf).map(|(pi, _)| *pi);
+                if b == b'"' && !is_escaped_quote(&buf) {
+                    let found = self
+                        .unused_params()
+                        .iter()
+                        .find(|(_, p)| p.name.as_bytes() == buf.as_slice())
+                        .map(|(pi, _)| *pi);
                     if let Some(pi) = found {
                         self.cur_param = Some(pi);
                         self.used_params[pi] = true;
@@ -191,13 +275,16 @@ impl ToolCallVM {
                         Err("unknown or duplicate param name".into())
                     }
                 } else {
-                    buf.push(ch);
-                    let any_prefix = self.unused_params().iter().any(|(_, p)| p.name.starts_with(&buf));
+                    buf.push(b);
+                    let any_prefix = self
+                        .unused_params()
+                        .iter()
+                        .any(|(_, p)| p.name.as_bytes().starts_with(&buf));
                     if any_prefix {
                         self.state = State::ArgKeyName { buf };
                         Ok(())
                     } else {
-                        Err("invalid param key char".into())
+                        Err("invalid param key byte".into())
                     }
                 }
             }
@@ -228,7 +315,10 @@ impl ToolCallVM {
                 match self.tools[ti].params[pi].ptype.clone() {
                     ParamType::String => {
                         if b == b'"' {
-                            self.state = State::ArgValStr { escape: false };
+                            self.state = State::ArgValStr {
+                                escape: StrEscape::None,
+                                utf8_rem: 0,
+                            };
                             Ok(())
                         } else {
                             Err("string param must start with '\"'".into())
@@ -236,31 +326,47 @@ impl ToolCallVM {
                     }
                     ParamType::Enum(allowed) => {
                         if b == b'"' {
-                            self.state = State::ArgValEnum { buf: String::new(), allowed };
+                            self.state = State::ArgValEnum { buf: Vec::new(), allowed };
                             Ok(())
                         } else {
                             Err("enum param must start with '\"'".into())
                         }
                     }
                     ParamType::Integer => {
-                        if b.is_ascii_digit() || b == b'-' {
-                            self.state = State::ArgValNum { buf: ch.to_string(), allow_dot: false, seen_dot: false };
-                            Ok(())
+                        let phase = if b == b'-' {
+                            NumPhase::AfterMinus
+                        } else if b == b'0' {
+                            NumPhase::LeadingZero
+                        } else if (b'1'..=b'9').contains(&b) {
+                            NumPhase::IntDigits
                         } else {
-                            Err("integer param must start with digit or '-'".into())
-                        }
+                            return Err("integer param must start with digit or '-'".into());
+                        };
+                        self.state = State::ArgValNum {
+                            phase,
+                            allow_float: false,
+                        };
+                        Ok(())
                     }
                     ParamType::Number => {
-                        if b.is_ascii_digit() || b == b'-' {
-                            self.state = State::ArgValNum { buf: ch.to_string(), allow_dot: true, seen_dot: false };
-                            Ok(())
+                        let phase = if b == b'-' {
+                            NumPhase::AfterMinus
+                        } else if b == b'0' {
+                            NumPhase::LeadingZero
+                        } else if (b'1'..=b'9').contains(&b) {
+                            NumPhase::IntDigits
                         } else {
-                            Err("number param must start with digit or '-'".into())
-                        }
+                            return Err("number param must start with digit or '-'".into());
+                        };
+                        self.state = State::ArgValNum {
+                            phase,
+                            allow_float: true,
+                        };
+                        Ok(())
                     }
                     ParamType::Boolean => {
                         if b == b't' || b == b'f' {
-                            self.state = State::ArgValBool { buf: ch.to_string() };
+                            self.state = State::ArgValBool { buf: vec![b] };
                             Ok(())
                         } else {
                             Err("boolean param must start with 't' or 'f'".into())
@@ -268,37 +374,99 @@ impl ToolCallVM {
                     }
                 }
             }
-            State::ArgValStr { escape } => {
-                if escape {
-                    if matches!(b, b'"' | b'\\' | b'/' | b'n' | b'r' | b't') {
-                        self.state = State::ArgValStr { escape: false };
-                        Ok(())
+            State::ArgValStr { escape, utf8_rem } => {
+                if utf8_rem > 0 {
+                    if (b & 0xC0) == 0x80 {
+                        self.state = State::ArgValStr {
+                            escape: StrEscape::None,
+                            utf8_rem: utf8_rem - 1,
+                        };
+                        return Ok(());
                     } else {
-                        Err("invalid JSON escape".into())
+                        return Err("invalid UTF-8 continuation byte in JSON string".into());
                     }
-                } else if b == b'\\' {
-                    self.state = State::ArgValStr { escape: true };
-                    Ok(())
-                } else if b == b'"' {
-                    self.state = State::AfterArgVal;
-                    Ok(())
-                } else if b >= 0x20 {
-                    Ok(())
-                } else {
-                    Err("unescaped control char in JSON string".into())
+                }
+                match escape {
+                    StrEscape::UnicodeHex(rem) => {
+                        if b.is_ascii_hexdigit() {
+                            let next_esc = if rem <= 1 {
+                                StrEscape::None
+                            } else {
+                                StrEscape::UnicodeHex(rem - 1)
+                            };
+                            self.state = State::ArgValStr {
+                                escape: next_esc,
+                                utf8_rem: 0,
+                            };
+                            Ok(())
+                        } else {
+                            Err("invalid hex digit in \\uXXXX escape".into())
+                        }
+                    }
+                    StrEscape::Slash => {
+                        if b == b'u' {
+                            self.state = State::ArgValStr {
+                                escape: StrEscape::UnicodeHex(4),
+                                utf8_rem: 0,
+                            };
+                            Ok(())
+                        } else if matches!(b, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                            self.state = State::ArgValStr {
+                                escape: StrEscape::None,
+                                utf8_rem: 0,
+                            };
+                            Ok(())
+                        } else {
+                            Err("invalid JSON escape".into())
+                        }
+                    }
+                    StrEscape::None => {
+                        if b == b'\\' {
+                            self.state = State::ArgValStr {
+                                escape: StrEscape::Slash,
+                                utf8_rem: 0,
+                            };
+                            Ok(())
+                        } else if b == b'"' {
+                            self.state = State::AfterArgVal;
+                            Ok(())
+                        } else if (0x20..=0x7F).contains(&b) {
+                            Ok(())
+                        } else if (0xC2..=0xDF).contains(&b) {
+                            self.state = State::ArgValStr {
+                                escape: StrEscape::None,
+                                utf8_rem: 1,
+                            };
+                            Ok(())
+                        } else if (0xE0..=0xEF).contains(&b) {
+                            self.state = State::ArgValStr {
+                                escape: StrEscape::None,
+                                utf8_rem: 2,
+                            };
+                            Ok(())
+                        } else if (0xF0..=0xF4).contains(&b) {
+                            self.state = State::ArgValStr {
+                                escape: StrEscape::None,
+                                utf8_rem: 3,
+                            };
+                            Ok(())
+                        } else {
+                            Err("unescaped control char or invalid UTF-8 lead byte in JSON string".into())
+                        }
+                    }
                 }
             }
             State::ArgValEnum { mut buf, allowed } => {
-                if b == b'"' {
-                    if allowed.iter().any(|v| v == &buf) {
+                if b == b'"' && !is_escaped_quote(&buf) {
+                    if allowed.iter().any(|v| v.as_bytes() == buf.as_slice()) {
                         self.state = State::AfterArgVal;
                         Ok(())
                     } else {
                         Err("invalid enum value".into())
                     }
                 } else {
-                    buf.push(ch);
-                    if allowed.iter().any(|v| v.starts_with(&buf)) {
+                    buf.push(b);
+                    if allowed.iter().any(|v| v.as_bytes().starts_with(&buf)) {
                         self.state = State::ArgValEnum { buf, allowed };
                         Ok(())
                     } else {
@@ -306,30 +474,97 @@ impl ToolCallVM {
                     }
                 }
             }
-            State::ArgValNum { mut buf, allow_dot, mut seen_dot } => {
-                let complete = !buf.is_empty() && buf != "-" && !buf.ends_with('.');
-                if b.is_ascii_digit() {
-                    buf.push(ch);
-                    self.state = State::ArgValNum { buf, allow_dot, seen_dot };
+            State::ArgValNum { phase, allow_float } => {
+                let next_phase = match phase {
+                    NumPhase::AfterMinus => {
+                        if b == b'0' {
+                            Some(NumPhase::LeadingZero)
+                        } else if (b'1'..=b'9').contains(&b) {
+                            Some(NumPhase::IntDigits)
+                        } else {
+                            None
+                        }
+                    }
+                    NumPhase::LeadingZero => {
+                        // RFC 8259 forbids digits immediately after leading '0' (e.g. `01`, `-01`)!
+                        if b == b'.' && allow_float {
+                            Some(NumPhase::AfterDot)
+                        } else if matches!(b, b'e' | b'E') && allow_float {
+                            Some(NumPhase::AfterExp)
+                        } else {
+                            None
+                        }
+                    }
+                    NumPhase::IntDigits => {
+                        if b.is_ascii_digit() {
+                            Some(NumPhase::IntDigits)
+                        } else if b == b'.' && allow_float {
+                            Some(NumPhase::AfterDot)
+                        } else if matches!(b, b'e' | b'E') && allow_float {
+                            Some(NumPhase::AfterExp)
+                        } else {
+                            None
+                        }
+                    }
+                    NumPhase::AfterDot => {
+                        if b.is_ascii_digit() {
+                            Some(NumPhase::FracDigits)
+                        } else {
+                            None
+                        }
+                    }
+                    NumPhase::FracDigits => {
+                        if b.is_ascii_digit() {
+                            Some(NumPhase::FracDigits)
+                        } else if matches!(b, b'e' | b'E') && allow_float {
+                            Some(NumPhase::AfterExp)
+                        } else {
+                            None
+                        }
+                    }
+                    NumPhase::AfterExp => {
+                        if matches!(b, b'+' | b'-') {
+                            Some(NumPhase::AfterExpSign)
+                        } else if b.is_ascii_digit() {
+                            Some(NumPhase::ExpDigits)
+                        } else {
+                            None
+                        }
+                    }
+                    NumPhase::AfterExpSign => {
+                        if b.is_ascii_digit() {
+                            Some(NumPhase::ExpDigits)
+                        } else {
+                            None
+                        }
+                    }
+                    NumPhase::ExpDigits => {
+                        if b.is_ascii_digit() {
+                            Some(NumPhase::ExpDigits)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(np) = next_phase {
+                    self.state = State::ArgValNum {
+                        phase: np,
+                        allow_float,
+                    };
                     Ok(())
-                } else if b == b'.' && allow_dot && !seen_dot && !buf.is_empty() && buf != "-" {
-                    buf.push('.');
-                    seen_dot = true;
-                    self.state = State::ArgValNum { buf, allow_dot, seen_dot };
-                    Ok(())
-                } else if complete && matches!(b, b',' | b'}' | b' ') {
+                } else if phase.is_complete() && matches!(b, b',' | b'}' | b' ' | b'\n' | b'\t') {
                     self.state = State::AfterArgVal;
                     self.advance_byte(b)
                 } else {
-                    Err("invalid numeric char".into())
+                    Err("invalid RFC 8259 numeric char".into())
                 }
             }
             State::ArgValBool { mut buf } => {
-                buf.push(ch);
-                if buf == "true" || buf == "false" {
+                buf.push(b);
+                if buf.as_slice() == b"true" || buf.as_slice() == b"false" {
                     self.state = State::AfterArgVal;
                     Ok(())
-                } else if "true".starts_with(&buf) || "false".starts_with(&buf) {
+                } else if b"true".starts_with(&buf) || b"false".starts_with(&buf) {
                     self.state = State::ArgValBool { buf };
                     Ok(())
                 } else {
@@ -340,7 +575,8 @@ impl ToolCallVM {
                 if matches!(b, b' ' | b'\n' | b'\t') {
                     Ok(())
                 } else if b == b',' && !self.unused_params().is_empty() {
-                    self.state = State::ArgKeyStart;
+                    // After a comma, a key is REQUIRED — closing `}` is forbidden (no trailing commas)!
+                    self.state = State::ArgKeyStart { allow_close: false };
                     Ok(())
                 } else if b == b'}' && self.all_required_satisfied() {
                     self.state = State::Suffix { target: self.suffix_str.clone(), pos: 0 };
@@ -388,7 +624,10 @@ impl SemanticVM for ToolCallVM {
     fn is_semantic_choice(&self) -> bool {
         matches!(
             self.state,
-            State::SelectName { .. } | State::ArgKeyStart | State::ArgValStart | State::ArgValEnum { .. }
+            State::SelectName { .. }
+                | State::ArgKeyStart { .. }
+                | State::ArgValStart
+                | State::ArgValEnum { .. }
         )
     }
 
@@ -401,8 +640,10 @@ impl SemanticVM for ToolCallVM {
             }
             State::SelectName { buf } => {
                 for t in &self.tools {
-                    if let Some(rem) = t.name.strip_prefix(buf.as_str()) {
-                        f.exact_completions.push(format!("{}\"", rem));
+                    if let Some(rem) = t.name.as_bytes().strip_prefix(buf.as_slice()) {
+                        if let Ok(rem_s) = std::str::from_utf8(rem) {
+                            f.exact_completions.push(format!("{}\"", rem_s));
+                        }
                     }
                 }
                 f.check_overshoot = true;
@@ -411,20 +652,22 @@ impl SemanticVM for ToolCallVM {
                 f.exact_completions.push(AFTER_NAME_LITERAL[*pos..].to_string());
                 f.check_overshoot = true;
             }
-            State::ArgKeyStart => {
+            State::ArgKeyStart { allow_close } => {
                 f.allow_leading_ws = true;
                 for (_, p) in self.unused_params() {
                     f.exact_completions.push(format!("\"{}\": ", p.name));
                 }
-                if self.all_required_satisfied() {
+                if *allow_close && self.all_required_satisfied() {
                     f.exact_completions.push(format!("}}{}", self.suffix_str));
                 }
                 f.check_overshoot = true;
             }
             State::ArgKeyName { buf } => {
                 for (_, p) in self.unused_params() {
-                    if let Some(rem) = p.name.strip_prefix(buf.as_str()) {
-                        f.exact_completions.push(format!("{}\": ", rem));
+                    if let Some(rem) = p.name.as_bytes().strip_prefix(buf.as_slice()) {
+                        if let Ok(rem_s) = std::str::from_utf8(rem) {
+                            f.exact_completions.push(format!("{}\": ", rem_s));
+                        }
                     }
                 }
                 f.check_overshoot = true;
@@ -472,37 +715,56 @@ impl SemanticVM for ToolCallVM {
             }
             State::ArgValEnum { buf, allowed } => {
                 for v in allowed {
-                    if let Some(rem) = v.strip_prefix(buf.as_str()) {
-                        f.exact_completions.push(format!("{}\"", rem));
+                    if let Some(rem) = v.as_bytes().strip_prefix(buf.as_slice()) {
+                        if let Ok(rem_s) = std::str::from_utf8(rem) {
+                            f.exact_completions.push(format!("{}\"", rem_s));
+                        }
                     }
                 }
                 f.check_overshoot = true;
             }
-            State::ArgValNum { buf, allow_dot, seen_dot } => {
-                if *allow_dot {
+            State::ArgValNum { phase, allow_float } => {
+                if *allow_float {
                     f.open_classes.push(OpenClass::FloatLiteralCont);
                 } else {
                     f.open_classes.push(OpenClass::IntLiteral);
                 }
-                if !buf.is_empty() && buf != "-" && !buf.ends_with('.') {
+                if *phase == NumPhase::AfterExp {
+                    f.exact_completions.push("+".into());
+                    f.exact_completions.push("-".into());
+                }
+                if phase.is_complete() {
                     if !self.unused_params().is_empty() {
                         f.exact_completions.push(", ".into());
                     }
                     if self.all_required_satisfied() {
                         f.exact_completions.push(format!("}}{}", self.suffix_str));
                     }
-                    if *allow_dot && !*seen_dot {
+                    if *allow_float && matches!(phase, NumPhase::LeadingZero | NumPhase::IntDigits) {
                         f.exact_completions.push(".".into());
+                    }
+                    if *allow_float
+                        && matches!(
+                            phase,
+                            NumPhase::LeadingZero | NumPhase::IntDigits | NumPhase::FracDigits
+                        )
+                    {
+                        f.exact_completions.push("e".into());
+                        f.exact_completions.push("E".into());
                     }
                 }
                 f.check_overshoot = true;
             }
             State::ArgValBool { buf } => {
-                if let Some(rem) = "true".strip_prefix(buf.as_str()) {
-                    f.exact_completions.push(rem.to_string());
+                if let Some(rem) = b"true".strip_prefix(buf.as_slice()) {
+                    if let Ok(s) = std::str::from_utf8(rem) {
+                        f.exact_completions.push(s.to_string());
+                    }
                 }
-                if let Some(rem) = "false".strip_prefix(buf.as_str()) {
-                    f.exact_completions.push(rem.to_string());
+                if let Some(rem) = b"false".strip_prefix(buf.as_slice()) {
+                    if let Ok(s) = std::str::from_utf8(rem) {
+                        f.exact_completions.push(s.to_string());
+                    }
                 }
                 f.check_overshoot = true;
             }
@@ -531,9 +793,13 @@ impl SemanticVM for ToolCallVM {
         match &self.state {
             State::Prefix { target, pos } => Some(target[*pos..].to_string()),
             State::SelectName { buf } => {
-                let matches: Vec<&ToolSpec> = self.tools.iter().filter(|t| t.name.starts_with(buf.as_str())).collect();
+                let matches: Vec<&ToolSpec> = self
+                    .tools
+                    .iter()
+                    .filter(|t| t.name.as_bytes().starts_with(buf.as_slice()))
+                    .collect();
                 if matches.len() == 1 {
-                    let rem = &matches[0].name[buf.len()..];
+                    let rem = std::str::from_utf8(&matches[0].name.as_bytes()[buf.len()..]).ok()?;
                     Some(format!("{}{}", rem, AFTER_NAME_LITERAL))
                 } else {
                     None

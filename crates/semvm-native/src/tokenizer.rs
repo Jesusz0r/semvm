@@ -50,6 +50,7 @@ pub struct BpeTokenizer {
     pub bos_str: String,
     pub eos_str: String,
     pub chat_template: Option<JinjaTemplate>,
+    pub chat_template_error: Option<String>,
     pub vocab_size: usize,
 }
 
@@ -232,7 +233,13 @@ impl BpeTokenizer {
             .and_then(|id| id_to_piece.get(id as usize).cloned())
             .unwrap_or_default();
         let eos_str = id_to_piece.get(eos_id as usize).cloned().unwrap_or_default();
-        let chat_template = chat_template_src.and_then(|src| JinjaTemplate::parse(&src).ok());
+        let (chat_template, chat_template_error) = match chat_template_src {
+            Some(src) => match JinjaTemplate::parse(&src) {
+                Ok(t) => (Some(t), None),
+                Err(e) => (None, Some(format!("failed to parse GGUF chat_template: {}", e))),
+            },
+            None => (None, None),
+        };
 
         Self {
             mode,
@@ -253,6 +260,7 @@ impl BpeTokenizer {
             bos_str,
             eos_str,
             chat_template,
+            chat_template_error,
             vocab_size,
         }
     }
@@ -280,6 +288,11 @@ impl BpeTokenizer {
                 }
                 if let Some(eos_val) = tc.get("eos_token_id").or_else(|| cfg.get("eos_token_id")) {
                     match eos_val {
+                        Json::Int(n) if *n >= 0 => {
+                            let id = *n as u32;
+                            tok.eos_ids.insert(id);
+                            tok.eos_id = id;
+                        }
                         Json::Num(n) if *n >= 0.0 => {
                             let id = *n as u32;
                             tok.eos_ids.insert(id);
@@ -339,8 +352,12 @@ impl BpeTokenizer {
             }
         }
         if let Some(src) = tmpl_src {
-            if let Ok(parsed) = JinjaTemplate::parse(&src) {
-                tok.chat_template = Some(parsed);
+            match JinjaTemplate::parse(&src) {
+                Ok(parsed) => tok.chat_template = Some(parsed),
+                Err(e) => {
+                    eprintln!("[semvm] warning: failed to parse chat_template: {}", e);
+                    tok.chat_template_error = Some(format!("failed to parse chat_template: {}", e));
+                }
             }
         }
         Ok(tok)
@@ -508,6 +525,7 @@ impl BpeTokenizer {
             bos_str,
             eos_str,
             chat_template: None,
+            chat_template_error: None,
             vocab_size,
         })
     }
@@ -549,7 +567,10 @@ impl BpeTokenizer {
         String::from_utf8_lossy(&self.id_to_bytes[idx]).into_owned()
     }
 
-    #[allow(dead_code)]
+    pub fn is_special(&self, id: u32) -> bool {
+        self.special_ids.contains_key(&id)
+    }
+
     pub fn token_bytes(&self, id: u32) -> &[u8] {
         let idx = id as usize;
         if idx < self.id_to_bytes.len() {
@@ -630,28 +651,30 @@ impl BpeTokenizer {
         out
     }
 
-    /// Apply exact model `chat_template` (via native Jinja2 AST evaluator) if available,
-    /// falling back gracefully to family-aware chat formatting!
+    /// Apply exact model `chat_template` (via native Jinja2 AST evaluator) if available.
+    /// Propagates Jinja template errors (e.g. `raise_exception(...)` or syntax/filter errors)
+    /// instead of silently masking them; falls back to family formatting ONLY when no template exists (JIN-03).
     pub fn apply_chat_template(
         &self,
         messages: &[Json],
         tools: Option<&[Json]>,
         add_generation_prompt: bool,
         enable_thinking: bool,
-    ) -> String {
+    ) -> Result<String, String> {
+        if let Some(ref err) = self.chat_template_error {
+            return Err(err.clone());
+        }
         if let Some(ref tmpl) = self.chat_template {
-            if let Ok(rendered) = tmpl.render_chat(
+            return tmpl.render_chat(
                 messages,
                 tools,
                 &self.bos_str,
                 &self.eos_str,
                 add_generation_prompt,
                 enable_thinking,
-            ) {
-                return rendered;
-            }
+            );
         }
-        // Fallback: family-aware concatenation
+        // Fallback: family-aware concatenation (only when model defines no Jinja2 chat_template)
         let mut sys = String::new();
         let mut turns: Vec<(String, String)> = Vec::new();
         for m in messages {
@@ -664,13 +687,24 @@ impl BpeTokenizer {
                 turns.push((role.to_string(), content.to_string()));
             }
         }
+        if let Some(t_arr) = tools {
+            if !t_arr.is_empty() {
+                if !sys.is_empty() { sys.push_str("\n\n"); }
+                sys.push_str("# Tools\n<tools>\n");
+                for t in t_arr {
+                    sys.push_str(&crate::jinja::Val::from_json(t).to_json_string());
+                    sys.push('\n');
+                }
+                sys.push_str("</tools>");
+            }
+        }
         let dt = !enable_thinking && self.has_token("<think>");
         if turns.len() == 1 && turns[0].0 == "user" {
-            return self.format_chat(
+            return Ok(self.format_chat(
                 if sys.is_empty() { "You are a helpful assistant." } else { &sys },
                 &turns[0].1,
                 dt,
-            );
+            ));
         }
         let mut out = String::new();
         if !sys.is_empty() {
@@ -685,7 +719,7 @@ impl BpeTokenizer {
                 out.push_str("<think>\n\n</think>\n\n");
             }
         }
-        out
+        Ok(out)
     }
 
     /// Family-aware chat prompt formatting (auto-selected from model/tokenizer!).

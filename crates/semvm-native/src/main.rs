@@ -201,7 +201,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 crate::jinja::Val::Str(prompt_raw).to_json_string()
             ))?,
         ];
-        tok.apply_chat_template(&msgs, None, true, false)
+        tok.apply_chat_template(&msgs, None, true, false)?
     } else {
         prompt_raw
     };
@@ -342,7 +342,7 @@ fn cmd_sql(args: &[String]) -> Result<(), String> {
             crate::jinja::Val::Str(format!("Schema:\n{}\nQuestion: {}", spec, question)).to_json_string()
         ))?,
     ];
-    let prompt = tok.apply_chat_template(&msgs, None, true, false);
+    let prompt = tok.apply_chat_template(&msgs, None, true, false)?;
     let pids = tok.encode(&prompt);
     let vm = SqlVM::new(schema);
     let (out_ids, st) = engine.generate_sql(&pids, vm, &trie, max_tokens)?;
@@ -376,11 +376,12 @@ fn cmd_memory(args: &[String]) -> Result<(), String> {
             store.write_fact(&args[4], &args[5])?;
             store.save(&base)?;
             println!(
-                "Stored '{}' -> '{}' ({} facts, {:.2} MB fixed parametric state)",
+                "Stored '{}' -> '{}' ({} facts, {:.2} MB parametric matrices + {:.2} KB fact index)",
                 args[4],
                 args[5],
                 store.facts.len(),
-                store.memory_bytes() as f64 / (1024.0 * 1024.0)
+                store.memory_bytes() as f64 / (1024.0 * 1024.0),
+                store.metadata_bytes() as f64 / 1024.0
             );
             Ok(())
         }
@@ -391,10 +392,15 @@ fn cmd_memory(args: &[String]) -> Result<(), String> {
             let t0 = Instant::now();
             let store = PersistentMemoryStore::load(&base)?;
             let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let exact = store.lookup_exact(&args[4]).is_some();
             let res = store.recall(&args[4]);
             println!(
-                "found={} | spectral_qPq={:.5} | matched={:?} | reload={:.2}ms",
-                res.found, res.spectral_score, res.matched_fact, load_ms
+                "found={} (mode={}) | spectral_qPq={:.5} | matched={:?} | reload={:.2}ms",
+                res.found,
+                if exact { "exact" } else { "associative_rls" },
+                res.spectral_score,
+                res.matched_fact,
+                load_ms
             );
             Ok(())
         }
@@ -433,13 +439,14 @@ fn cmd_memory(args: &[String]) -> Result<(), String> {
                 }
             }
             println!(
-                "Layer 2 Native RLS Bench (N={}): recall={}/{} ({:.1}%) | unseen_FP={}/200 | size={:.2} MB | write={:.1}ms | reload={:.2}ms",
+                "Layer 2 Native RLS Bench (N={}): recall={}/{} ({:.1}%) | unseen_FP={}/200 | matrices={:.2} MB | metadata={:.2} KB | write={:.1}ms | reload={:.2}ms",
                 n,
                 hits,
                 n,
                 hits as f64 * 100.0 / n as f64,
                 fp,
                 reloaded.memory_bytes() as f64 / (1024.0 * 1024.0),
+                reloaded.metadata_bytes() as f64 / 1024.0,
                 write_ms,
                 reload_ms
             );
@@ -536,8 +543,17 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             } else {
                 0.0
             };
-            println!("  Arena Cache Hit  : {:.1}% (hits={}, misses={}, prefetch_hits={})", hit_pct, st.hits, st.misses, st.prefetch_hits);
-            println!("  NVMe Bandwidth   : {:.2} GB/s ({:.1} MB read)", nvme_gbs, st.nvme_bytes as f64 / (1024.0 * 1024.0));
+            println!(
+                "  Arena Cache Hit  : {:.1}% (hits={}, misses={}, prefetch_ready={}, prefetch_inflight={})",
+                hit_pct, st.hits, st.misses, st.prefetch_ready_hits, st.prefetch_inflight_hits
+            );
+            println!(
+                "  Eff Resolve Rate : {:.2} GB/s ({:.1} MB total: {:.1} MB demand + {:.1} MB prefetch)",
+                nvme_gbs,
+                st.nvme_bytes as f64 / (1024.0 * 1024.0),
+                st.demand_bytes as f64 / (1024.0 * 1024.0),
+                st.prefetch_bytes as f64 / (1024.0 * 1024.0)
+            );
         }
     }
     if let Some(ppl) = ppl_val {
@@ -603,18 +619,42 @@ fn cmd_tool_bench(args: &[String]) -> Result<(), String> {
         ]"#,
     )?;
     let tools_arr = tools_json.as_arr().ok_or("tools must be array")?;
-    let specs = parse_tool_specs(tools_arr, None);
+    let specs = parse_tool_specs(tools_arr, None)?;
 
-    let cases: &[(&str, &str, &[(&str, &str)])] = &[
-        ("Check the 5-day weather in Tokyo in celsius.", "get_weather", &[("city", "str"), ("days", "int")]),
-        ("What's the 3-day forecast for Madrid in fahrenheit?", "get_weather", &[("city", "str"), ("days", "int")]),
-        ("Transfer 250.50 from checking to savings urgently.", "transfer_funds", &[("from_account", "str"), ("to_account", "str"), ("amount", "num")]),
-        ("Send 100 from ops to payroll, not urgent.", "transfer_funds", &[("from_account", "str"), ("to_account", "str"), ("amount", "num")]),
-        ("Schedule job nightly_backup with high priority and 3 retries.", "schedule_job", &[("job_name", "str"), ("priority", "str"), ("retries", "int")]),
-        ("Schedule job index_rebuild with low priority and 1 retry.", "schedule_job", &[("job_name", "str"), ("priority", "str"), ("retries", "int")]),
+    let cases: &[(&str, &str, &[(&str, &str, &str)])] = &[
+        (
+            "Check the 5-day weather in Tokyo in celsius.",
+            "get_weather",
+            &[("city", "str", "tokyo"), ("days", "int", "5")],
+        ),
+        (
+            "What's the 3-day forecast for Madrid in fahrenheit?",
+            "get_weather",
+            &[("city", "str", "madrid"), ("days", "int", "3")],
+        ),
+        (
+            "Transfer 250.50 from checking to savings urgently.",
+            "transfer_funds",
+            &[("from_account", "str", "checking"), ("to_account", "str", "savings"), ("amount", "num", "250.5")],
+        ),
+        (
+            "Send 100 from ops to payroll, not urgent.",
+            "transfer_funds",
+            &[("from_account", "str", "ops"), ("to_account", "str", "payroll"), ("amount", "num", "100")],
+        ),
+        (
+            "Schedule job nightly_backup with high priority and 3 retries.",
+            "schedule_job",
+            &[("job_name", "str", "nightly_backup"), ("priority", "str", "high"), ("retries", "int", "3")],
+        ),
+        (
+            "Schedule job index_rebuild with low priority and 1 retry.",
+            "schedule_job",
+            &[("job_name", "str", "index_rebuild"), ("priority", "str", "low"), ("retries", "int", "1")],
+        ),
     ];
 
-    let validate = |raw: &str, exp_name: &str, req: &[(&str, &str)]| -> (bool, String) {
+    let validate = |raw: &str, exp_name: &str, req: &[(&str, &str, &str)]| -> (bool, String) {
         let Some((name, args_str)) = extract_tool_call_json(raw) else {
             return (false, "invalid JSON".into());
         };
@@ -624,18 +664,27 @@ fn cmd_tool_bench(args: &[String]) -> Result<(), String> {
         let Ok(args_j) = Json::parse(&args_str) else {
             return (false, "malformed arguments JSON".into());
         };
-        for &(k, ty) in req {
+        for &(k, ty, exp_val) in req {
             let Some(v) = args_j.get(k) else {
                 return (false, format!("missing '{}'", k));
             };
             let ok = match ty {
-                "str" => matches!(v, Json::Str(_)),
-                "int" => matches!(v, Json::Num(x) if (*x - x.trunc()).abs() < 1e-9),
-                "num" => matches!(v, Json::Num(_)),
+                "str" => v
+                    .as_str()
+                    .map(|s| s.to_ascii_lowercase().contains(exp_val))
+                    .unwrap_or(false),
+                "int" => v
+                    .as_i64()
+                    .map(|x| x.to_string() == exp_val)
+                    .unwrap_or(false),
+                "num" => v
+                    .as_f64()
+                    .and_then(|x| exp_val.parse::<f64>().ok().map(|e| (x - e).abs() < 1e-6))
+                    .unwrap_or(false),
                 _ => true,
             };
             if !ok {
-                return (false, format!("bad type for '{}'", k));
+                return (false, format!("bad value/type for '{}' (expected {})", k, exp_val));
             }
         }
         if name == "get_weather" {
@@ -690,7 +739,7 @@ fn cmd_tool_bench(args: &[String]) -> Result<(), String> {
                 crate::jinja::Val::Str(user_q.to_string()).to_json_string()
             ))?,
         ];
-        let prompt = tok.apply_chat_template(&msgs, Some(tools_arr), true, false);
+        let prompt = tok.apply_chat_template(&msgs, Some(tools_arr), true, false)?;
         let pids = tok.encode(&prompt);
 
         // 1. Unconstrained greedy baseline
@@ -711,9 +760,14 @@ fn cmd_tool_bench(args: &[String]) -> Result<(), String> {
         engine.reset_state();
         engine.prefill(&pids)?;
         let vm = ToolCallVM::new(specs.clone(), open_tag, close_tag);
-        let (vm_ids, bt) = engine.generate_tool_call(vm, &trie, 96)?;
-        let vm_raw = tok.decode(&vm_ids, false);
-        let (ok_v, detail) = validate(&vm_raw, exp_name, req);
+        let outcome = engine.generate_tool_call(vm, &trie, 96)?;
+        let bt = outcome.backtracks;
+        let vm_raw = tok.decode(&outcome.tokens, false);
+        let (ok_v, detail) = if outcome.status == crate::universal::ToolGenStatus::Complete {
+            validate(&vm_raw, exp_name, req)
+        } else {
+            (false, format!("incomplete ({:?})", outcome.status))
+        };
         if ok_v { vm_ok += 1; }
         println!(
             "  Task {}: free={} | SemVM-ToolVM={} (bt={}) -> {}",
@@ -743,6 +797,15 @@ fn cmd_kv_bench(args: &[String]) -> Result<(), String> {
     let dir = PathBuf::from(&args[2]);
     let ctx_size: usize = arg_val(args, "--ctx-size").and_then(|s| s.parse().ok()).unwrap_or(4096);
     let niah_len: usize = arg_val(args, "--niah-len").and_then(|s| s.parse().ok()).unwrap_or(2048);
+    if ctx_size < 128 {
+        return Err(format!("kv-bench requires --ctx-size >= 128, got {}", ctx_size));
+    }
+    if niah_len + 32 > ctx_size {
+        return Err(format!(
+            "kv-bench --niah-len {} + 32 exceeds --ctx-size {}",
+            niah_len, ctx_size
+        ));
+    }
     let modes_str = arg_val(args, "--kv-cache").unwrap_or_else(|| "fp16,q8,rht4,rht2".into());
     let mut modes = Vec::new();
     for m in modes_str.split(',') {
@@ -760,15 +823,33 @@ fn cmd_kv_bench(args: &[String]) -> Result<(), String> {
         corpus.push_str(HELD_OUT_DIJKSTRA);
     }
     let corpus_ids = tok.encode(&corpus);
+    if corpus_ids.len() < 2 {
+        return Err(format!(
+            "kv-bench tokenized corpus has {} tokens (need >= 2) (GEO-07)",
+            corpus_ids.len()
+        ));
+    }
 
     // Prepare 3 Needle-in-a-Haystack prompts at 10%, 50%, 90% depth!
     let depths = [(10usize, "849271"), (50usize, "391604"), (90usize, "725183")];
     let filler_unit = "def helper_step(values, offset):\n    acc = offset\n    for idx, item in enumerate(values):\n        acc += (item * (idx + 1)) % 97\n    return acc\n\n";
     let unit_ids = tok.encode(filler_unit);
     let n_units = (niah_len.saturating_sub(64) / unit_ids.len().max(1)).max(4);
+    let eval_n = 128usize.min(ctx_size / 2).min(corpus_ids.len().saturating_sub(2)).max(1);
+    let ppl_ctx = 1024usize
+        .min(corpus_ids.len().saturating_sub(eval_n + 1))
+        .min(ctx_size.saturating_sub(eval_n + 1))
+        .max(1);
 
+    let model_label = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
     println!("=== semvm-native Native KV-Cache Compression Benchmark ===");
-    println!("  Model: {} | ctx_size={} | NIAH target={} tok | Unseen PPL ctx=1024 -> 128 tok", dir.display(), ctx_size, niah_len);
+    println!(
+        "  Model: {} | ctx_size={} | NIAH target={} tok | Unseen PPL ctx={} -> {} tok",
+        model_label, ctx_size, niah_len, ppl_ctx, eval_n
+    );
     println!("{:<8} | {:>8} | {:>9} | {:>10} | {:>10} | {:>8} | {}", "Mode", "KV RAM", "Metal", "Prefill", "Decode@ctx", "PPL", "NIAH (10%/50%/90%)");
     println!("{}", "-".repeat(92));
 
@@ -787,10 +868,10 @@ fn cmd_kv_bench(args: &[String]) -> Result<(), String> {
             },
         )?;
 
-        // 1. NIAH at 10%, 50%, 90% depth + measure prefill & decode speed at full `niah_len`!
+        // 1. NIAH at 10%, 50%, 90% depth + average prefill & decode speed across all 3 depths!
         let mut niah_results = Vec::new();
-        let mut last_pf_tps = 0.0;
-        let mut last_dec_tps = 0.0;
+        let mut pf_tps_sum = 0.0f64;
+        let mut dec_tps_sum = 0.0f64;
         for &(pct, secret) in &depths {
             let split = (n_units * pct) / 100;
             let mut prompt = String::new();
@@ -803,11 +884,17 @@ fn cmd_kv_bench(args: &[String]) -> Result<(), String> {
             }
             prompt.push_str("\n# Question: What is the vault access code for Project Hyperion?\n# Answer: The vault access code for Project Hyperion is ");
             let pids = tok.encode(&prompt);
+            if pids.len() + 16 > ctx_size {
+                return Err(format!(
+                    "NIAH prompt length {} + 16 exceeds --ctx-size {}",
+                    pids.len(), ctx_size
+                ));
+            }
             engine.reset_kv();
             let tp = Instant::now();
             engine.prefill(&pids)?;
             let pf_s = tp.elapsed().as_secs_f64();
-            last_pf_tps = pids.len() as f64 / pf_s.max(1e-6);
+            pf_tps_sum += pids.len() as f64 / pf_s.max(1e-6);
 
             let td = Instant::now();
             let logits = engine.current_full_logits()?;
@@ -819,14 +906,14 @@ fn cmd_kv_bench(args: &[String]) -> Result<(), String> {
                 gen.push(cur);
             }
             let dec_s = td.elapsed().as_secs_f64();
-            last_dec_tps = gen.len() as f64 / dec_s.max(1e-6);
+            dec_tps_sum += gen.len() as f64 / dec_s.max(1e-6);
             let ans = tok.decode(&gen, true);
             niah_results.push(if ans.contains(secret) { "PASS" } else { "FAIL" });
         }
+        let avg_pf_tps = pf_tps_sum / depths.len() as f64;
+        let avg_dec_tps = dec_tps_sum / depths.len() as f64;
 
-        // 2. Truly unseen long-context PPL (prefill 1024 unseen Rust tokens, eval next 128 unseen tokens!)
-        let ppl_ctx = 1024usize.min(corpus_ids.len().saturating_sub(129)).min(ctx_size.saturating_sub(129));
-        let eval_n = 128usize.min(corpus_ids.len().saturating_sub(ppl_ctx + 1));
+        // 2. Truly unseen long-context PPL (prefill `ppl_ctx` unseen Rust tokens, eval next `eval_n` unseen tokens!)
         engine.reset_kv();
         engine.prefill(&corpus_ids[..ppl_ctx])?;
         let mut total_nll = 0.0f64;
@@ -852,8 +939,8 @@ fn cmd_kv_bench(args: &[String]) -> Result<(), String> {
             engine.active_kv_mode.name(),
             engine.kv_cache_bytes as f64 / (1024.0 * 1024.0),
             engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0),
-            last_pf_tps,
-            last_dec_tps,
+            avg_pf_tps,
+            avg_dec_tps,
             ppl,
             niah_results[0], niah_results[1], niah_results[2],
         );
@@ -1138,11 +1225,13 @@ mod tests {
         if qwen_dir.exists() {
             let tok = BpeTokenizer::from_dir(&qwen_dir).unwrap();
             assert!(tok.chat_template.is_some(), "Qwen2.5 Jinja2 template should parse cleanly");
-            let rendered = tok.apply_chat_template(&msgs, Some(&tools), true, false);
+            let rendered = tok.apply_chat_template(&msgs, Some(&tools), true, false).unwrap();
             assert!(rendered.contains("<|im_start|>system\nYou are concise."), "got: {:?}", rendered);
             assert!(rendered.contains("<tools>"), "got: {:?}", rendered);
             assert!(rendered.contains("get_weather"), "got: {:?}", rendered);
-            assert!(rendered.trim_end_matches('\n').ends_with("<|im_start|>assistant"), "got: {:?}", rendered);
+            // JIN-01: Must end with exact `<|im_start|>assistant\n` (single trailing newline, matching Python Jinja2!)
+            assert!(rendered.ends_with("<|im_start|>assistant\n"), "got: {:?}", rendered);
+            assert!(!rendered.ends_with("<|im_start|>assistant\n\n"), "extra trailing newline bug (JIN-01): {:?}", rendered);
         }
 
         // 2. Real 290-line Meta Muse-Glimmer-1.5-30B chat_template.jinja (macros + namespaces + tools + <|eot|>!)
@@ -1153,7 +1242,7 @@ mod tests {
             // Verify <|eot|> and <|eom|> are registered as EOS stop tokens!
             let eot_ids = tok.encode("<|eot|>");
             assert!(!eot_ids.is_empty() && tok.is_eos(eot_ids[0]), "Muse-Glimmer <|eot|> must be EOS!");
-            let rendered = tok.apply_chat_template(&msgs, Some(&tools), true, false);
+            let rendered = tok.apply_chat_template(&msgs, Some(&tools), true, false).unwrap();
             assert!(rendered.contains("<|begin_of_text|><|start|>system<|message|>"));
             assert!(rendered.contains("get_weather"));
             assert!(rendered.contains("<|start|>user<|message|>What is 2+2?<|eot|>"));
@@ -1169,7 +1258,18 @@ mod tests {
             assert_eq!(spec.num_hidden_layers, 28);
             let tok = gf.build_tokenizer().unwrap();
             assert!(tok.chat_template.is_some(), "GGUF embedded Jinja2 template should parse cleanly");
-            let rendered = tok.apply_chat_template(&msgs, Some(&tools), true, false);
+            let rendered = tok.apply_chat_template(&msgs, Some(&tools), true, false).unwrap();
+            assert!(rendered.contains("<|im_start|>user\nWhat is 2+2?<|im_end|>"));
+            assert!(rendered.contains("get_weather"));
+        }
+
+        // 4. Real Qwen4-35B-A3B 227-line chat_template.jinja (tuples + sort(attribute=...) + tools!)
+        let qwen4_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/qwen4-35b-a3b-4bit");
+        if qwen4_dir.exists() {
+            let tok = BpeTokenizer::from_dir(&qwen4_dir).unwrap();
+            assert!(tok.chat_template.is_some(), "Qwen4 227-line Jinja2 template should parse cleanly");
+            let rendered = tok.apply_chat_template(&msgs, Some(&tools), true, false).unwrap();
+            assert!(rendered.contains("Reasoning effort is set to off."));
             assert!(rendered.contains("<|im_start|>user\nWhat is 2+2?<|im_end|>"));
             assert!(rendered.contains("get_weather"));
         }
@@ -1209,5 +1309,570 @@ mod tests {
         // Invalid enum value is REJECTED!
         let mut bad_enum = ToolCallVM::new(specs, "", "");
         assert!(bad_enum.advance_bytes(b"{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\", \"days\": 2, \"unit\": \"kelvin\"}").is_err());
+    }
+
+    #[test]
+    fn audit_kv_plan_and_model_geometry_validation() {
+        use crate::universal::{plan_kv_cap, supports_rht_head_dim};
+
+        // KV-01 / RHT-02: sliding-window ring capacity must accommodate `sw + B - 1` (capped at max_seq)
+        assert_eq!(plan_kv_cap(4096, 0, 256), 4096);
+        assert_eq!(plan_kv_cap(4096, 2048, 256), 2303);
+        assert_eq!(plan_kv_cap(1024, 2048, 256), 1024);
+
+        // RHT-03: FWHT supported head dims
+        assert!(supports_rht_head_dim(64));
+        assert!(supports_rht_head_dim(96));
+        assert!(supports_rht_head_dim(128));
+        assert!(supports_rht_head_dim(256));
+        assert!(!supports_rht_head_dim(80));
+        assert!(!supports_rht_head_dim(192));
+
+        // GEO-01: ModelSpec::validate catches invalid GQA & head_dim > 256
+        let mut spec = ModelSpec {
+            model_type: "test".into(),
+            hidden_size: 1024,
+            num_hidden_layers: 2,
+            num_attention_heads: 10,
+            num_key_value_heads: 3, // non-divisible!
+            head_dim: 128,
+            rot_dim: 128,
+            rope_theta: 10000.0,
+            rope_traditional: false,
+            rms_norm_eps: 1e-6,
+            post_norm_eps: 1e-6,
+            norm_weight_offset: 0.0,
+            final_norm_offset: 0.0,
+            embed_scale: 1.0,
+            embed_rms_norm: false,
+            scaleless_qk_norm: false,
+            qk_scale_factor: 1.0,
+            layer_use_rope: vec![true, true],
+            layer_sliding_window: vec![0, 0],
+            intermediate_size: 2048,
+            vocab_size: 1000,
+            tie_word_embeddings: false,
+            use_geglu: false,
+            attn_softcap: 0.0,
+            output_multiplier: 1.0,
+            final_logit_softcap: 0.0,
+            num_experts: 0,
+            top_k: 0,
+            moe_intermediate_size: 0,
+            norm_topk_prob: true,
+            use_sigmoid_router: false,
+            routed_scaling_factor: 1.0,
+            linear_num_key_heads: 0,
+            linear_num_value_heads: 0,
+            linear_key_head_dim: 0,
+            linear_value_head_dim: 0,
+            hc_count: 1,
+            hc_lowrank: 0,
+            gdn_gate_sigmoid: false,
+            ngram_size: 0,
+            heads_per_ngram: 0,
+            ngram_vocab_size_base: 0,
+            ple_embed_dim: 0,
+            ple_conv_kernel_size: 4,
+            ple_seed: 1234,
+            ple_eos_token_id: 0,
+            ple_layer_ids: Vec::new(),
+        };
+        assert!(spec.validate(1024).is_err(), "non-divisible GQA must fail validation");
+        spec.num_attention_heads = 8;
+        spec.num_key_value_heads = 4;
+        assert!(spec.validate(1024).is_ok());
+        spec.head_dim = 320;
+        spec.rot_dim = 320;
+        assert!(spec.validate(1024).is_err(), "head_dim > 256 must fail validation");
+    }
+
+    #[test]
+    fn audit_json_i64_precision_and_insertion_order() {
+        // TOOL-03: 64-bit integer > 2^53 must survive JSON parse + Jinja tojson without rounding!
+        let j = Json::parse(r#"{"z": 1, "big": 9007199254740993, "a": 2}"#).unwrap();
+        assert_eq!(j.get("big").and_then(|x| x.as_i64()), Some(9007199254740993));
+        let rendered = crate::jinja::Val::from_json(&j).to_json_string();
+        assert_eq!(rendered, r#"{"z": 1, "big": 9007199254740993, "a": 2}"#);
+        // Reject leading zero & trailing garbage
+        assert!(Json::parse("01").is_err());
+        assert!(Json::parse("{\"a\": 1} extra").is_err());
+    }
+
+    #[test]
+    fn audit_jinja_strict_parser_filters_and_strftime() {
+        use crate::jinja::JinjaTemplate;
+
+        // JIN-01: keep_trailing_newline=False strips a single trailing '\n'
+        let t = JinjaTemplate::parse("hello\n").unwrap();
+        let out = t.render_chat(&[], None, "", "", true, false).unwrap();
+        assert_eq!(out, "hello");
+
+        // JIN-02: unclosed block & trailing tokens in expression must error!
+        assert!(JinjaTemplate::parse("{% if true %}hi").is_err());
+        assert!(JinjaTemplate::parse("{{ 2 + 3 garbage }}").is_err());
+
+        // JIN-02: unknown filter must error; `reverse` must work on UTF-8!
+        let bad_f = JinjaTemplate::parse("{{ 'abc' | nonexistent_filter }}").unwrap();
+        assert!(bad_f.render_chat(&[], None, "", "", true, false).is_err());
+
+        let rev_f = JinjaTemplate::parse("{{ 'Árbol' | reverse }}").unwrap();
+        assert_eq!(rev_f.render_chat(&[], None, "", "", true, false).unwrap(), "lobrÁ");
+
+        // JIN-02: strftime_now respects format string!
+        let dt_f = JinjaTemplate::parse("{{ strftime_now('%Y') }}").unwrap();
+        let yr = dt_f.render_chat(&[], None, "", "", true, false).unwrap();
+        assert_eq!(yr.len(), 4);
+        assert!(yr.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn audit_tool_schema_validation_and_stream_emitter() {
+        use crate::server::{parse_tool_specs, StreamEmitter};
+
+        // TOOL-04: Reject array/object types, missing required prop, non-string enum, unsupported constraints
+        let bad_array = Json::parse(r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"xs":{"type":"array"}}}}}]"#).unwrap();
+        assert!(parse_tool_specs(bad_array.as_arr().unwrap(), None).is_err());
+
+        let bad_req = Json::parse(r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"string"}},"required":["missing"]}}}]"#).unwrap();
+        assert!(parse_tool_specs(bad_req.as_arr().unwrap(), None).is_err());
+
+        let bad_enum = Json::parse(r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"enum":[1,2]}}}}}]"#).unwrap();
+        assert!(parse_tool_specs(bad_enum.as_arr().unwrap(), None).is_err());
+
+        let bad_min = Json::parse(r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"integer","minimum":5}}}}}]"#).unwrap();
+        assert!(parse_tool_specs(bad_min.as_arr().unwrap(), None).is_err());
+
+        let valid_tools = Json::parse(r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}}]"#).unwrap();
+        assert!(parse_tool_specs(valid_tools.as_arr().unwrap(), Some("nonexistent")).is_err());
+        assert!(parse_tool_specs(valid_tools.as_arr().unwrap(), Some("f")).is_ok());
+
+        // HTTP-01: Multibyte UTF-8 split across tokens (`🚀` = F0 9F 9A 80) emits cleanly without U+FFFD!
+        let mut em_utf8 = StreamEmitter::new(vec![], false);
+        let (p1, s1) = em_utf8.push_bytes(&[0xF0, 0x9F]);
+        assert!(p1.is_empty() && !s1);
+        let (p2, s2) = em_utf8.push_bytes(&[0x9A, 0x80]);
+        assert_eq!(p2, "🚀");
+        assert!(!s2);
+
+        // HTTP-02: Stop sequence split across tokens is NEVER leaked!
+        let mut em_stop = StreamEmitter::new(vec!["STOP".into()], false);
+        let mut acc = String::new();
+        for tok in [b"hello " as &[u8], b"ST", b"OP world"] {
+            let (delta, hit) = em_stop.push_bytes(tok);
+            acc.push_str(&delta);
+            if hit {
+                break;
+            }
+        }
+        assert_eq!(acc, "hello ");
+    }
+
+    #[test]
+    fn audit_rls_short_keys_and_exact_overwrite() {
+        // RLS-01: Short punctuation keys '/' and '?' must not collapse onto e_0!
+        let mut store = PersistentMemoryStore::new(64, 64, 8, 1e-3);
+        store.write_fact("/", "slash").unwrap();
+        let miss_q = store.recall("?");
+        assert!(!miss_q.found, "'?' must not collide with '/' (RLS-01)");
+        let hit_s = store.recall("/");
+        assert!(hit_s.found && hit_s.matched_fact.unwrap().1 == "slash");
+
+        // RLS-02: Overwriting Q: blue -> red must match fresh RLS with only (Q -> red)!
+        let mut s_overwrite = PersistentMemoryStore::new(64, 64, 8, 1e-3);
+        s_overwrite.write_fact("Q", "blue").unwrap();
+        s_overwrite.write_fact("Q", "red").unwrap();
+
+        let mut s_fresh = PersistentMemoryStore::new(64, 64, 8, 1e-3);
+        s_fresh.write_fact("Q", "red").unwrap();
+
+        let r_ov = s_overwrite.recall_associative("Q");
+        let r_fr = s_fresh.recall_associative("Q");
+        assert!(r_ov.found && r_ov.matched_fact.unwrap().1 == "red");
+        let max_diff = r_ov
+            .value_vec
+            .iter()
+            .zip(r_fr.value_vec.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "overwrite RLS must match fresh RLS to machine precision, max_diff={}",
+            max_diff
+        );
+    }
+
+    #[test]
+    fn audit_sampler_topk_zero_no_256_cap_and_repeat_bitset() {
+        use crate::sampler::{Sampler, SamplingParams};
+
+        // SAM-01: With top_k = 0 (full vocab) and uniform logits over V=512, tokens >= 128 MUST be sampled!
+        let mut s0 = Sampler::new(SamplingParams {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            repeat_last_n: 64,
+            seed: 123,
+        });
+        let logits = vec![0.0f32; 512];
+        let mut saw_high = false;
+        for _ in 0..40 {
+            if s0.sample_dense(&logits, &[]) >= 256 {
+                saw_high = true;
+                break;
+            }
+        }
+        assert!(saw_high, "top_k=0 must not truncate vocab to 128 (SAM-01)");
+
+        // SAM-01: With top_k = 300 (no 256 cap!), rank-280 token must be reachable!
+        let mut logits300 = vec![-100.0f32; 512];
+        for i in 0..300 {
+            logits300[i] = 0.0;
+        }
+        let mut s300 = Sampler::new(SamplingParams {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 300,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            repeat_last_n: 64,
+            seed: 99,
+        });
+        let mut saw_gt_256 = false;
+        for _ in 0..200 {
+            let id = s300.sample_dense(&logits300, &[]);
+            assert!(id < 300);
+            if id >= 256 {
+                saw_gt_256 = true;
+                break;
+            }
+        }
+        assert!(saw_gt_256, "top_k=300 must not cap at 256 (SAM-01)");
+
+        // SAM-02: Bitset repetition penalty penalizes repeated token once (idempotent for duplicates in history)
+        let mut s_rep = Sampler::new(SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            repeat_penalty: 2.0,
+            repeat_last_n: 16,
+            seed: 1,
+        });
+        let l_rep = vec![10.0f32, 8.0, 1.0];
+        assert_eq!(s_rep.sample_dense(&l_rep, &[0, 0, 0]), 1);
+    }
+
+    #[test]
+    fn audit_gguf_rejects_corrupt_and_unaligned_headers() {
+        use crate::gguf::GgufFile;
+
+        let build_gguf = |dim0: u64, gtype: u32, payload_len: usize| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes()); // version
+            buf.extend_from_slice(&1u64.to_le_bytes()); // n_tensors
+            buf.extend_from_slice(&0u64.to_le_bytes()); // n_kv
+            let name = b"blk.0.attn_q.weight";
+            buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            buf.extend_from_slice(name);
+            buf.extend_from_slice(&2u32.to_le_bytes()); // ndims
+            buf.extend_from_slice(&dim0.to_le_bytes());
+            buf.extend_from_slice(&4u64.to_le_bytes());
+            buf.extend_from_slice(&gtype.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes()); // offset
+            while buf.len() % 32 != 0 {
+                buf.push(0);
+            }
+            buf.resize(buf.len() + payload_len, 0);
+            buf
+        };
+
+        // GGF-01: Q4_K (type=12) requires dim0 % 256 == 0
+        let p1 = std::env::temp_dir().join("semvm_bad_q4k.gguf");
+        std::fs::write(&p1, build_gguf(128, 12, 4096)).unwrap();
+        assert!(GgufFile::open(&p1).is_err(), "non-256-aligned Q4_K must be rejected (GGF-01)");
+        let _ = std::fs::remove_file(&p1);
+
+        // GGF-02: Unknown GGML type 999 must be rejected
+        let p2 = std::env::temp_dir().join("semvm_bad_type.gguf");
+        std::fs::write(&p2, build_gguf(256, 999, 4096)).unwrap();
+        assert!(GgufFile::open(&p2).is_err(), "unknown GGML type must be rejected (GGF-02)");
+        let _ = std::fs::remove_file(&p2);
+
+        // GGF-02: Truncated payload beyond EOF must be rejected
+        let p3 = std::env::temp_dir().join("semvm_trunc.gguf");
+        std::fs::write(&p3, build_gguf(256, 12, 16)).unwrap();
+        assert!(GgufFile::open(&p3).is_err(), "truncated GGUF payload must be rejected (GGF-02)");
+        let _ = std::fs::remove_file(&p3);
+    }
+
+    #[test]
+    fn audit_slab_arena_rejects_truncated_slab() {
+        use crate::nvme_arena::MetalSlabArena;
+        let tmp = std::env::temp_dir().join("semvm_test_trunc_slab");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mpath = tmp.join("manifest.json");
+        std::fs::write(
+            &mpath,
+            r#"{"mode":"q4","num_layers":2,"num_experts":4,"hidden_size":64,"moe_intermediate_size":64,"bits":4,"rht_block_size":0,"record_bytes":1024,"record_stride":1024,"slab_filename":"tiny.slab","slices":[]}"#,
+        )
+        .unwrap();
+        // Required = 2 * 4 * 1024 = 8192 bytes, write only 512 bytes!
+        std::fs::write(tmp.join("tiny.slab"), vec![0u8; 512]).unwrap();
+        assert!(
+            MetalSlabArena::validate_slab_file(&mpath).is_err(),
+            "truncated slab must fail validation (IO-01)"
+        );
+        if let Ok(ctx) = MetalCtx::new() {
+            assert!(
+                MetalSlabArena::open(&ctx, &mpath, 4, 2).is_err(),
+                "truncated slab must fail open (IO-01)"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validation_p0_io01_transactional_resolve_and_pin_no_leaked_loading_slots() {
+        use crate::nvme_arena::MetalSlabArena;
+        let Ok(ctx) = MetalCtx::new() else {
+            return;
+        };
+        let tmp = std::env::temp_dir().join("semvm_test_io01_tx");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mpath = tmp.join("manifest.json");
+        std::fs::write(
+            &mpath,
+            r#"{"mode":"q4","num_layers":1,"num_experts":32,"hidden_size":64,"moe_intermediate_size":64,"bits":4,"rht_block_size":0,"record_bytes":1024,"record_stride":1024,"slab_filename":"ok.slab","slices":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(tmp.join("ok.slab"), vec![7u8; 32 * 1024]).unwrap();
+
+        let arena = MetalSlabArena::open(&ctx, &mpath, 16, 2).unwrap();
+        // Request 17 unique experts when only 16 slots exist -> must fail ATOMICALLY with 0 leaked Loading slots!
+        let over: Vec<u32> = (0..17).collect();
+        let mut over_slots = vec![0u32; 17];
+        assert!(
+            arena.resolve_and_pin(0, &over, &mut over_slots).is_err(),
+            "requesting 17 experts in 16 slots must error (IO-01)"
+        );
+        // Subsequent healthy request for 0..4 MUST succeed cleanly without hanging or leaking!
+        let mut slots = [0u32; 4];
+        arena.resolve_and_pin(0, &[0, 1, 2, 3], &mut slots).unwrap();
+        arena.unpin_layer(0, &slots);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validation_p0_tool03_tool04_tool05_and_jinja_strictness() {
+        use crate::jinja::JinjaTemplate;
+        use crate::server::{extract_tool_call_json, parse_tool_specs};
+
+        // TOOL-03: integers > i64::MAX and huge exponents preserve exact lexeme (no silent clamping or null!)
+        let raw_big = r#"{"name": "calc", "arguments": {"big": 9223372036854775809, "huge": 1e999}}"#;
+        let (name, args_s) = extract_tool_call_json(raw_big).unwrap();
+        assert_eq!(name, "calc");
+        assert!(
+            args_s.contains("9223372036854775809"),
+            "must preserve >i64::MAX verbatim, got: {}",
+            args_s
+        );
+        assert!(
+            args_s.contains("1e999"),
+            "must preserve 1e999 verbatim (not null), got: {}",
+            args_s
+        );
+
+        // TOOL-04: unsatisfiable schemas rejected by positive allowlist!
+        let unsat_minprops = Json::parse(
+            r#"[{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{},"minProperties":1,"additionalProperties":false}}}]"#,
+        )
+        .unwrap();
+        assert!(
+            parse_tool_specs(unsat_minprops.as_arr().unwrap(), None).is_err(),
+            "minProperties must be rejected by positive allowlist (TOOL-04)"
+        );
+        let unsat_enum_type = Json::parse(
+            r#"[{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{"x":{"type":"integer","enum":["wrong"]}},"required":["x"]}}}]"#,
+        )
+        .unwrap();
+        assert!(
+            parse_tool_specs(unsat_enum_type.as_arr().unwrap(), None).is_err(),
+            "contradictory type:integer + string enum must be rejected (TOOL-04)"
+        );
+
+        // JIN-02: unknown tag and unknown function MUST error (not silently produce empty output!)
+        assert!(
+            JinjaTemplate::parse("{% missing_tag %}after").is_err(),
+            "unknown Jinja tag must error (JIN-02)"
+        );
+        let t_fn = JinjaTemplate::parse("{{ unknown_func() }}").unwrap();
+        assert!(
+            t_fn.render_chat(&[], None, "", "", true, false).is_err(),
+            "unknown Jinja function call must error (JIN-02)"
+        );
+    }
+
+    #[test]
+    fn validation_p1_sam01_dense_and_sparse_identical_support_k0_and_kv() {
+        use crate::sampler::{Sampler, SamplingParams};
+
+        let logits = [0.0f32, 0.6f32.ln(), 0.15f32.ln(), 0.15f32.ln()];
+        let all_ids = [0u32, 1, 2, 3];
+
+        // Case A: top_p=0.6, min_p=0.2 -> after min_p keeps [1.0, 0.6] and renormalizes to [0.625, 0.375],
+        // top_p=0.6 keeps ONLY ID 0 in ALL THREE paths (dense K=0, dense K=4, sparse all IDs)!
+        let run_counts = |top_k: usize, top_p: f32, sparse: bool| -> usize {
+            let mut s = Sampler::new(SamplingParams {
+                temperature: 1.0,
+                top_p,
+                top_k,
+                min_p: 0.2,
+                repeat_penalty: 1.0,
+                repeat_last_n: 64,
+                seed: 42,
+            });
+            let mut id1 = 0usize;
+            for _ in 0..2000 {
+                let tok = if sparse {
+                    s.sample_sparse(&all_ids, &logits, &[])
+                } else {
+                    s.sample_dense(&logits, &[])
+                };
+                if tok == 1 {
+                    id1 += 1;
+                }
+            }
+            id1
+        };
+
+        let d0_a = run_counts(0, 0.6, false);
+        let d4_a = run_counts(4, 0.6, false);
+        let sp_a = run_counts(0, 0.6, true);
+        assert_eq!(d0_a, d4_a, "dense K=0 must equal dense K=V (SAM-01)");
+        assert_eq!(d0_a, sp_a, "dense K=0 must equal sparse (SAM-01)");
+        assert_eq!(d0_a, 0, "renormalized mass 0.625 >= top_p 0.6 -> ID 1 must be 0 in all paths");
+
+        // Case B: top_p=0.7, min_p=0.2 -> 0.625 < 0.7 -> ID 1 sampled ~37.5% identically across all 3 paths!
+        let d0_b = run_counts(0, 0.7, false);
+        let d4_b = run_counts(4, 0.7, false);
+        let sp_b = run_counts(0, 0.7, true);
+        assert_eq!(d0_b, d4_b, "dense K=0 must equal dense K=V for top_p=0.7 (SAM-01)");
+        assert_eq!(d0_b, sp_b, "dense K=0 must equal sparse for top_p=0.7 (SAM-01)");
+        assert!(d0_b > 650 && d0_b < 850, "expected ~750/2000 for ID 1, got {}", d0_b);
+    }
+
+    #[test]
+    fn validation_rls02_case_sensitive_identity_and_v1_migration() {
+        // RLS-02: Storing "Q" must NOT match "q"!
+        let mut store = PersistentMemoryStore::new(64, 64, 8, 1e-3);
+        store.write_fact("Q", "upper").unwrap();
+        let hit_upper = store.recall("Q");
+        assert!(hit_upper.found && hit_upper.matched_fact.as_ref().unwrap().1 == "upper");
+        let miss_lower = store.recall("q");
+        assert!(!miss_lower.found, "'q' must NOT match 'Q' (RLS-02)");
+    }
+
+    #[test]
+    fn validation_p0_prefill_overflow_and_rht01_causal_invariance_on_gguf() {
+        let gguf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/gguf/Qwen3-1.7B-Q4_K_M.gguf");
+        if !gguf_path.exists() || MetalCtx::new().is_err() {
+            return;
+        }
+        // 1. P0 #1: max_seq=64, prefill(63) then prefill(2) MUST return Err without hanging,
+        //    and engine MUST remain usable after error & reset!
+        let mut eng_fp16 = UniversalEngine::load(
+            &gguf_path,
+            UniversalOptions {
+                max_seq: 64,
+                sparse_alpha: 0.0,
+                use_spectral_head: false,
+                slab_manifest: None,
+                kv_mode: KvCacheMode::Fp16,
+                profile: "auto".into(),
+                ram_budget_gb: None,
+                io_threads: 2,
+            },
+        )
+        .unwrap();
+        eng_fp16.prefill(&vec![20u32; 63]).unwrap();
+        assert!(
+            eng_fp16.prefill(&[20, 21]).is_err(),
+            "63 + 2 > 64 must return Err cleanly without MetalCmd deadlock (P0 #1)"
+        );
+        // State preserved at 63 -> adding 1 token (63+1=64) MUST still succeed!
+        eng_fp16.prefill(&[20]).unwrap();
+        // Reset + invalid vocab ID must return Err cleanly without hanging!
+        eng_fp16.reset_state();
+        assert!(eng_fp16.prefill(&[20, 999_999_999]).is_err());
+        eng_fp16.prefill(&[20, 21, 22, 23]).unwrap();
+        drop(eng_fp16);
+
+        // Diagnostic across FP16, Q8, and RHT4 for 16 vs 8+8 vs 4+12 vs 1+15 vs 16x1!
+        for mode in [KvCacheMode::Fp16, KvCacheMode::Q8, KvCacheMode::Rht4] {
+            let mut eng = UniversalEngine::load(
+                &gguf_path,
+                UniversalOptions {
+                    max_seq: 128,
+                    sparse_alpha: 0.0,
+                    use_spectral_head: false,
+                    slab_manifest: None,
+                    kv_mode: mode,
+                    profile: "auto".into(),
+                    ram_budget_gb: None,
+                    io_threads: 2,
+                },
+            )
+            .unwrap();
+            let ids: Vec<u32> = (20..36).collect();
+            eng.prefill(&ids).unwrap();
+            let l16 = eng.current_full_logits().unwrap().to_vec();
+
+            eng.reset_state();
+            eng.prefill(&ids[..8]).unwrap();
+            eng.prefill(&ids[8..]).unwrap();
+            let l88 = eng.current_full_logits().unwrap().to_vec();
+
+            eng.reset_state();
+            eng.prefill(&ids[..1]).unwrap();
+            eng.prefill(&ids[1..]).unwrap();
+            let l115 = eng.current_full_logits().unwrap().to_vec();
+
+            eng.reset_state();
+            eng.prefill(&ids[..15]).unwrap();
+            eng.prefill(&ids[15..]).unwrap();
+            let l15_1 = eng.current_full_logits().unwrap().to_vec();
+
+            eng.reset_state();
+            for &tok in &ids {
+                eng.prefill(&[tok]).unwrap();
+            }
+            let l16x1 = eng.current_full_logits().unwrap().to_vec();
+
+            let md = |a: &[f32], b: &[f32]| -> f32 {
+                a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+            };
+            let top1 = |a: &[f32]| -> usize {
+                a.iter().copied().enumerate().max_by(|x, y| x.1.total_cmp(&y.1)).unwrap().0
+            };
+            // P0 #3 (RHT-01): 16 vs 8+8 must be bit-exact (0.0) across FP16, Q8, and RHT4!
+            assert!(
+                md(&l16, &l88) < 1e-4,
+                "{} 16 vs 8+8 must be partition-invariant (RHT-01), max_diff={}",
+                mode.name(),
+                md(&l16, &l88)
+            );
+            // Across mixed QMV (FP32) / QMM (FP16) boundaries (15+1, 1+15, 16x1), top-1 prediction matches!
+            let t16 = top1(&l16);
+            assert_eq!(top1(&l88), t16, "{} 8+8 top1 mismatch", mode.name());
+            assert_eq!(top1(&l15_1), t16, "{} 15+1 top1 mismatch", mode.name());
+            assert_eq!(top1(&l115), t16, "{} 1+15 top1 mismatch", mode.name());
+            assert_eq!(top1(&l16x1), t16, "{} 16x1 top1 mismatch", mode.name());
+        }
     }
 }

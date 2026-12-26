@@ -127,6 +127,8 @@ pub struct GgufTensorInfo {
     pub dims: Vec<usize>, // GGML order: dims[0] = inner (in_dim), dims[1] = outer (out_dim)
     pub ggml_type: u32,
     pub offset: usize, // relative to data_start
+    #[allow(dead_code)]
+    pub row_bytes: usize,
     pub nbytes: usize,
 }
 
@@ -135,13 +137,21 @@ struct Cursor<'a> {
     pos: usize,
 }
 
+const GGUF_MAX_STR_LEN: usize = 16 * 1024 * 1024;
+const GGUF_MAX_ARR_LEN: usize = 2_000_000;
+const GGUF_MAX_HEADER_BYTES: usize = 256 * 1024 * 1024;
+
 impl<'a> Cursor<'a> {
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.b.len() {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| format!("GGUF cursor overflow at {} + {}", self.pos, n))?;
+        if end > self.b.len() {
             return Err(format!("GGUF unexpected EOF at {}", self.pos));
         }
-        let s = &self.b[self.pos..self.pos + n];
-        self.pos += n;
+        let s = &self.b[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
     fn u8(&mut self) -> Result<u8, String> { Ok(self.read_bytes(1)?[0]) }
@@ -155,7 +165,10 @@ impl<'a> Cursor<'a> {
     fn f32(&mut self) -> Result<f32, String> { Ok(f32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap())) }
     fn f64(&mut self) -> Result<f64, String> { Ok(f64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap())) }
     fn string(&mut self) -> Result<String, String> {
-        let len = self.u64()? as usize;
+        let len = usize::try_from(self.u64()?).map_err(|_| "GGUF string length overflow")?;
+        if len > GGUF_MAX_STR_LEN {
+            return Err(format!("GGUF string length {} exceeds limit {}", len, GGUF_MAX_STR_LEN));
+        }
         let raw = self.read_bytes(len)?;
         Ok(String::from_utf8_lossy(raw).into_owned())
     }
@@ -173,25 +186,31 @@ impl<'a> Cursor<'a> {
             8 => Ok(GgufVal::Str(self.string()?)),
             9 => {
                 let elem_t = self.u32()?;
-                let count = self.u64()? as usize;
+                let count = usize::try_from(self.u64()?).map_err(|_| "GGUF array length overflow")?;
+                if count > GGUF_MAX_ARR_LEN {
+                    return Err(format!(
+                        "GGUF array length {} exceeds safety limit {}",
+                        count, GGUF_MAX_ARR_LEN
+                    ));
+                }
                 match elem_t {
                     8 => {
-                        let mut v = Vec::with_capacity(count);
+                        let mut v = Vec::with_capacity(count.min(4096));
                         for _ in 0..count { v.push(self.string()?); }
                         Ok(GgufVal::ArrStr(v))
                     }
                     6 => {
-                        let mut v = Vec::with_capacity(count);
+                        let mut v = Vec::with_capacity(count.min(4096));
                         for _ in 0..count { v.push(self.f32()?); }
                         Ok(GgufVal::ArrF32(v))
                     }
                     5 => {
-                        let mut v = Vec::with_capacity(count);
+                        let mut v = Vec::with_capacity(count.min(4096));
                         for _ in 0..count { v.push(self.i32()?); }
                         Ok(GgufVal::ArrI32(v))
                     }
                     4 => {
-                        let mut v = Vec::with_capacity(count);
+                        let mut v = Vec::with_capacity(count.min(4096));
                         for _ in 0..count { v.push(self.u32()?); }
                         Ok(GgufVal::ArrU32(v))
                     }
@@ -230,77 +249,158 @@ impl GgufFile {
         if file_len > (1024 * 1024 * 1024) {
             unsafe { fcntl(file.as_raw_fd(), F_NOCACHE, 1) };
         }
-        // Read header region (up to 64 MB — easily covers vocab + merges + all tensor infos!)
-        let hdr_len = file_len.min(64 * 1024 * 1024);
-        let mut hdr = vec![0u8; hdr_len];
-        let mut done = 0usize;
-        while done < hdr_len {
-            let n = unsafe {
-                pread(
-                    file.as_raw_fd(),
-                    hdr.as_mut_ptr().add(done) as *mut std::ffi::c_void,
-                    hdr_len - done,
-                    done as i64,
-                )
-            };
-            if n <= 0 {
-                return Err("pread failed reading GGUF header".into());
+        // Incremental header read: start small (4 MiB) and grow if metadata/directory exceeds buffer!
+        let mut hdr_len = file_len.min(4 * 1024 * 1024);
+        let mut hdr = Vec::new();
+        let (version, data_start, metadata, tensors) = loop {
+            let prev_len = hdr.len();
+            hdr.resize(hdr_len, 0u8);
+            let mut done = prev_len;
+            while done < hdr_len {
+                let n = unsafe {
+                    pread(
+                        file.as_raw_fd(),
+                        hdr.as_mut_ptr().add(done) as *mut std::ffi::c_void,
+                        hdr_len - done,
+                        done as i64,
+                    )
+                };
+                if n <= 0 {
+                    return Err("pread failed reading GGUF header".into());
+                }
+                done += n as usize;
             }
-            done += n as usize;
-        }
 
-        let mut c = Cursor { b: &hdr, pos: 0 };
-        let magic = c.read_bytes(4)?;
-        if magic != b"GGUF" {
-            return Err(format!("not a GGUF file: {:?}", path));
-        }
-        let version = c.u32()?;
-        if version < 2 || version > 3 {
-            return Err(format!("unsupported GGUF version {}", version));
-        }
-        let tensor_count = c.u64()? as usize;
-        let kv_count = c.u64()? as usize;
+            let parse_res = (|| -> Result<(u32, usize, HashMap<String, GgufVal>, HashMap<String, GgufTensorInfo>), String> {
+                let mut c = Cursor { b: &hdr, pos: 0 };
+                let magic = c.read_bytes(4)?;
+                if magic != b"GGUF" {
+                    return Err(format!("not a GGUF file: {:?}", path));
+                }
+                let version = c.u32()?;
+                if version < 2 || version > 3 {
+                    return Err(format!("unsupported GGUF version {}", version));
+                }
+                let tensor_count = usize::try_from(c.u64()?).map_err(|_| "GGUF tensor_count overflow")?;
+                let kv_count = usize::try_from(c.u64()?).map_err(|_| "GGUF kv_count overflow")?;
+                if tensor_count > 1_000_000 || kv_count > 1_000_000 {
+                    return Err("GGUF header counts exceed safety bounds".into());
+                }
 
-        let mut metadata = HashMap::with_capacity(kv_count);
-        for _ in 0..kv_count {
-            let key = c.string()?;
-            let vtype = c.u32()?;
-            let val = c.read_value(vtype)?;
-            metadata.insert(key, val);
-        }
+                let mut metadata = HashMap::with_capacity(kv_count.min(4096));
+                for _ in 0..kv_count {
+                    let key = c.string()?;
+                    let vtype = c.u32()?;
+                    let val = c.read_value(vtype)?;
+                    metadata.insert(key, val);
+                }
 
-        let alignment = metadata
-            .get("general.alignment")
-            .and_then(|v| v.as_usize())
-            .unwrap_or(32)
-            .max(1);
+                let alignment = metadata
+                    .get("general.alignment")
+                    .and_then(|v| v.as_usize())
+                    .unwrap_or(32)
+                    .max(1);
 
-        let mut tensors = HashMap::with_capacity(tensor_count);
-        for _ in 0..tensor_count {
-            let name = c.string()?;
-            let n_dims = c.u32()? as usize;
-            let mut dims = Vec::with_capacity(n_dims);
-            for _ in 0..n_dims {
-                dims.push(c.u64()? as usize);
+                let mut tensors = HashMap::with_capacity(tensor_count.min(4096));
+                for _ in 0..tensor_count {
+                    let name = c.string()?;
+                    if tensors.contains_key(&name) {
+                        return Err(format!("GGUF duplicate tensor name '{}'", name));
+                    }
+                    let n_dims = c.u32()? as usize;
+                    if n_dims == 0 || n_dims > 8 {
+                        return Err(format!("GGUF tensor '{}' has invalid ndims={}", name, n_dims));
+                    }
+                    let mut dims = Vec::with_capacity(n_dims);
+                    for _ in 0..n_dims {
+                        let d = usize::try_from(c.u64()?).map_err(|_| "GGUF dim overflow")?;
+                        if d == 0 {
+                            return Err(format!("GGUF tensor '{}' has zero dimension", name));
+                        }
+                        dims.push(d);
+                    }
+                    let ggml_type = c.u32()?;
+                    let offset = usize::try_from(c.u64()?).map_err(|_| "GGUF tensor offset overflow")?;
+                    if alignment > 1 && (offset % alignment) != 0 {
+                        return Err(format!(
+                            "GGUF tensor '{}' offset {} is not aligned to general.alignment={}",
+                            name, offset, alignment
+                        ));
+                    }
+                    // GGF-01 & GGF-02: strict block divisibility per inner row, reject unknown types, checked mul!
+                    let (blk_e, blk_b) = ggml_block_info(ggml_type).map_err(|e| {
+                        format!("GGUF tensor '{}': {}", name, e)
+                    })?;
+                    let inner = dims[0];
+                    if inner % blk_e != 0 {
+                        return Err(format!(
+                            "GGUF tensor '{}' width {} is not divisible by block size {} for type {}",
+                            name, inner, blk_e, ggml_type
+                        ));
+                    }
+                    let row_bytes = (inner / blk_e)
+                        .checked_mul(blk_b)
+                        .ok_or_else(|| format!("GGUF tensor '{}' row_bytes overflow", name))?;
+                    let mut n_rows = 1usize;
+                    for &d in &dims[1..] {
+                        n_rows = n_rows
+                            .checked_mul(d)
+                            .ok_or_else(|| format!("GGUF tensor '{}' n_rows overflow", name))?;
+                    }
+                    let nbytes = row_bytes
+                        .checked_mul(n_rows)
+                        .ok_or_else(|| format!("GGUF tensor '{}' nbytes overflow", name))?;
+                    tensors.insert(
+                        name,
+                        GgufTensorInfo {
+                            dims,
+                            ggml_type,
+                            offset,
+                            row_bytes,
+                            nbytes,
+                        },
+                    );
+                }
+
+                let rem = c.pos % alignment;
+                let data_start = if rem == 0 {
+                    c.pos
+                } else {
+                    c.pos.checked_add(alignment - rem).ok_or("GGUF data_start overflow")?
+                };
+                if data_start > file_len {
+                    return Err(format!(
+                        "GGUF data_start {} exceeds file length {}",
+                        data_start, file_len
+                    ));
+                }
+                for (name, info) in &tensors {
+                    let end = data_start
+                        .checked_add(info.offset)
+                        .and_then(|x| x.checked_add(info.nbytes))
+                        .ok_or_else(|| format!("GGUF tensor '{}' file range overflow", name))?;
+                    if end > file_len {
+                        return Err(format!(
+                            "GGUF tensor '{}' range [{}..{}] exceeds file length {} (truncated payload)",
+                            name,
+                            data_start + info.offset,
+                            end,
+                            file_len
+                        ));
+                    }
+                }
+                Ok((version, data_start, metadata, tensors))
+            })();
+
+            let max_hdr = file_len.min(GGUF_MAX_HEADER_BYTES);
+            match parse_res {
+                Ok(parsed) => break parsed,
+                Err(e) if e.contains("unexpected EOF") && hdr_len < max_hdr => {
+                    hdr_len = (hdr_len.saturating_mul(2)).min(max_hdr);
+                }
+                Err(e) => return Err(e),
             }
-            let ggml_type = c.u32()?;
-            let offset = c.u64()? as usize;
-            let n_elems: usize = dims.iter().copied().product();
-            let (blk_e, blk_b) = ggml_block_info(ggml_type).unwrap_or((1, 4));
-            let nbytes = ((n_elems + blk_e - 1) / blk_e) * blk_b;
-            tensors.insert(
-                name,
-                GgufTensorInfo {
-                    dims,
-                    ggml_type,
-                    offset,
-                    nbytes,
-                },
-            );
-        }
-
-        let rem = c.pos % alignment;
-        let data_start = if rem == 0 { c.pos } else { c.pos + (alignment - rem) };
+        };
 
         Ok(Self {
             file,
@@ -426,7 +526,15 @@ impl GgufFile {
         let head_dim = self
             .get_meta("attention.key_length")
             .and_then(|v| v.as_usize())
-            .unwrap_or(hidden_size / num_attention_heads);
+            .unwrap_or_else(|| hidden_size / num_attention_heads.max(1));
+        if let Some(val_dim) = self.get_meta("attention.value_length").and_then(|v| v.as_usize()) {
+            if val_dim != head_dim {
+                return Err(format!(
+                    "GGUF asymmetric attention.value_length={} != attention.key_length={} is not supported (GEO-01)",
+                    val_dim, head_dim
+                ));
+            }
+        }
         let intermediate_size = self
             .get_meta("feed_forward_length")
             .and_then(|v| v.as_usize())
@@ -505,6 +613,17 @@ impl GgufFile {
             linear_num_value_heads: 0,
             linear_key_head_dim: 0,
             linear_value_head_dim: 0,
+            hc_count: 1,
+            hc_lowrank: 0,
+            gdn_gate_sigmoid: false,
+            ngram_size: 0,
+            heads_per_ngram: 0,
+            ngram_vocab_size_base: 0,
+            ple_embed_dim: 0,
+            ple_conv_kernel_size: 4,
+            ple_seed: 1234,
+            ple_eos_token_id: 0,
+            ple_layer_ids: Vec::new(),
         })
     }
 

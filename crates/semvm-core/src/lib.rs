@@ -425,8 +425,81 @@ return concat(user.name, ":" + tag);"#;
         assert!(!vm4.can_accept_bytes(b"SELECT SUM(users.name) FROM users;"));
 
         // 5. Type mismatch: comparing numeric `o.amount` to string literal `'abc'` MUST be rejected!
-        let vm5 = SqlVM::new(schema);
+        let vm5 = SqlVM::new(schema.clone());
         assert!(!vm5.can_accept_bytes(b"SELECT id FROM orders o WHERE o.amount = 'abc';"));
+
+        // 6. SQL-01: Double alias after JOIN (`JOIN orders o x ON ...`) MUST be rejected!
+        let vm6 = SqlVM::new(schema.clone());
+        assert!(
+            !vm6.can_accept_bytes(b"SELECT name FROM users u JOIN orders o x ON o.user_id = u.id;"),
+            "double JOIN alias must be rejected (SQL-01)"
+        );
+        let vm6_as = SqlVM::new(schema.clone());
+        assert!(
+            !vm6_as.can_accept_bytes(b"SELECT name FROM users u JOIN orders AS o x ON o.user_id = u.id;"),
+            "double JOIN AS alias must be rejected (SQL-01)"
+        );
+
+        // 7. SQL-02: Tier-2 string_body mask MUST NOT admit tokens containing `'` inside SQL string!
+        let mut vm7 = SqlVM::new(schema);
+        vm7.advance_bytes(b"SELECT name FROM users WHERE country = '").unwrap();
+        let vocab: Vec<&[u8]> = vec![b"<eos>", b"US", b"'s", b"'", b"don't", b"FR"];
+        let pairs: Vec<(&[u8], u32)> = vocab.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+        let engine = MaskEngine::new(MaskConfig::default());
+        let mut mask = TokenMask::new(vocab.len());
+        engine.compute_tier2_mask(&vm7, &trie, &mut mask);
+        assert!(mask.contains(1), "'US' must be allowed");
+        assert!(mask.contains(3), "closing quote must be allowed");
+        assert!(!mask.contains(2), "'s must be masked inside SQL single-quoted string (SQL-02)");
+        assert!(!mask.contains(4), "don't must be masked inside SQL single-quoted string (SQL-02)");
+    }
+
+    #[test]
+    fn tool_call_vm_enforces_rfc8259_and_utf8_enums() {
+        use crate::tool_vm::{ParamType, ToolCallVM, ToolParam, ToolSpec};
+        let specs = vec![ToolSpec {
+            name: "place_order".into(),
+            params: vec![
+                ToolParam { name: "x".into(), ptype: ParamType::Integer, required: true },
+                ToolParam { name: "y".into(), ptype: ParamType::Number, required: false },
+                ToolParam {
+                    name: "drink".into(),
+                    ptype: ParamType::Enum(vec!["café".into(), "té".into()]),
+                    required: false,
+                },
+                ToolParam { name: "note".into(), ptype: ParamType::String, required: false },
+            ],
+        }];
+
+        // TOOL-01: Reject trailing comma `{"x": 2,}`!
+        let vm_comma = ToolCallVM::new(specs.clone(), "", "");
+        assert!(
+            !vm_comma.can_accept_bytes(b"{\"name\": \"place_order\", \"arguments\": {\"x\": 2,}}"),
+            "trailing comma must be rejected (TOOL-01)"
+        );
+
+        // TOOL-01: Reject leading zero `01` and `-01`!
+        let vm_lz = ToolCallVM::new(specs.clone(), "", "");
+        assert!(
+            !vm_lz.can_accept_bytes(b"{\"name\": \"place_order\", \"arguments\": {\"x\": 01}}"),
+            "leading zero integer must be rejected (TOOL-01)"
+        );
+        let vm_nlz = ToolCallVM::new(specs.clone(), "", "");
+        assert!(
+            !vm_nlz.can_accept_bytes(b"{\"name\": \"place_order\", \"arguments\": {\"x\": -01}}"),
+            "negative leading zero must be rejected (TOOL-01)"
+        );
+
+        // TOOL-02: Accept scientific notation `1e3`, `-2.5E-4`, `\u0061`, `\b`, `\f`, and UTF-8 enum `"café"`!
+        let mut vm_ok = ToolCallVM::new(specs, "", "");
+        let valid = "{\"name\": \"place_order\", \"arguments\": {\"x\": 0, \"y\": -1.25e-3, \"drink\": \"café\", \"note\": \"ok \\u0061\\b\\f\"}}";
+        for chunk in valid.as_bytes().chunks(2) {
+            vm_ok.advance_bytes(chunk).unwrap_or_else(|e| {
+                panic!("valid RFC 8259 / UTF-8 tool call failed: {}", e)
+            });
+        }
+        assert!(vm_ok.is_complete());
     }
 
     #[test]
@@ -570,5 +643,91 @@ return concat(user.name, ":" + tag);"#;
         drop(arena);
         drop(reader);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn validation_p1_sql01_sql02_and_tool02_escaped_keys() {
+        use crate::sql_vm::{SqlSchema, SqlVM};
+        use crate::tool_vm::{ParamType, ToolCallVM, ToolParam, ToolSpec};
+
+        let schema = SqlSchema::parse(
+            "TABLE users id:INT name:TEXT country:TEXT active:INT\nTABLE orders id:INT user_id:INT amount:REAL status:TEXT\n",
+        )
+        .unwrap();
+
+        // SQL-01: Once `users` is aliased as `u`, `users.active` MUST be rejected (matching SQLite)!
+        let mut vm_alias = SqlVM::new(schema.clone());
+        assert!(
+            vm_alias
+                .advance_bytes(b"SELECT name FROM users u WHERE users.active = 1;")
+                .is_err(),
+            "aliased table raw name `users.active` must be rejected (SQL-01)"
+        );
+        // Valid alias usage MUST still pass!
+        let mut vm_alias_ok = SqlVM::new(schema.clone());
+        vm_alias_ok
+            .advance_bytes(b"SELECT name FROM users u WHERE u.active = 1;")
+            .unwrap();
+        assert!(vm_alias_ok.is_complete());
+
+        // SQL-01: JOIN after WHERE MUST be rejected (matching SQLite)!
+        let mut vm_join_order = SqlVM::new(schema.clone());
+        assert!(
+            vm_join_order
+                .advance_bytes(b"SELECT name FROM users WHERE active = 1 JOIN orders ON users.id = orders.user_id;")
+                .is_err(),
+            "JOIN after WHERE must be rejected (SQL-01)"
+        );
+        // Valid JOIN before WHERE MUST still pass!
+        let mut vm_join_ok = SqlVM::new(schema.clone());
+        vm_join_ok
+            .advance_bytes(b"SELECT name FROM users u JOIN orders o ON u.id = o.user_id WHERE u.active = 1;")
+            .unwrap();
+        assert!(vm_join_ok.is_complete());
+
+        // SQL-02: At 63 chars inside `WHERE country = 'aaa...`, Tier-2 mask MUST reject 2-byte `AB`
+        // so `mask ⊆ acceptable_tokens` holds strictly!
+        let vocab: Vec<&[u8]> = vec![b"<eos>", b"A", b"AB", b"'", b"'"];
+        let pairs: Vec<(&[u8], u32)> = vocab
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| (b, i as u32))
+            .collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+
+        let mut vm_str = SqlVM::new(schema);
+        let mut prefix = b"SELECT name FROM users WHERE country = '".to_vec();
+        prefix.extend_from_slice(&[b'a'; 63]);
+        vm_str.advance_bytes(&prefix).unwrap();
+
+        let engine = MaskEngine::new(MaskConfig::default());
+        let mut mask = TokenMask::new(vocab.len());
+        engine.compute_tier2_mask(&vm_str, &trie, &mut mask);
+        assert!(mask.contains(1), "1-byte 'A' reaches 64 chars -> valid");
+        assert!(!mask.contains(2), "2-byte 'AB' would exceed 64 chars -> MUST be masked (SQL-02)");
+        assert!(mask.contains(3), "closing quote must be valid");
+        for tok_id in 0..vocab.len() as u32 {
+            if mask.contains(tok_id) {
+                assert!(
+                    vm_str.can_accept_bytes(trie.token_bytes(tok_id)),
+                    "mask soundness violated for tok {}",
+                    tok_id
+                );
+            }
+        }
+
+        // TOOL-02: Escaped quotes/newlines in param names & enum values produce valid JSON!
+        let specs = vec![ToolSpec {
+            name: "op".into(),
+            params: vec![ToolParam {
+                name: "a\"b".into(),
+                ptype: ParamType::Enum(vec!["x\"y".into()]),
+                required: true,
+            }],
+        }];
+        let mut tvm = ToolCallVM::new(specs, "", "");
+        tvm.advance_bytes(b"{\"name\": \"op\", \"arguments\": {\"a\\\"b\": \"x\\\"y\"}}")
+            .unwrap();
+        assert!(tvm.is_complete());
     }
 }
