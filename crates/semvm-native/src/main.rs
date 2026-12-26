@@ -2138,4 +2138,166 @@ mod tests {
         let out = t.render_chat(&msgs, None, "", "", true, false).unwrap();
         assert_eq!(out, "hi 3-8|1(6),3(4),|empty|one, two|Hello World|2");
     }
+
+    #[test]
+    fn fused_metal_kernels_match_unfused_reference_numerically() {
+        use crate::compiler::quantize_matrix_affine;
+        use crate::metal::MetalCtx;
+
+        let Ok(ctx) = MetalCtx::new() else {
+            return;
+        };
+
+        // 1. Test `hc_up_mix_q4_fused` vs (`hc_silu_scale_inject` + `qmv_q4` + `hc_mix_streams`)
+        //    with Qwen4 exact geometry: hc=4, dim=256, lowrank=256 (half-warp path!)
+        let hc: usize = 4;
+        let dim: usize = 256;
+        let lr: usize = 256;
+        let up_mat: Vec<f32> = (0..(hc * dim) * lr)
+            .map(|i| (((i * 13 + 7) % 31) as f32 - 15.0) * 0.03)
+            .collect();
+        let (uw, us, ub) = quantize_matrix_affine(&up_mat, hc * dim, lr, 4, false, None);
+        let uw_buf = ctx.alloc_from_slice(&uw).unwrap();
+        let us_buf = ctx.alloc_from_slice(&us).unwrap();
+        let ub_buf = ctx.alloc_from_slice(&ub).unwrap();
+        let hc_down_v: Vec<f32> = (0..lr + hc).map(|i| ((i % 19) as f32 - 9.0) * 0.25).collect();
+        let hc_norm_v: Vec<f32> = (0..hc * dim).map(|i| ((i % 23) as f32 - 11.0) * 0.1).collect();
+        let hc_down_buf = ctx.alloc_from_slice(&hc_down_v).unwrap();
+        let hc_norm_buf = ctx.alloc_from_slice(&hc_norm_v).unwrap();
+        let w_low_ref = ctx.alloc(lr * 4).unwrap();
+        let w_up_ref = ctx.alloc(hc * dim * 4).unwrap();
+        let out_ref = ctx.alloc(dim * 4).unwrap();
+        let inj_ref = ctx.alloc(hc * 4).unwrap();
+        let out_fused = ctx.alloc(dim * 4).unwrap();
+        let inj_fused = ctx.alloc(hc * 4).unwrap();
+        let dummy = ctx.alloc(64).unwrap();
+
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct HcArgs { hc: u32, dim: u32, lowrank: u32, flags: u32, eps: f32, _p0: u32, _p1: u32, _p2: u32 }
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct QmvA { out_dim: u32, in_dim: u32, is_bf16: u32, flags: u32 }
+
+        let ha = HcArgs { hc: hc as u32, dim: dim as u32, lowrank: lr as u32, flags: 2, eps: 1e-6, _p0: 0, _p1: 0, _p2: 0 };
+        let qa = QmvA { out_dim: (hc * dim) as u32, in_dim: lr as u32, is_bf16: 0, flags: 0 };
+
+        let p_silu = ctx.pipeline("hc_silu_scale_inject").unwrap();
+        let p_qmv = ctx.pipeline("qmv_q4").unwrap();
+        let p_mix = ctx.pipeline("hc_mix_streams").unwrap();
+        let p_fused = ctx.pipeline("hc_up_mix_q4_fused").unwrap();
+
+        let mut cmd = ctx.begin_cmd().unwrap();
+        cmd.dispatch(&p_silu, (((lr.max(hc) + 255) / 256) as u32, 1, 1), (256, 1, 1), &[&hc_down_buf, &w_low_ref, &inj_ref], &ha);
+        cmd.dispatch(&p_qmv, ((((hc * dim) + 7) / 8) as u32, 1, 1), (128, 1, 1), &[&uw_buf, &us_buf, &ub_buf, &w_low_ref, &dummy, &w_up_ref], &qa);
+        cmd.dispatch(&p_mix, (((dim + 255) / 256) as u32, 1, 1), (256, 1, 1), &[&w_up_ref, &hc_norm_buf, &out_ref], &ha);
+        cmd.dispatch(&p_fused, (((dim + 7) / 8) as u32, 1, 1), (128, 1, 1), &[&hc_down_buf, &hc_norm_buf, &uw_buf, &us_buf, &ub_buf, &out_fused, &inj_fused], &ha);
+        cmd.commit_and_wait().unwrap();
+
+        let r_out = out_ref.as_slice::<f32>(dim);
+        let f_out = out_fused.as_slice::<f32>(dim);
+        let max_out_err = r_out.iter().zip(f_out.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_out_err < 1e-4, "hc_up_mix_q4_fused out mismatch: max_err={}", max_out_err);
+
+        let r_inj = inj_ref.as_slice::<f32>(hc);
+        let f_inj = inj_fused.as_slice::<f32>(hc);
+        let max_inj_err = r_inj.iter().zip(f_inj.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_inj_err < 1e-5, "hc_up_mix_q4_fused inject mismatch: max_err={}", max_inj_err);
+
+        // 2. Test `qmv_q4_multi4` (8 rows/TG) vs 4x `qmv_q4`
+        let in_d: usize = 256;
+        let ds = [16usize, 12, 8, 4];
+        let x_v: Vec<f32> = (0..in_d).map(|i| ((i % 17) as f32 - 8.0) * 0.12).collect();
+        let x_buf = ctx.alloc_from_slice(&x_v).unwrap();
+        let mut ws = Vec::new();
+        let mut ss = Vec::new();
+        let mut bs = Vec::new();
+        let mut ref_outs = Vec::new();
+        let mut m4_outs = Vec::new();
+        for (mi, &od) in ds.iter().enumerate() {
+            let mat: Vec<f32> = (0..od * in_d)
+                .map(|i| (((i * (7 + mi * 4) + mi * 13) % 29) as f32 - 14.0) * 0.04)
+                .collect();
+            let (w, s, b) = quantize_matrix_affine(&mat, od, in_d, 4, false, None);
+            ws.push(ctx.alloc_from_slice(&w).unwrap());
+            ss.push(ctx.alloc_from_slice(&s).unwrap());
+            bs.push(ctx.alloc_from_slice(&b).unwrap());
+            ref_outs.push(ctx.alloc(od * 4).unwrap());
+            m4_outs.push(ctx.alloc(od * 4).unwrap());
+        }
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct M4Args { d0: u32, d1: u32, d2: u32, d3: u32, in_dim: u32, is_bf16: u32, _p0: u32, _p1: u32 }
+        let m4_a = M4Args { d0: ds[0] as u32, d1: ds[1] as u32, d2: ds[2] as u32, d3: ds[3] as u32, in_dim: in_d as u32, is_bf16: 0, _p0: 0, _p1: 0 };
+        let p_m4 = ctx.pipeline("qmv_q4_multi4").unwrap();
+        let mut cmd2 = ctx.begin_cmd().unwrap();
+        for mi in 0..4 {
+            let qa_i = QmvA { out_dim: ds[mi] as u32, in_dim: in_d as u32, is_bf16: 0, flags: 0 };
+            cmd2.dispatch(&p_qmv, (((ds[mi] + 7) / 8) as u32, 1, 1), (128, 1, 1), &[&ws[mi], &ss[mi], &bs[mi], &x_buf, &dummy, &ref_outs[mi]], &qa_i);
+        }
+        let tot_r: usize = ds.iter().sum();
+        cmd2.dispatch(
+            &p_m4,
+            (((tot_r + 7) / 8) as u32, 1, 1),
+            (128, 1, 1),
+            &[
+                &ws[0], &ss[0], &bs[0],
+                &ws[1], &ss[1], &bs[1],
+                &ws[2], &ss[2], &bs[2],
+                &ws[3], &ss[3], &bs[3],
+                &x_buf,
+                &m4_outs[0], &m4_outs[1], &m4_outs[2], &m4_outs[3],
+            ],
+            &m4_a,
+        );
+        cmd2.commit_and_wait().unwrap();
+        for mi in 0..4 {
+            let r = ref_outs[mi].as_slice::<f32>(ds[mi]);
+            let f = m4_outs[mi].as_slice::<f32>(ds[mi]);
+            let err = r.iter().zip(f.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(err < 1e-5, "qmv_q4_multi4[{}] mismatch: max_err={}", mi, err);
+        }
+
+        // 3. Test `gdn_conv1d_silu_norm_qk` vs (`gdn_conv1d_silu` + `gdn_normalize_qk`)
+        let nk = 2usize;
+        let nv = 4usize;
+        let dk = 128usize;
+        let dv = 128usize;
+        let conv_dim = 2 * nk * dk + nv * dv;
+        let qkv_in_v: Vec<f32> = (0..conv_dim).map(|i| ((i % 29) as f32 - 14.0) * 0.08).collect();
+        let conv_st_v: Vec<f32> = (0..3 * conv_dim).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+        let conv_w_u16: Vec<u16> = (0..conv_dim * 4)
+            .map(|i| crate::compiler::f32_to_f16(((i % 13) as f32 - 6.0) * 0.1))
+            .collect();
+        let qkv_in_b = ctx.alloc_from_slice(&qkv_in_v).unwrap();
+        let st_ref = ctx.alloc_from_slice(&conv_st_v).unwrap();
+        let st_fus = ctx.alloc_from_slice(&conv_st_v).unwrap();
+        let cw_b = ctx.alloc_from_slice(&conv_w_u16).unwrap();
+        let out_c_ref = ctx.alloc(conv_dim * 4).unwrap();
+        let out_c_fus = ctx.alloc(conv_dim * 4).unwrap();
+
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct ConvA { conv_dim: u32, is_bf16: u32, _p1: u32, _p2: u32 }
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct NormQkA { num_k_heads: u32, head_k_dim: u32, eps: f32, inv_scale: f32 }
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct ConvNormA { conv_dim: u32, num_k_heads: u32, head_k_dim: u32, head_v_dim: u32, is_bf16: u32, eps: f32, inv_scale: f32, _pad: u32 }
+
+        let p_conv = ctx.pipeline("gdn_conv1d_silu").unwrap();
+        let p_nqk = ctx.pipeline("gdn_normalize_qk").unwrap();
+        let p_cn = ctx.pipeline("gdn_conv1d_silu_norm_qk").unwrap();
+        let ca = ConvA { conv_dim: conv_dim as u32, is_bf16: 0, _p1: 0, _p2: 0 };
+        let nqa = NormQkA { num_k_heads: nk as u32, head_k_dim: dk as u32, eps: 1e-6, inv_scale: 1.0 / (dk as f32).sqrt() };
+        let cna = ConvNormA { conv_dim: conv_dim as u32, num_k_heads: nk as u32, head_k_dim: dk as u32, head_v_dim: dv as u32, is_bf16: 0, eps: 1e-6, inv_scale: 1.0 / (dk as f32).sqrt(), _pad: 0 };
+        let mut cmd3 = ctx.begin_cmd().unwrap();
+        cmd3.dispatch(&p_conv, (((conv_dim + 255) / 256) as u32, 1, 1), (256, 1, 1), &[&qkv_in_b, &st_ref, &cw_b, &out_c_ref], &ca);
+        cmd3.dispatch(&p_nqk, ((nk * 2) as u32, 1, 1), (dk as u32, 1, 1), &[&out_c_ref], &nqa);
+        cmd3.dispatch(&p_cn, ((2 * nk + nv) as u32, 1, 1), (128, 1, 1), &[&qkv_in_b, &st_fus, &cw_b, &out_c_fus], &cna);
+        cmd3.commit_and_wait().unwrap();
+        let c_err = out_c_ref.as_slice::<f32>(conv_dim).iter().zip(out_c_fus.as_slice::<f32>(conv_dim).iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(c_err < 1e-5, "gdn_conv1d_silu_norm_qk mismatch: max_err={}", c_err);
+    }
 }

@@ -4979,3 +4979,519 @@ kernel void repack_expert_to_rht_affine(
         }
     }
 }
+
+// ============================================================================
+// 17. Model-Agnostic Kernel Fusions (Zero Quality Loss) & Dense RHT-Q2/Q3 Kernels:
+//     - `gdn_conv1d_silu_norm_qk`: fuses 4-tap causal conv1d + SiLU + Q/K L2 norm
+//     - `gdn_gated_delta_rms_norm_gated`: fuses GatedDeltaNet recurrence + per-head
+//       RMSNormGated, loading q/k/g/beta ONCE per head (128x fewer exp/log ops!)
+//     - `qmv_q4_multi4`: fuses 4 Q4 g=64 projections sharing one input vector `x`
+//     - `hc_up_mix_q4_fused`: fuses HyperConnection silu/inject + Q4 up + stream mix
+//     - `switch_down_weighted_add_tmpl<BITS, IS_BF16>`: branch-free templated MoE down
+//       with bit2 overwrite flag (eliminates `zero_buf_f32`)
+//     - `qmv_qbits_g64_tmpl<BITS>` & `qmv_qbits_gated_ffn_fused_tmpl<BITS>`:
+//       fast branch-free dense Q2/Q3 g=64 F16 GEMV & fused SwiGLU/GeGLU
+// ============================================================================
+
+struct ConvNormQkArgs {
+    uint  conv_dim;
+    uint  num_k_heads;
+    uint  head_k_dim;
+    uint  head_v_dim;
+    uint  is_bf16;
+    float eps;
+    float inv_scale;
+    uint  _pad;
+};
+
+// Grid: (2 * num_k_heads + num_v_heads, 1, 1), TG: (128, 1, 1)
+kernel void gdn_conv1d_silu_norm_qk(
+    const device float*  qkv_in     [[buffer(0)]],
+    device float*        conv_state [[buffer(1)]],
+    const device ushort* conv_w     [[buffer(2)]],
+    device float*        qkv_out    [[buffer(3)]],
+    constant ConvNormQkArgs& a      [[buffer(4)]],
+    uint tg_pos                     [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_position_in_threadgroup]]
+) {
+    uint D = a.conv_dim;
+    uint two_hk = a.num_k_heads << 1;
+    bool is_v = tg_pos >= two_hk;
+    uint hd = is_v ? a.head_v_dim : a.head_k_dim;
+    uint base = is_v
+        ? (two_hk * a.head_k_dim + (tg_pos - two_hk) * a.head_v_dim)
+        : (tg_pos * a.head_k_dim);
+
+    float y = 0.0f;
+    uint c = base + tid;
+    if (tid < hd && c < D) {
+        float s0 = conv_state[0u * D + c];
+        float s1 = conv_state[1u * D + c];
+        float s2 = conv_state[2u * D + c];
+        float s3 = qkv_in[c];
+
+        conv_state[0u * D + c] = s1;
+        conv_state[1u * D + c] = s2;
+        conv_state[2u * D + c] = s3;
+
+        uint wb = c * 4u;
+        float w0 = load_sb(conv_w, wb + 0u, a.is_bf16);
+        float w1 = load_sb(conv_w, wb + 1u, a.is_bf16);
+        float w2 = load_sb(conv_w, wb + 2u, a.is_bf16);
+        float w3 = load_sb(conv_w, wb + 3u, a.is_bf16);
+
+        float raw = fma(s0, w0, fma(s1, w1, fma(s2, w2, s3 * w3)));
+        y = raw / (1.0f + exp(-raw));
+    }
+
+    if (is_v) {
+        if (tid < hd && c < D) {
+            qkv_out[c] = y;
+        }
+        return;
+    }
+
+    float sg_s = simd_sum(y * y);
+    threadgroup float sh[4];
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    if (lane == 0u) sh[sg_id] = sg_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total = sh[0] + sh[1] + sh[2] + sh[3];
+    bool is_k = tg_pos >= a.num_k_heads;
+    float factor = rsqrt(total + a.eps) * (is_k ? 1.0f : a.inv_scale);
+    if (tid < hd && c < D) {
+        qkv_out[c] = y * factor;
+    }
+}
+
+// Generic 4-matrix Q4 g=64 projection sharing ONE input vector `x` (8 rows/TG = 2 rows/SG, exact `qmv_q4` speed!)
+// Precondition: d0, d1, d2, d3 are even (or any multiple of 2) so both rows of a SIMD group belong to the same matrix.
+// Grid: (ceil((d0 + d1 + d2 + d3) / 8), 1, 1), TG: (128, 1, 1)
+struct Multi4Q4Args {
+    uint d0;
+    uint d1;
+    uint d2;
+    uint d3;
+    uint in_dim;
+    uint is_bf16;
+    uint _p0;
+    uint _p1;
+};
+
+kernel void qmv_q4_multi4(
+    const device uint*   w0   [[buffer(0)]],
+    const device ushort* s0   [[buffer(1)]],
+    const device ushort* b0   [[buffer(2)]],
+    const device uint*   w1   [[buffer(3)]],
+    const device ushort* s1   [[buffer(4)]],
+    const device ushort* b1   [[buffer(5)]],
+    const device uint*   w2   [[buffer(6)]],
+    const device ushort* s2   [[buffer(7)]],
+    const device ushort* b2   [[buffer(8)]],
+    const device uint*   w3   [[buffer(9)]],
+    const device ushort* s3   [[buffer(10)]],
+    const device ushort* b3   [[buffer(11)]],
+    const device float*  x    [[buffer(12)]],
+    device float*        out0 [[buffer(13)]],
+    device float*        out1 [[buffer(14)]],
+    device float*        out2 [[buffer(15)]],
+    device float*        out3 [[buffer(16)]],
+    constant Multi4Q4Args& a  [[buffer(17)]],
+    uint tg_pos               [[threadgroup_position_in_grid]],
+    uint tid                  [[thread_position_in_threadgroup]]
+) {
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint grow0 = (tg_pos << 3) + (sg_id << 1);
+    uint c1 = a.d0;
+    uint c2 = c1 + a.d1;
+    uint c3 = c2 + a.d2;
+    uint c4 = c3 + a.d3;
+    if (grow0 >= c4) return;
+
+    const device uint*   wm;
+    const device ushort* sm;
+    const device ushort* bm;
+    device float*        dst;
+    uint row0;
+    uint max_r;
+    if (grow0 < c1) {
+        wm = w0; sm = s0; bm = b0; dst = out0; row0 = grow0;      max_r = a.d0;
+    } else if (grow0 < c2) {
+        wm = w1; sm = s1; bm = b1; dst = out1; row0 = grow0 - c1; max_r = a.d1;
+    } else if (grow0 < c3) {
+        wm = w2; sm = s2; bm = b2; dst = out2; row0 = grow0 - c2; max_r = a.d2;
+    } else {
+        wm = w3; sm = s3; bm = b3; dst = out3; row0 = grow0 - c3; max_r = a.d3;
+    }
+    uint row1 = row0 + 1u;
+    bool has1 = row1 < max_r;
+
+    uint n_words  = a.in_dim >> 3;
+    uint n_groups = n_words >> 3;
+    ulong rw0 = ulong(row0) * ulong(n_words);
+    ulong rs0 = ulong(row0) * ulong(n_groups);
+    ulong rw1 = ulong(row1) * ulong(n_words);
+    ulong rs1 = ulong(row1) * ulong(n_groups);
+    uint g_in_iter = lane >> 2;
+    uint sub_pair  = (lane & 3u) << 1;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint g_base = 0u; g_base < n_groups; g_base += 8u) {
+        uint g = g_base + g_in_iter;
+        if (g < n_groups) {
+            uint w_off = (g << 3) + sub_pair;
+            uint x_off = w_off << 3;
+            float4 x0 = *(const device float4*)(x + x_off);
+            float4 x1 = *(const device float4*)(x + x_off + 4u);
+            float4 x2 = *(const device float4*)(x + x_off + 8u);
+            float4 x3 = *(const device float4*)(x + x_off + 12u);
+            float4 xs = (x0 + x1) + (x2 + x3);
+            float sum_x = (xs.x + xs.y) + (xs.z + xs.w);
+
+            uint2 qw0 = *(const device uint2*)(wm + rw0 + w_off);
+            float sv0 = load_sb(sm, uint(rs0 + g), a.is_bf16);
+            float bv0 = load_sb(bm, uint(rs0 + g), a.is_bf16);
+            acc0 += fma(sv0, dot_nibbles8(qw0.x, x0, x1) + dot_nibbles8(qw0.y, x2, x3), bv0 * sum_x);
+
+            if (has1) {
+                uint2 qw1 = *(const device uint2*)(wm + rw1 + w_off);
+                float sv1 = load_sb(sm, uint(rs1 + g), a.is_bf16);
+                float bv1 = load_sb(bm, uint(rs1 + g), a.is_bf16);
+                acc1 += fma(sv1, dot_nibbles8(qw1.x, x0, x1) + dot_nibbles8(qw1.y, x2, x3), bv1 * sum_x);
+            }
+        }
+    }
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    if (lane == 0u) {
+        dst[row0] = acc0;
+        if (has1) dst[row1] = acc1;
+    }
+}
+
+// Fused HyperConnection: silu_scale_inject + Q4 g=64 up_proj + stream mix (3 dispatches -> 1!)
+// When lowrank == 256 (4 groups = 16 lanes), packs 2 output indices per SIMD group (100% of 32 lanes active!)
+// Grid: (ceil(dim / 8), 1, 1) when lowrank <= 256 else (ceil(dim / 4), 1, 1), TG: (128, 1, 1)
+kernel void hc_up_mix_q4_fused(
+    const device float*  hc_down   [[buffer(0)]],
+    const device float*  hc_normed [[buffer(1)]],
+    const device uint*   up_w      [[buffer(2)]],
+    const device ushort* up_s      [[buffer(3)]],
+    const device ushort* up_b      [[buffer(4)]],
+    device float*        out       [[buffer(5)]],
+    device float*        hc_inject [[buffer(6)]],
+    constant HcStreamArgs& a       [[buffer(7)]], // flags bit0: is_bf16, bit1: use_combine
+    uint tg_pos                    [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_position_in_threadgroup]]
+) {
+    threadgroup float sh_low[512];
+    float inv_hc = 1.0f / float(a.hc);
+    for (uint k = tid; k < a.lowrank; k += 128u) {
+        float v = hc_down[k] * inv_hc;
+        sh_low[k] = v / (1.0f + exp(-v));
+    }
+    if (tg_pos == 0u && ((a.flags & 2u) != 0u) && tid < a.hc) {
+        float v = hc_down[a.lowrank + tid] * inv_hc;
+        hc_inject[tid] = 2.0f / (1.0f + exp(-v));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint n_words  = a.lowrank >> 3;
+    uint n_groups = n_words >> 3;
+    uint is_bf16  = a.flags & 1u;
+
+    if (n_groups <= 4u) {
+        // Half-warp packing: lanes 0..15 compute row_i0, lanes 16..31 compute row_i1 -> 100% SIMD utilization!
+        uint half_id = lane >> 4;
+        uint hl      = lane & 15u;
+        uint row_i   = (tg_pos << 3) + (sg_id << 1) + half_id;
+        if (row_i >= a.dim) return;
+
+        uint g = hl >> 2;
+        uint sub_pair = (hl & 3u) << 1;
+        uint w_off = (g << 3) + sub_pair;
+        uint x_off = w_off << 3;
+        float4 x0 = (g < n_groups) ? *(const threadgroup float4*)(sh_low + x_off) : float4(0.0f);
+        float4 x1 = (g < n_groups) ? *(const threadgroup float4*)(sh_low + x_off + 4u) : float4(0.0f);
+        float4 x2 = (g < n_groups) ? *(const threadgroup float4*)(sh_low + x_off + 8u) : float4(0.0f);
+        float4 x3 = (g < n_groups) ? *(const threadgroup float4*)(sh_low + x_off + 12u) : float4(0.0f);
+        float4 xs = (x0 + x1) + (x2 + x3);
+        float sum_x = (xs.x + xs.y) + (xs.z + xs.w);
+
+        float acc_out = 0.0f;
+        for (uint c = 0u; c < a.hc; ++c) {
+            uint row = c * a.dim + row_i;
+            float acc_c = 0.0f;
+            if (g < n_groups) {
+                ulong rw = ulong(row) * ulong(n_words);
+                ulong rs = ulong(row) * ulong(n_groups);
+                uint2 qw = *(const device uint2*)(up_w + rw + w_off);
+                float sv = load_sb(up_s, uint(rs + g), is_bf16);
+                float bv = load_sb(up_b, uint(rs + g), is_bf16);
+                acc_c = fma(sv, dot_nibbles8(qw.x, x0, x1) + dot_nibbles8(qw.y, x2, x3), bv * sum_x);
+            }
+            // 16-lane half-warp reduction
+            acc_c += simd_shuffle_xor(acc_c, ushort(8));
+            acc_c += simd_shuffle_xor(acc_c, ushort(4));
+            acc_c += simd_shuffle_xor(acc_c, ushort(2));
+            acc_c += simd_shuffle_xor(acc_c, ushort(1));
+            if (hl == 0u) {
+                float sig = 1.0f / (1.0f + exp(-acc_c));
+                acc_out += sig * hc_normed[row];
+            }
+        }
+        if (hl == 0u) {
+            out[row_i] = acc_out * inv_hc;
+        }
+        return;
+    }
+
+    uint row_i = (tg_pos << 2) + sg_id;
+    if (row_i >= a.dim) return;
+    uint g_in_iter = lane >> 2;
+    uint sub_pair  = (lane & 3u) << 1;
+
+    float acc_out = 0.0f;
+    for (uint c = 0u; c < a.hc; ++c) {
+        uint row = c * a.dim + row_i;
+        ulong rw = ulong(row) * ulong(n_words);
+        ulong rs = ulong(row) * ulong(n_groups);
+
+        float acc_c = 0.0f;
+        for (uint g_base = 0u; g_base < n_groups; g_base += 8u) {
+            uint g = g_base + g_in_iter;
+            if (g < n_groups) {
+                uint w_off = (g << 3) + sub_pair;
+                uint x_off = w_off << 3;
+                float4 x0 = *(const threadgroup float4*)(sh_low + x_off);
+                float4 x1 = *(const threadgroup float4*)(sh_low + x_off + 4u);
+                float4 x2 = *(const threadgroup float4*)(sh_low + x_off + 8u);
+                float4 x3 = *(const threadgroup float4*)(sh_low + x_off + 12u);
+                float4 xs = (x0 + x1) + (x2 + x3);
+                float sum_x = (xs.x + xs.y) + (xs.z + xs.w);
+
+                uint2 qw = *(const device uint2*)(up_w + rw + w_off);
+                float sv = load_sb(up_s, uint(rs + g), is_bf16);
+                float bv = load_sb(up_b, uint(rs + g), is_bf16);
+                float d  = dot_nibbles8(qw.x, x0, x1) + dot_nibbles8(qw.y, x2, x3);
+                acc_c += fma(sv, d, bv * sum_x);
+            }
+        }
+        float wu = simd_sum(acc_c);
+        if (lane == 0u) {
+            float sig = 1.0f / (1.0f + exp(-wu));
+            acc_out += sig * hc_normed[row];
+        }
+    }
+    if (lane == 0u) {
+        out[row_i] = acc_out * inv_hc;
+    }
+}
+
+// Compile-time specialized SwitchGLU Down Weighted Add (ZERO inner-loop bit/dtype branches!)
+// a._pad: bit0 = has_shared, bit1 = has_shared_gate, bit2 = overwrite (instead of +=, avoids zero_buf_f32!)
+template <uint BITS, bool IS_BF16>
+kernel void switch_down_weighted_add_tmpl(
+    const device uchar* slab       [[buffer(0)]],
+    const device float* mid_in     [[buffer(1)]],
+    const device uint*  slot_ids   [[buffer(2)]],
+    const device float* top_w      [[buffer(3)]],
+    const device float* sh_out     [[buffer(4)]],
+    const device float* sh_gate    [[buffer(5)]],
+    device float*       h_residual [[buffer(6)]],
+    constant SwitchArgs& a         [[buffer(7)]],
+    uint tg_pos                    [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_position_in_threadgroup]]
+) {
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint row   = (tg_pos << 2) + sg_id;
+    if (row >= a.hidden_size) return;
+
+    uint n_groups  = a.moe_inter >> 6;
+    uint row_bytes = n_groups * (BITS * 8u);
+    uint g_in_iter = lane >> 2;
+    uint sub       = lane & 3u;
+
+    float total = 0.0f;
+    for (uint e_idx = 0u; e_idx < a.top_k; ++e_idx) {
+        uint slot = slot_ids[e_idx];
+        float wt  = top_w[e_idx];
+        const device uchar* rec    = slab + ulong(slot) * ulong(a.record_bytes);
+        const device uchar* dw_row = rec + a.down_w_off + ulong(row) * ulong(row_bytes);
+        const device ushort* ds    = (const device ushort*)(rec + a.down_s_off) + ulong(row) * ulong(n_groups);
+        const device ushort* db    = (const device ushort*)(rec + a.down_b_off) + ulong(row) * ulong(n_groups);
+
+        for (uint g_base = 0u; g_base < n_groups; g_base += 8u) {
+            uint g = g_base + g_in_iter;
+            if (g < n_groups) {
+                uint xb = e_idx * a.moe_inter + (g << 6) + (sub << 4);
+                float4 x0 = *(const device float4*)(mid_in + xb);
+                float4 x1 = *(const device float4*)(mid_in + xb + 4u);
+                float4 x2 = *(const device float4*)(mid_in + xb + 8u);
+                float4 x3 = *(const device float4*)(mid_in + xb + 12u);
+                float4 xs = (x0 + x1) + (x2 + x3);
+                float sum_x = (xs.x + xs.y) + (xs.z + xs.w);
+
+                float dd = dot_16_qbits_t<BITS>(dw_row, g, sub, x0, x1, x2, x3);
+                total += wt * fma(load_sb_t<IS_BF16>(ds, g), dd, load_sb_t<IS_BF16>(db, g) * sum_x);
+            }
+        }
+    }
+
+    total = simd_sum(total);
+    if (lane == 0u) {
+        float extra = 0.0f;
+        if ((a._pad & 1u) != 0u) {
+            float sg = ((a._pad & 2u) != 0u) ? (1.0f / (1.0f + exp(-sh_gate[0]))) : 1.0f;
+            extra = sg * sh_out[row];
+        }
+        if ((a._pad & 4u) != 0u) {
+            h_residual[row] = total + extra;
+        } else {
+            h_residual[row] += total + extra;
+        }
+    }
+}
+
+template [[host_name("switch_down_weighted_add_q2_f16")]]  kernel void switch_down_weighted_add_tmpl<2u, false>(const device uchar*, const device float*, const device uint*, const device float*, const device float*, const device float*, device float*, constant SwitchArgs&, uint, uint);
+template [[host_name("switch_down_weighted_add_q3_f16")]]  kernel void switch_down_weighted_add_tmpl<3u, false>(const device uchar*, const device float*, const device uint*, const device float*, const device float*, const device float*, device float*, constant SwitchArgs&, uint, uint);
+template [[host_name("switch_down_weighted_add_q4_f16")]]  kernel void switch_down_weighted_add_tmpl<4u, false>(const device uchar*, const device float*, const device uint*, const device float*, const device float*, const device float*, device float*, constant SwitchArgs&, uint, uint);
+template [[host_name("switch_down_weighted_add_q4_bf16")]] kernel void switch_down_weighted_add_tmpl<4u, true>(const device uchar*, const device float*, const device uint*, const device float*, const device float*, const device float*, device float*, constant SwitchArgs&, uint, uint);
+
+// Branch-free Dense Q2/Q3 g=64 F16 GEMV (8 rows/TG = 2 rows/SG, sharing x in registers!)
+// Grid: (ceil(out_dim / 8), 1, 1), TG: (128, 1, 1)
+template <uint BITS>
+kernel void qmv_qbits_g64_tmpl(
+    const device uchar*  w      [[buffer(0)]],
+    const device ushort* scales [[buffer(1)]],
+    const device ushort* biases [[buffer(2)]],
+    const device float*  x      [[buffer(3)]],
+    device float*        out    [[buffer(4)]],
+    constant QmvUniversalArgs& a [[buffer(5)]], // flags bit1: add_residual
+    uint tg_pos                 [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_position_in_threadgroup]]
+) {
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint row0  = (tg_pos << 3) + (sg_id << 1);
+    if (row0 >= a.out_dim) return;
+    uint row1  = row0 + 1u;
+    bool has1  = row1 < a.out_dim;
+
+    uint n_groups  = a.in_dim >> 6;
+    uint row_bytes = n_groups * (BITS * 8u);
+    const device uchar*  wr0 = w + ulong(row0) * ulong(row_bytes);
+    const device ushort* sr0 = scales + ulong(row0) * ulong(n_groups);
+    const device ushort* br0 = biases + ulong(row0) * ulong(n_groups);
+    const device uchar*  wr1 = w + ulong(row1) * ulong(row_bytes);
+    const device ushort* sr1 = scales + ulong(row1) * ulong(n_groups);
+    const device ushort* br1 = biases + ulong(row1) * ulong(n_groups);
+    uint g_in_iter = lane >> 2;
+    uint sub       = lane & 3u;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint g_base = 0u; g_base < n_groups; g_base += 8u) {
+        uint g = g_base + g_in_iter;
+        if (g < n_groups) {
+            uint xb = (g << 6) + (sub << 4);
+            float4 x0 = *(const device float4*)(x + xb);
+            float4 x1 = *(const device float4*)(x + xb + 4u);
+            float4 x2 = *(const device float4*)(x + xb + 8u);
+            float4 x3 = *(const device float4*)(x + xb + 12u);
+            float4 xs = (x0 + x1) + (x2 + x3);
+            float sum_x = (xs.x + xs.y) + (xs.z + xs.w);
+
+            float d0 = dot_16_qbits_t<BITS>(wr0, g, sub, x0, x1, x2, x3);
+            acc0 += fma(load_sb_t<false>(sr0, g), d0, load_sb_t<false>(br0, g) * sum_x);
+
+            if (has1) {
+                float d1 = dot_16_qbits_t<BITS>(wr1, g, sub, x0, x1, x2, x3);
+                acc1 += fma(load_sb_t<false>(sr1, g), d1, load_sb_t<false>(br1, g) * sum_x);
+            }
+        }
+    }
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    if (lane == 0u) {
+        if ((a.flags & 2u) != 0u) {
+            out[row0] += acc0;
+            if (has1) out[row1] += acc1;
+        } else {
+            out[row0] = acc0;
+            if (has1) out[row1] = acc1;
+        }
+    }
+}
+
+template [[host_name("qmv_q2_g64_f16")]] kernel void qmv_qbits_g64_tmpl<2u>(const device uchar*, const device ushort*, const device ushort*, const device float*, device float*, constant QmvUniversalArgs&, uint, uint);
+template [[host_name("qmv_q3_g64_f16")]] kernel void qmv_qbits_g64_tmpl<3u>(const device uchar*, const device ushort*, const device ushort*, const device float*, device float*, constant QmvUniversalArgs&, uint, uint);
+
+// Branch-free Fused Dense Q2/Q3 g=64 F16 Gate + Up + SiLU/GeGLU (shares x_rot in registers!)
+// Grid: (ceil(out_dim / 4), 1, 1), TG: (128, 1, 1)
+template <uint BITS>
+kernel void qmv_qbits_gated_ffn_fused_tmpl(
+    const device uchar*  gw  [[buffer(0)]],
+    const device ushort* gs  [[buffer(1)]],
+    const device ushort* gb  [[buffer(2)]],
+    const device uchar*  uw  [[buffer(3)]],
+    const device ushort* us  [[buffer(4)]],
+    const device ushort* ub  [[buffer(5)]],
+    const device float*  x   [[buffer(6)]],
+    device float*        out [[buffer(7)]],
+    constant FusedFfnQ4Args& a [[buffer(8)]],
+    uint tg_pos              [[threadgroup_position_in_grid]],
+    uint tid                 [[thread_position_in_threadgroup]]
+) {
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint row   = (tg_pos << 2) + sg_id;
+    if (row >= a.out_dim) return;
+
+    uint n_groups  = a.in_dim >> 6;
+    uint row_bytes = n_groups * (BITS * 8u);
+    const device uchar*  gwr = gw + ulong(row) * ulong(row_bytes);
+    const device ushort* gsr = gs + ulong(row) * ulong(n_groups);
+    const device ushort* gbr = gb + ulong(row) * ulong(n_groups);
+    const device uchar*  uwr = uw + ulong(row) * ulong(row_bytes);
+    const device ushort* usr = us + ulong(row) * ulong(n_groups);
+    const device ushort* ubr = ub + ulong(row) * ulong(n_groups);
+    uint g_in_iter = lane >> 2;
+    uint sub       = lane & 3u;
+
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (uint g_base = 0u; g_base < n_groups; g_base += 8u) {
+        uint g = g_base + g_in_iter;
+        if (g < n_groups) {
+            uint xb = (g << 6) + (sub << 4);
+            float4 x0 = *(const device float4*)(x + xb);
+            float4 x1 = *(const device float4*)(x + xb + 4u);
+            float4 x2 = *(const device float4*)(x + xb + 8u);
+            float4 x3 = *(const device float4*)(x + xb + 12u);
+            float4 xs = (x0 + x1) + (x2 + x3);
+            float sum_x = (xs.x + xs.y) + (xs.z + xs.w);
+
+            float dg = dot_16_qbits_t<BITS>(gwr, g, sub, x0, x1, x2, x3);
+            acc_g += fma(load_sb_t<false>(gsr, g), dg, load_sb_t<false>(gbr, g) * sum_x);
+
+            float du = dot_16_qbits_t<BITS>(uwr, g, sub, x0, x1, x2, x3);
+            acc_u += fma(load_sb_t<false>(usr, g), du, load_sb_t<false>(ubr, g) * sum_x);
+        }
+    }
+    acc_g = simd_sum(acc_g);
+    acc_u = simd_sum(acc_u);
+    if (lane == 0u) {
+        out[row] = apply_gated_act(acc_g, acc_u, a.use_geglu);
+    }
+}
+
+template [[host_name("qmv_q2_gated_ffn_fused_f16")]] kernel void qmv_qbits_gated_ffn_fused_tmpl<2u>(const device uchar*, const device ushort*, const device ushort*, const device uchar*, const device ushort*, const device ushort*, const device float*, device float*, constant FusedFfnQ4Args&, uint, uint);
+template [[host_name("qmv_q3_gated_ffn_fused_f16")]] kernel void qmv_qbits_gated_ffn_fused_tmpl<3u>(const device uchar*, const device ushort*, const device ushort*, const device uchar*, const device ushort*, const device ushort*, const device float*, device float*, constant FusedFfnQ4Args&, uint, uint);

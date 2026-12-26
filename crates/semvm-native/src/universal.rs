@@ -234,6 +234,49 @@ struct GenericRouterArgs {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
+struct ConvNormQkArgs {
+    conv_dim: u32,
+    num_k_heads: u32,
+    head_k_dim: u32,
+    head_v_dim: u32,
+    is_bf16: u32,
+    eps: f32,
+    inv_scale: f32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Multi4Q4Args {
+    d0: u32,
+    d1: u32,
+    d2: u32,
+    d3: u32,
+    in_dim: u32,
+    is_bf16: u32,
+    _p0: u32,
+    _p1: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct RepackRhtArgs {
+    num_experts: u32,
+    rows: u32,
+    cols: u32,
+    in_bits: u32,
+    in_is_bf16: u32,
+    out_bits: u32,
+    apply_rht: u32,
+    clip_sigma: f32,
+    record_bytes: u32,
+    dst_w_off: u32,
+    dst_s_off: u32,
+    dst_b_off: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
 struct SwitchArgs {
     record_bytes: u32,
     gate_w_off: u32,
@@ -739,6 +782,94 @@ impl UniversalLinear {
             })
         }
     }
+
+    /// Zero-Disk On-The-Fly GPU RHT-64 Repack for ANY dense linear layer (`Q4/Q8/F16/BF16 -> RHT-Q2/Q3`).
+    /// Reuses the exact same warp-register Metal kernel (`repack_expert_to_rht_affine`, `num_experts = 1`),
+    /// writing 0 bytes to disk and freeing the larger original Metal buffers immediately.
+    pub fn repack_rht_gpu(
+        self,
+        ctx: &MetalCtx,
+        pipe: &MetalPipeline,
+        out_bits: u32,
+        staging: &mut Option<MetalBuf>,
+        dummy: &MetalBuf,
+    ) -> Result<(Self, bool), String> {
+        if self.gguf_type != 0
+            || self.bias.is_some()
+            || self.in_dim % 64 != 0
+            || !matches!(out_bits, 2 | 3)
+            || !matches!(self.bits, 0 | 4 | 8)
+            || (self.bits != 0 && self.group_size != 64)
+        {
+            return Ok((self, false));
+        }
+        let n_groups = self.in_dim / 64;
+        let w_bytes = self.out_dim * n_groups * (out_bits as usize * 8);
+        let sb_bytes = self.out_dim * n_groups * 2;
+        let dst_w_off = 0usize;
+        let dst_s_off = (w_bytes + 15) & !15;
+        let dst_b_off = (dst_s_off + sb_bytes + 15) & !15;
+        let record_bytes = (dst_b_off + sb_bytes + 15) & !15;
+
+        let need_alloc = staging.as_ref().map(|b| b.len() < record_bytes).unwrap_or(true);
+        if need_alloc {
+            *staging = Some(ctx.alloc(record_bytes)?);
+        }
+        let st_buf = staging.as_ref().unwrap();
+        let in_bits = if self.bits == 0 { 16 } else { self.bits };
+        let args = RepackRhtArgs {
+            num_experts: 1,
+            rows: self.out_dim as u32,
+            cols: self.in_dim as u32,
+            in_bits,
+            in_is_bf16: if self.is_bf16 { 1 } else { 0 },
+            out_bits,
+            apply_rht: 1,
+            clip_sigma: if out_bits == 2 { 1.85 } else { 0.0 },
+            record_bytes: record_bytes as u32,
+            dst_w_off: dst_w_off as u32,
+            dst_s_off: dst_s_off as u32,
+            dst_b_off: dst_b_off as u32,
+        };
+        let mut cmd = ctx.begin_cmd()?;
+        cmd.dispatch(
+            pipe,
+            (n_groups as u32, self.out_dim as u32, 1),
+            (32, 1, 1),
+            &[
+                &self.w,
+                self.s.as_ref().unwrap_or(dummy),
+                self.b.as_ref().unwrap_or(dummy),
+                st_buf,
+            ],
+            &args,
+        );
+        cmd.commit_and_wait()?;
+
+        let mut w_buf = ctx.alloc(w_bytes)?;
+        let mut s_buf = ctx.alloc(sb_bytes)?;
+        let mut b_buf = ctx.alloc(sb_bytes)?;
+        let src = st_buf.as_slice::<u8>(record_bytes);
+        w_buf.as_mut_slice::<u8>(w_bytes).copy_from_slice(&src[dst_w_off..dst_w_off + w_bytes]);
+        s_buf.as_mut_slice::<u8>(sb_bytes).copy_from_slice(&src[dst_s_off..dst_s_off + sb_bytes]);
+        b_buf.as_mut_slice::<u8>(sb_bytes).copy_from_slice(&src[dst_b_off..dst_b_off + sb_bytes]);
+
+        Ok((
+            Self {
+                w: w_buf,
+                s: Some(s_buf),
+                b: Some(b_buf),
+                bias: None,
+                out_dim: self.out_dim,
+                in_dim: self.in_dim,
+                bits: out_bits,
+                group_size: 64,
+                is_bf16: false,
+                gguf_type: 0,
+            },
+            true,
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1134,6 +1265,7 @@ enum LayerFfn {
         up: UniversalLinear,
         down: Option<UniversalLinear>,
         down_t: Option<SparseDownT>,
+        rht_compressed: bool,
     },
     SlabMoe {
         router_gate: UniversalLinear,
@@ -1515,8 +1647,13 @@ struct UniversalPipes {
     rms_norm_universal: LazyPipe,
     qmv_q4: LazyPipe,
     qmv_q4_small_k: LazyPipe,
+    qmv_q4_multi4: LazyPipe,
+    qmv_q2_g64_f16: LazyPipe,
+    qmv_q3_g64_f16: LazyPipe,
     qmv_universal: LazyPipe,
     qmv_q4_gated_ffn_fused: LazyPipe,
+    qmv_q2_gated_ffn_fused_f16: LazyPipe,
+    qmv_q3_gated_ffn_fused_f16: LazyPipe,
     qmv_gguf_gated_ffn_fused: LazyPipe,
     qmv_q4_qkv_fused: LazyPipe,
     qmv_gguf_qkv_fused: LazyPipe,
@@ -1525,6 +1662,7 @@ struct UniversalPipes {
     gqa_attn_universal: LazyPipe,
     gdn_conv1d_silu: LazyPipe,
     gdn_normalize_qk: LazyPipe,
+    gdn_conv1d_silu_norm_qk: LazyPipe,
     gdn_gated_delta_step: LazyPipe,
     gdn_rms_norm_gated_silu: LazyPipe,
     split_interleaved_q_gate: LazyPipe,
@@ -1539,7 +1677,12 @@ struct UniversalPipes {
     switch_gate_up_q3: LazyPipe,
     switch_gate_up_q4_f16: LazyPipe,
     switch_gate_up_q4_bf16: LazyPipe,
+    switch_down_q2: LazyPipe,
+    switch_down_q3: LazyPipe,
+    switch_down_q4_f16: LazyPipe,
+    switch_down_q4_bf16: LazyPipe,
     switch_down_generic: LazyPipe,
+    repack_expert_to_rht_affine: LazyPipe,
     silu_rms_compact: LazyPipe,
     sparse_up_dyn_q4: LazyPipe,
     sparse_down_t_dyn_q4: LazyPipe,
@@ -1571,10 +1714,10 @@ struct UniversalPipes {
     qmv_gguf: LazyPipe,
     qmm_simd_gguf: LazyPipe,
     tile_stream_f32: LazyPipe,
-    zero_buf_f32: LazyPipe,
     group_rms_norm_f32: LazyPipe,
     hc_silu_scale_inject: LazyPipe,
     hc_mix_streams: LazyPipe,
+    hc_up_mix_q4_fused: LazyPipe,
     hc_inject_streams: LazyPipe,
     ple_gate_mul: LazyPipe,
     ple_dilated_conv1d_silu_add: LazyPipe,
@@ -1588,8 +1731,13 @@ impl UniversalPipes {
             rms_norm_universal: LazyPipe::new("rms_norm_universal"),
             qmv_q4: LazyPipe::new("qmv_q4"),
             qmv_q4_small_k: LazyPipe::new("qmv_q4_small_k"),
+            qmv_q4_multi4: LazyPipe::new("qmv_q4_multi4"),
+            qmv_q2_g64_f16: LazyPipe::new("qmv_q2_g64_f16"),
+            qmv_q3_g64_f16: LazyPipe::new("qmv_q3_g64_f16"),
             qmv_universal: LazyPipe::new("qmv_universal"),
             qmv_q4_gated_ffn_fused: LazyPipe::new("qmv_q4_gated_ffn_fused"),
+            qmv_q2_gated_ffn_fused_f16: LazyPipe::new("qmv_q2_gated_ffn_fused_f16"),
+            qmv_q3_gated_ffn_fused_f16: LazyPipe::new("qmv_q3_gated_ffn_fused_f16"),
             qmv_gguf_gated_ffn_fused: LazyPipe::new("qmv_gguf_gated_ffn_fused"),
             qmv_q4_qkv_fused: LazyPipe::new("qmv_q4_qkv_fused"),
             qmv_gguf_qkv_fused: LazyPipe::new("qmv_gguf_qkv_fused"),
@@ -1598,6 +1746,7 @@ impl UniversalPipes {
             gqa_attn_universal: LazyPipe::new("gqa_attn_universal"),
             gdn_conv1d_silu: LazyPipe::new("gdn_conv1d_silu"),
             gdn_normalize_qk: LazyPipe::new("gdn_normalize_qk"),
+            gdn_conv1d_silu_norm_qk: LazyPipe::new("gdn_conv1d_silu_norm_qk"),
             gdn_gated_delta_step: LazyPipe::new("gdn_gated_delta_step"),
             gdn_rms_norm_gated_silu: LazyPipe::new("gdn_rms_norm_gated_silu"),
             split_interleaved_q_gate: LazyPipe::new("split_interleaved_q_gate"),
@@ -1612,7 +1761,12 @@ impl UniversalPipes {
             switch_gate_up_q3: LazyPipe::new("switch_gate_up_silu_q3_f16"),
             switch_gate_up_q4_f16: LazyPipe::new("switch_gate_up_silu_q4_f16"),
             switch_gate_up_q4_bf16: LazyPipe::new("switch_gate_up_silu_q4_bf16"),
+            switch_down_q2: LazyPipe::new("switch_down_weighted_add_q2_f16"),
+            switch_down_q3: LazyPipe::new("switch_down_weighted_add_q3_f16"),
+            switch_down_q4_f16: LazyPipe::new("switch_down_weighted_add_q4_f16"),
+            switch_down_q4_bf16: LazyPipe::new("switch_down_weighted_add_q4_bf16"),
             switch_down_generic: LazyPipe::new("switch_down_weighted_add_generic"),
+            repack_expert_to_rht_affine: LazyPipe::new("repack_expert_to_rht_affine"),
             silu_rms_compact: LazyPipe::new("silu_rms_compact"),
             sparse_up_dyn_q4: LazyPipe::new("sparse_up_dyn_q4"),
             sparse_down_t_dyn_q4: LazyPipe::new("sparse_down_t_dyn_q4"),
@@ -1644,10 +1798,10 @@ impl UniversalPipes {
             qmv_gguf: LazyPipe::new("qmv_gguf"),
             qmm_simd_gguf: LazyPipe::new("qmm_simd_gguf"),
             tile_stream_f32: LazyPipe::new("tile_stream_f32"),
-            zero_buf_f32: LazyPipe::new("zero_buf_f32"),
             group_rms_norm_f32: LazyPipe::new("group_rms_norm_f32"),
             hc_silu_scale_inject: LazyPipe::new("hc_silu_scale_inject"),
             hc_mix_streams: LazyPipe::new("hc_mix_streams"),
+            hc_up_mix_q4_fused: LazyPipe::new("hc_up_mix_q4_fused"),
             hc_inject_streams: LazyPipe::new("hc_inject_streams"),
             ple_gate_mul: LazyPipe::new("ple_gate_mul"),
             ple_dilated_conv1d_silu_add: LazyPipe::new("ple_dilated_conv1d_silu_add"),
@@ -1905,7 +2059,7 @@ impl UniversalEngine {
                     v_scales: ctx.alloc(scale_bytes)?,
                     k_mu: ctx.alloc(mu_bytes)?,
                 },
-                ffn: LayerFfn::Dense { gate, up, down: Some(down), down_t: None },
+                ffn: LayerFfn::Dense { gate, up, down: Some(down), down_t: None, rht_compressed: false },
             });
         }
 
@@ -2032,6 +2186,46 @@ impl UniversalEngine {
                 let (fn_buf, fn_bf16) = store.load_metal_16(&ctx, "model.norm.weight")?;
                 (Some((fn_buf, fn_bf16)), None)
             };
+
+        // Plan hardware-relative Zero-Disk GPU RHT-Q3/Q2 compression for dense MLPs!
+        let ws_bytes = ctx.info().working_set_bytes;
+        let dense_rht_bits: Option<u32> = if spec.num_experts == 0 && opts.sparse_alpha <= 0.0 {
+            match opts.profile.as_str() {
+                "quality" => Some(3),
+                "fast" => Some(2),
+                "exact" => None,
+                _ => {
+                    let mlp_params = (spec.num_hidden_layers as u64)
+                        * 3
+                        * (spec.hidden_size as u64)
+                        * (spec.intermediate_size as u64);
+                    let backbone_params = (spec.num_hidden_layers as u64)
+                        * 4
+                        * (spec.hidden_size as u64)
+                        * (spec.hidden_size as u64)
+                        + 2 * (spec.vocab_size as u64) * (spec.hidden_size as u64);
+                    let bpp = if embed.bits > 0 { (embed.bits as f64 + 0.5) / 8.0 } else { 2.0 };
+                    let est_resident = ((mlp_params + backbone_params) as f64 * bpp) as usize;
+                    let est_rht_q3 = (backbone_params as f64 * bpp + mlp_params as f64 * (3.5 / 8.0)) as usize;
+                    let budget = opts
+                        .ram_budget_gb
+                        .map(|g| (g * 1e9) as usize)
+                        .unwrap_or(((ws_bytes as f64) * 0.85) as usize);
+                    if est_resident <= budget {
+                        None
+                    } else if est_rht_q3 <= budget {
+                        Some(3)
+                    } else {
+                        Some(2)
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        let mut rht_staging: Option<MetalBuf> = None;
+        let rht_dummy = ctx.alloc(64)?;
+        let mut dense_rht_layers = 0usize;
 
         // Hardware-relative auto KV-cache planner!
         let total_fp16_kv: usize = (0..spec.num_hidden_layers)
@@ -2325,7 +2519,42 @@ impl UniversalEngine {
                     let d = UniversalLinear::load_auto(&store, &ctx, &format!("{}.mlp.down_proj", p), gate.out_dim)?;
                     (Some(d), None)
                 };
-                LayerFfn::Dense { gate, up, down, down_t }
+                match (dense_rht_bits, down) {
+                    (Some(out_bits), Some(d_lin)) => {
+                        let repack_pipe = pipes.repack_expert_to_rht_affine.get(&ctx);
+                        let can_rht = gate.in_dim % 64 == 0
+                            && up.in_dim % 64 == 0
+                            && d_lin.in_dim % 64 == 0
+                            && gate.bias.is_none()
+                            && up.bias.is_none()
+                            && d_lin.bias.is_none();
+                        if can_rht {
+                            let (g2, ok_g) = gate.repack_rht_gpu(&ctx, repack_pipe, out_bits, &mut rht_staging, &rht_dummy)?;
+                            let (u2, ok_u) = up.repack_rht_gpu(&ctx, repack_pipe, out_bits, &mut rht_staging, &rht_dummy)?;
+                            let (d2, ok_d) = d_lin.repack_rht_gpu(&ctx, repack_pipe, out_bits, &mut rht_staging, &rht_dummy)?;
+                            let all_ok = ok_g && ok_u && ok_d;
+                            if all_ok {
+                                dense_rht_layers += 1;
+                            }
+                            LayerFfn::Dense {
+                                gate: g2,
+                                up: u2,
+                                down: Some(d2),
+                                down_t: None,
+                                rht_compressed: all_ok,
+                            }
+                        } else {
+                            LayerFfn::Dense {
+                                gate,
+                                up,
+                                down: Some(d_lin),
+                                down_t: None,
+                                rht_compressed: false,
+                            }
+                        }
+                    }
+                    (_, down) => LayerFfn::Dense { gate, up, down, down_t, rht_compressed: false },
+                }
             };
 
             layers.push(UniversalLayer {
@@ -2390,8 +2619,14 @@ impl UniversalEngine {
                 }
             }
         } else {
-            (None, "dense-resident".into())
+            let label = match (dense_rht_bits, dense_rht_layers > 0) {
+                (Some(3), true) => "dense-rht-q3-gpu (zero-disk)".into(),
+                (Some(2), true) => "dense-rht-q2-gpu (zero-disk)".into(),
+                _ => "dense-resident".into(),
+            };
+            (None, label)
         };
+        drop(rht_staging);
         let ple_store = if has_ple { Some(store) } else { None };
 
         let spectral = if opts.use_spectral_head {
@@ -2772,6 +3007,33 @@ impl UniversalEngine {
                 &[&lin.w, lin.s.as_ref().unwrap(), lin.b.as_ref().unwrap(), x, bias_buf, out],
                 &args,
             );
+        } else if (lin.bits == 2 || lin.bits == 3)
+            && lin.group_size == 64
+            && !lin.is_bf16
+            && lin.bias.is_none()
+        {
+            let args = QmvUniversalArgs {
+                out_dim: lin.out_dim as u32,
+                in_dim: lin.in_dim as u32,
+                bits: lin.bits,
+                group_size: 64,
+                is_bf16: 0,
+                flags,
+                _p0: 0,
+                _p1: 0,
+            };
+            let pipe = if lin.bits == 2 {
+                self.pipes.qmv_q2_g64_f16.get(&self.ctx)
+            } else {
+                self.pipes.qmv_q3_g64_f16.get(&self.ctx)
+            };
+            cmd.dispatch(
+                pipe,
+                (((lin.out_dim + 7) / 8) as u32, 1, 1),
+                (128, 1, 1),
+                &[&lin.w, lin.s.as_ref().unwrap(), lin.b.as_ref().unwrap(), x, out],
+                &args,
+            );
         } else {
             let args = QmvUniversalArgs {
                 out_dim: lin.out_dim as u32,
@@ -2900,22 +3162,54 @@ impl UniversalEngine {
             &ha,
         );
         self.encode_linear(cmd, &hc.down, &self.hc_normed, &self.hc_down, false);
-        let n_act = lr.max(n_hc);
-        cmd.dispatch(
-            self.pipes.hc_silu_scale_inject.get(&self.ctx),
-            ((n_act + 255) / 256, 1, 1),
-            (256, 1, 1),
-            &[&self.hc_down, &self.hc_w_low, &self.hc_inject],
-            &ha,
-        );
-        self.encode_linear(cmd, &hc.up, &self.hc_w_low, &self.hc_w_up, false);
-        cmd.dispatch(
-            self.pipes.hc_mix_streams.get(&self.ctx),
-            ((h_dim + 255) / 256, 1, 1),
-            (256, 1, 1),
-            &[&self.hc_w_up, &self.hc_normed, &self.norm_out],
-            &ha,
-        );
+        let can_fuse_up_mix = hc.up.gguf_type == 0
+            && hc.up.bits == 4
+            && hc.up.group_size == 64
+            && hc.up.bias.is_none()
+            && lr <= 512
+            && lr % 64 == 0
+            && hc.up.in_dim == lr as usize
+            && hc.up.out_dim == (n_hc * h_dim) as usize;
+        if can_fuse_up_mix {
+            let ha_up = HcStreamArgs {
+                flags: (if hc.up.is_bf16 { 1u32 } else { 0u32 })
+                    | (if hc.use_combine { 2u32 } else { 0u32 }),
+                ..ha
+            };
+            let tg_x = if lr <= 256 { (h_dim + 7) / 8 } else { (h_dim + 3) / 4 };
+            cmd.dispatch(
+                self.pipes.hc_up_mix_q4_fused.get(&self.ctx),
+                (tg_x, 1, 1),
+                (128, 1, 1),
+                &[
+                    &self.hc_down,
+                    &self.hc_normed,
+                    &hc.up.w,
+                    hc.up.s.as_ref().unwrap(),
+                    hc.up.b.as_ref().unwrap(),
+                    &self.norm_out,
+                    &self.hc_inject,
+                ],
+                &ha_up,
+            );
+        } else {
+            let n_act = lr.max(n_hc);
+            cmd.dispatch(
+                self.pipes.hc_silu_scale_inject.get(&self.ctx),
+                ((n_act + 255) / 256, 1, 1),
+                (256, 1, 1),
+                &[&self.hc_down, &self.hc_w_low, &self.hc_inject],
+                &ha,
+            );
+            self.encode_linear(cmd, &hc.up, &self.hc_w_low, &self.hc_w_up, false);
+            cmd.dispatch(
+                self.pipes.hc_mix_streams.get(&self.ctx),
+                ((h_dim + 255) / 256, 1, 1),
+                (256, 1, 1),
+                &[&self.hc_w_up, &self.hc_normed, &self.norm_out],
+                &ha,
+            );
+        }
     }
 
     fn encode_hc_inject(&self, cmd: &mut MetalCmd) {
@@ -3077,10 +3371,75 @@ impl UniversalEngine {
                 conv_state,
                 rec_state,
             } => {
-                self.encode_linear(cmd, in_proj_qkv, &self.norm_out, &self.qkv_buf, false);
-                self.encode_linear(cmd, in_proj_z, &self.norm_out, &self.z_buf, false);
-                self.encode_linear(cmd, in_proj_a, &self.norm_out, &self.a_buf, false);
-                self.encode_linear(cmd, in_proj_b, &self.norm_out, &self.b_buf, false);
+                let can_fuse_4 = in_proj_qkv.gguf_type == 0
+                    && in_proj_z.gguf_type == 0
+                    && in_proj_a.gguf_type == 0
+                    && in_proj_b.gguf_type == 0
+                    && in_proj_qkv.bits == 4
+                    && in_proj_z.bits == 4
+                    && in_proj_a.bits == 4
+                    && in_proj_b.bits == 4
+                    && in_proj_qkv.group_size == 64
+                    && in_proj_z.group_size == 64
+                    && in_proj_a.group_size == 64
+                    && in_proj_b.group_size == 64
+                    && in_proj_qkv.bias.is_none()
+                    && in_proj_z.bias.is_none()
+                    && in_proj_a.bias.is_none()
+                    && in_proj_b.bias.is_none()
+                    && in_proj_qkv.is_bf16 == in_proj_z.is_bf16
+                    && in_proj_qkv.is_bf16 == in_proj_a.is_bf16
+                    && in_proj_qkv.is_bf16 == in_proj_b.is_bf16
+                    && in_proj_qkv.in_dim == in_proj_z.in_dim
+                    && in_proj_qkv.in_dim == in_proj_a.in_dim
+                    && in_proj_qkv.in_dim == in_proj_b.in_dim
+                    && in_proj_qkv.out_dim % 2 == 0
+                    && in_proj_z.out_dim % 2 == 0
+                    && in_proj_a.out_dim % 2 == 0
+                    && in_proj_b.out_dim % 2 == 0;
+                if can_fuse_4 {
+                    let tot_rows = in_proj_qkv.out_dim + in_proj_z.out_dim + in_proj_a.out_dim + in_proj_b.out_dim;
+                    let m4 = Multi4Q4Args {
+                        d0: in_proj_qkv.out_dim as u32,
+                        d1: in_proj_z.out_dim as u32,
+                        d2: in_proj_a.out_dim as u32,
+                        d3: in_proj_b.out_dim as u32,
+                        in_dim: in_proj_qkv.in_dim as u32,
+                        is_bf16: if in_proj_qkv.is_bf16 { 1 } else { 0 },
+                        _p0: 0,
+                        _p1: 0,
+                    };
+                    cmd.dispatch(
+                        self.pipes.qmv_q4_multi4.get(&self.ctx),
+                        (((tot_rows + 7) / 8) as u32, 1, 1),
+                        (128, 1, 1),
+                        &[
+                            &in_proj_qkv.w,
+                            in_proj_qkv.s.as_ref().unwrap(),
+                            in_proj_qkv.b.as_ref().unwrap(),
+                            &in_proj_z.w,
+                            in_proj_z.s.as_ref().unwrap(),
+                            in_proj_z.b.as_ref().unwrap(),
+                            &in_proj_a.w,
+                            in_proj_a.s.as_ref().unwrap(),
+                            in_proj_a.b.as_ref().unwrap(),
+                            &in_proj_b.w,
+                            in_proj_b.s.as_ref().unwrap(),
+                            in_proj_b.b.as_ref().unwrap(),
+                            &self.norm_out,
+                            &self.qkv_buf,
+                            &self.z_buf,
+                            &self.a_buf,
+                            &self.b_buf,
+                        ],
+                        &m4,
+                    );
+                } else {
+                    self.encode_linear(cmd, in_proj_qkv, &self.norm_out, &self.qkv_buf, false);
+                    self.encode_linear(cmd, in_proj_z, &self.norm_out, &self.z_buf, false);
+                    self.encode_linear(cmd, in_proj_a, &self.norm_out, &self.a_buf, false);
+                    self.encode_linear(cmd, in_proj_b, &self.norm_out, &self.b_buf, false);
+                }
 
                 let conv_dim = in_proj_qkv.out_dim as u32;
                 let n_v = if self.spec.linear_num_value_heads > 0 {
@@ -3104,34 +3463,55 @@ impl UniversalEngine {
                     (in_proj_qkv.out_dim - in_proj_z.out_dim) / (2 * dk.max(1))
                 };
 
-                let c_args = ConvArgs {
-                    conv_dim,
-                    is_bf16: if *conv1d_bf16 { 1 } else { 0 },
-                    _p1: 0,
-                    _p2: 0,
-                };
-                cmd.dispatch(
-                    self.pipes.gdn_conv1d_silu.get(&self.ctx),
-                    ((conv_dim + 255) / 256, 1, 1),
-                    (256, 1, 1),
-                    &[&self.qkv_buf, conv_state, conv1d_w, &self.qkv_act],
-                    &c_args,
-                );
+                if dk <= 128 && dv <= 128 && (conv_dim as usize) == 2 * n_k * dk + n_v * dv {
+                    let cn_args = ConvNormQkArgs {
+                        conv_dim,
+                        num_k_heads: n_k as u32,
+                        head_k_dim: dk as u32,
+                        head_v_dim: dv as u32,
+                        is_bf16: if *conv1d_bf16 { 1 } else { 0 },
+                        eps: 1e-6,
+                        inv_scale: 1.0 / (dk as f32).sqrt(),
+                        _pad: 0,
+                    };
+                    cmd.dispatch(
+                        self.pipes.gdn_conv1d_silu_norm_qk.get(&self.ctx),
+                        ((2 * n_k + n_v) as u32, 1, 1),
+                        (128, 1, 1),
+                        &[&self.qkv_buf, conv_state, conv1d_w, &self.qkv_act],
+                        &cn_args,
+                    );
+                } else {
+                    let c_args = ConvArgs {
+                        conv_dim,
+                        is_bf16: if *conv1d_bf16 { 1 } else { 0 },
+                        _p1: 0,
+                        _p2: 0,
+                    };
+                    cmd.dispatch(
+                        self.pipes.gdn_conv1d_silu.get(&self.ctx),
+                        ((conv_dim + 255) / 256, 1, 1),
+                        (256, 1, 1),
+                        &[&self.qkv_buf, conv_state, conv1d_w, &self.qkv_act],
+                        &c_args,
+                    );
 
-                let nqk_args = NormQkArgs {
-                    num_k_heads: n_k as u32,
-                    head_k_dim: dk as u32,
-                    eps: 1e-6,
-                    inv_scale: 1.0 / (dk as f32).sqrt(),
-                };
-                cmd.dispatch(
-                    self.pipes.gdn_normalize_qk.get(&self.ctx),
-                    ((n_k * 2) as u32, 1, 1),
-                    (dk.min(128) as u32, 1, 1),
-                    &[&self.qkv_act],
-                    &nqk_args,
-                );
+                    let nqk_args = NormQkArgs {
+                        num_k_heads: n_k as u32,
+                        head_k_dim: dk as u32,
+                        eps: 1e-6,
+                        inv_scale: 1.0 / (dk as f32).sqrt(),
+                    };
+                    cmd.dispatch(
+                        self.pipes.gdn_normalize_qk.get(&self.ctx),
+                        ((n_k * 2) as u32, 1, 1),
+                        (dk.min(128) as u32, 1, 1),
+                        &[&self.qkv_act],
+                        &nqk_args,
+                    );
+                }
 
+                // Keep high-occupancy 1,024-TG recurrence (`gdn_gated_delta_step`) to hide 2MB/layer DRAM latency!
                 let gdn_args = GdnArgs {
                     num_k_heads: n_k as u32,
                     num_v_heads: n_v as u32,
@@ -3597,10 +3977,46 @@ impl UniversalEngine {
         let mut shared_flags = 0u32;
         if let Some((sg, su, sd, sgate)) = shared {
             shared_flags |= 1u32;
-            self.encode_linear(cmd, sg, &self.norm_out, &self.sh_g, false);
-            self.encode_linear(cmd, su, &self.norm_out, &self.sh_u, false);
-            let se_args = ElemArgs { n: sg.out_dim as u32, _p0: 0, _p1: 0, _p2: 0 };
-            cmd.dispatch(self.pipes.silu_mul.get(&self.ctx), ((se_args.n + 255) / 256, 1, 1), (256, 1, 1), &[&self.sh_g, &self.sh_u, &self.sh_mid], &se_args);
+            let can_fuse_sh_q4 = sg.gguf_type == 0
+                && su.gguf_type == 0
+                && sg.bits == 4
+                && su.bits == 4
+                && sg.group_size == 64
+                && su.group_size == 64
+                && sg.is_bf16 == su.is_bf16
+                && sg.bias.is_none()
+                && su.bias.is_none()
+                && sg.out_dim == su.out_dim
+                && sg.in_dim == su.in_dim;
+            if can_fuse_sh_q4 {
+                let fa = FusedFfnQ4Args {
+                    out_dim: sg.out_dim as u32,
+                    in_dim: sg.in_dim as u32,
+                    is_bf16: if sg.is_bf16 { 1 } else { 0 },
+                    use_geglu: 0,
+                };
+                cmd.dispatch(
+                    self.pipes.qmv_q4_gated_ffn_fused.get(&self.ctx),
+                    (((sg.out_dim + 3) / 4) as u32, 1, 1),
+                    (128, 1, 1),
+                    &[
+                        &sg.w,
+                        sg.s.as_ref().unwrap(),
+                        sg.b.as_ref().unwrap(),
+                        &su.w,
+                        su.s.as_ref().unwrap(),
+                        su.b.as_ref().unwrap(),
+                        &self.norm_out,
+                        &self.sh_mid,
+                    ],
+                    &fa,
+                );
+            } else {
+                self.encode_linear(cmd, sg, &self.norm_out, &self.sh_g, false);
+                self.encode_linear(cmd, su, &self.norm_out, &self.sh_u, false);
+                let se_args = ElemArgs { n: sg.out_dim as u32, _p0: 0, _p1: 0, _p2: 0 };
+                cmd.dispatch(self.pipes.silu_mul.get(&self.ctx), ((se_args.n + 255) / 256, 1, 1), (256, 1, 1), &[&self.sh_g, &self.sh_u, &self.sh_mid], &se_args);
+            }
             self.encode_linear(cmd, sd, &self.sh_mid, &self.sh_out, false);
             if let Some(gate_lin) = sgate {
                 shared_flags |= 2u32;
@@ -3711,21 +4127,22 @@ impl UniversalEngine {
             &self.moe_mid
         };
         let is_hc_ffn = matches!(self.layers[l].post_norm, LayerNormKind::Hyper(_));
+        let mut sw_down_args = sw_args;
         let dst_buf = if is_hc_ffn {
-            let za = ElemArgs { n: h_dim, _p0: 0, _p1: 0, _p2: 0 };
-            cmd.dispatch(
-                self.pipes.zero_buf_f32.get(&self.ctx),
-                ((h_dim + 255) / 256, 1, 1),
-                (256, 1, 1),
-                &[&self.sub_out],
-                &za,
-            );
+            sw_down_args._pad |= 4u32; // bit2 = overwrite directly (eliminates zero_buf_f32!)
             &self.sub_out
         } else {
             &self.h
         };
+        let down_pipe = match (m.bits, m.is_bf16) {
+            (2, false) => self.pipes.switch_down_q2.get(&self.ctx),
+            (3, false) => self.pipes.switch_down_q3.get(&self.ctx),
+            (4, false) => self.pipes.switch_down_q4_f16.get(&self.ctx),
+            (4, true) => self.pipes.switch_down_q4_bf16.get(&self.ctx),
+            _ => self.pipes.switch_down_generic.get(&self.ctx),
+        };
         cmd.dispatch_with_offsets(
-            self.pipes.switch_down_generic.get(&self.ctx),
+            down_pipe,
             (((self.spec.hidden_size + 3) / 4) as u32, 1, 1),
             (128, 1, 1),
             &[
@@ -3737,7 +4154,7 @@ impl UniversalEngine {
                 (&self.sh_gate_val, 0),
                 (dst_buf, 0),
             ],
-            &sw_args,
+            &sw_down_args,
         );
         if is_hc_ffn {
             self.encode_hc_inject(cmd);
@@ -3747,7 +4164,7 @@ impl UniversalEngine {
     fn encode_layer_dense_ffn(&self, cmd: &mut MetalCmd, l: usize) {
         let layer = &self.layers[l];
         let h_dim = self.spec.hidden_size as u32;
-        let LayerFfn::Dense { gate, up, down, down_t } = &layer.ffn else {
+        let LayerFfn::Dense { gate, up, down, down_t, rht_compressed } = &layer.ffn else {
             return;
         };
         if let Some(ref dt) = down_t {
@@ -3796,8 +4213,70 @@ impl UniversalEngine {
             } else {
                 cmd.dispatch(self.pipes.reduce_splits_add.get(&self.ctx), ((h_dim + 255) / 256, 1, 1), (256, 1, 1), &[&self.sparse_partial, &self.h], &d_args);
             }
+        } else if *rht_compressed {
+            // Zero-Disk GPU RHT-Q2/Q3 Dense FFN: rotate x -> fused Q2/Q3 gate+up+act -> rotate mid -> Q2/Q3 down!
+            let ea_x = ElemArgs { n: h_dim, _p0: 0, _p1: 0, _p2: 0 };
+            cmd.dispatch(
+                self.pipes.rotate_rht64.get(&self.ctx),
+                (h_dim / 64, 1, 1),
+                (32, 1, 1),
+                &[&self.norm_out, &self.x_rot],
+                &ea_x,
+            );
+            let fa = FusedFfnQ4Args {
+                out_dim: gate.out_dim as u32,
+                in_dim: gate.in_dim as u32,
+                is_bf16: 0,
+                use_geglu: if self.spec.use_geglu { 1 } else { 0 },
+            };
+            let gu_pipe = if gate.bits == 2 {
+                self.pipes.qmv_q2_gated_ffn_fused_f16.get(&self.ctx)
+            } else {
+                self.pipes.qmv_q3_gated_ffn_fused_f16.get(&self.ctx)
+            };
+            cmd.dispatch(
+                gu_pipe,
+                (((gate.out_dim + 3) / 4) as u32, 1, 1),
+                (128, 1, 1),
+                &[
+                    &gate.w,
+                    gate.s.as_ref().unwrap(),
+                    gate.b.as_ref().unwrap(),
+                    &up.w,
+                    up.s.as_ref().unwrap(),
+                    up.b.as_ref().unwrap(),
+                    &self.x_rot,
+                    &self.ffn_mid,
+                ],
+                &fa,
+            );
+            let d_ff = gate.out_dim as u32;
+            let ea_m = ElemArgs { n: d_ff, _p0: 0, _p1: 0, _p2: 0 };
+            cmd.dispatch(
+                self.pipes.rotate_rht64.get(&self.ctx),
+                (d_ff / 64, 1, 1),
+                (32, 1, 1),
+                &[&self.ffn_mid, &self.up_buf],
+                &ea_m,
+            );
+            let down_ref = down.as_ref().expect("dense down_proj missing");
+            if let Some((ref post_ffn, post_bf16)) = layer.post_ffn_norm {
+                self.encode_linear(cmd, down_ref, &self.up_buf, &self.norm_out, false);
+                self.encode_rms(
+                    cmd,
+                    &self.norm_out,
+                    post_ffn,
+                    post_bf16,
+                    self.spec.post_norm_eps,
+                    self.spec.norm_weight_offset,
+                    &self.sh_out,
+                );
+                let add_args = ElemArgs { n: h_dim, _p0: 0, _p1: 0, _p2: 0 };
+                cmd.dispatch(self.pipes.add_inplace.get(&self.ctx), ((h_dim + 255) / 256, 1, 1), (256, 1, 1), &[&self.h, &self.sh_out], &add_args);
+            } else {
+                self.encode_linear(cmd, down_ref, &self.up_buf, &self.h, true);
+            }
         } else {
-            // Model-agnostic 1-dispatch Fused Gate+Up+Activation (eliminates 2 dispatches & gate/up DRAM traffic!)
             let can_fuse_gguf = gate.gguf_type != 0
                 && gate.gguf_type == up.gguf_type
                 && gate.bias.is_none()
@@ -4634,15 +5113,30 @@ impl UniversalEngine {
                 );
             }
 
-            if let LayerFfn::Dense { gate, up, down: Some(down_ref), .. } = &layer.ffn {
-                self.encode_linear_batch(&mut cmd, gate, &sc.norm_b, &sc.gate_b, batch, false);
-                self.encode_linear_batch(&mut cmd, up, &sc.norm_b, &sc.up_b, batch, false);
+            if let LayerFfn::Dense { gate, up, down: Some(down_ref), rht_compressed, .. } = &layer.ffn {
+                let ffn_in = if *rht_compressed {
+                    let n_x = h_dim * batch as u32;
+                    let ea = ElemArgs { n: n_x, _p0: 0, _p1: 0, _p2: 0 };
+                    cmd.dispatch(self.pipes.rotate_rht64.get(&self.ctx), (n_x / 64, 1, 1), (32, 1, 1), &[&sc.norm_b, &sc.sh_out_b], &ea);
+                    &sc.sh_out_b
+                } else {
+                    &sc.norm_b
+                };
+                self.encode_linear_batch(&mut cmd, gate, ffn_in, &sc.gate_b, batch, false);
+                self.encode_linear_batch(&mut cmd, up, ffn_in, &sc.up_b, batch, false);
                 let n_ff = (gate.out_dim * batch) as u32;
                 let e_args = ElemArgs { n: n_ff, _p0: 0, _p1: 0, _p2: 0 };
                 let act_pipe = if self.spec.use_geglu { self.pipes.geglu_mul.get(&self.ctx) } else { self.pipes.silu_mul.get(&self.ctx) };
                 cmd.dispatch(act_pipe, ((n_ff + 255) / 256, 1, 1), (256, 1, 1), &[&sc.gate_b, &sc.up_b, &sc.mid_b], &e_args);
+                let down_in = if *rht_compressed {
+                    let ea = ElemArgs { n: n_ff, _p0: 0, _p1: 0, _p2: 0 };
+                    cmd.dispatch(self.pipes.rotate_rht64.get(&self.ctx), (n_ff / 64, 1, 1), (32, 1, 1), &[&sc.mid_b, &sc.up_b], &ea);
+                    &sc.up_b
+                } else {
+                    &sc.mid_b
+                };
                 if let Some((ref post_ffn, post_bf16)) = layer.post_ffn_norm {
-                    self.encode_linear_batch(&mut cmd, down_ref, &sc.mid_b, &sc.norm_b, batch, false);
+                    self.encode_linear_batch(&mut cmd, down_ref, down_in, &sc.norm_b, batch, false);
                     self.encode_rms_batch(
                         &mut cmd,
                         &sc.norm_b,
@@ -4657,7 +5151,7 @@ impl UniversalEngine {
                     let add_args = ElemArgs { n, _p0: 0, _p1: 0, _p2: 0 };
                     cmd.dispatch(self.pipes.add_inplace.get(&self.ctx), ((n + 255) / 256, 1, 1), (256, 1, 1), &[&sc.h_b, &sc.sh_out_b], &add_args);
                 } else {
-                    self.encode_linear_batch(&mut cmd, down_ref, &sc.mid_b, &sc.h_b, batch, true);
+                    self.encode_linear_batch(&mut cmd, down_ref, down_in, &sc.h_b, batch, true);
                 }
             }
         }
