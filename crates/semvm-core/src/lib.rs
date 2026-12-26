@@ -1,4 +1,5 @@
 pub mod arena;
+pub mod certify;
 pub mod effects;
 pub mod gdn;
 pub mod eval;
