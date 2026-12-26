@@ -751,6 +751,37 @@ return concat(user.name, ":" + tag);"#;
         assert!(tvm.is_complete());
     }
 
+    #[test]
+    fn sqlvm_advance_bytes_is_atomic_on_error() {
+        // Audit HIGH: SqlVM advanced in place, so a mid-buffer Err left
+        // partial state behind (violating the SemanticVM atomicity
+        // contract that can_accept_bytes probes and backtracking rely on).
+        use crate::sql_vm::{SqlSchema, SqlVM};
+        let schema = SqlSchema::parse("TABLE users id:INT name:TEXT country:TEXT active:INT").unwrap();
+        let mut vm = SqlVM::new(schema);
+        vm.advance_bytes(b"SELECT * FROM users WHER").unwrap();
+        let before = vm.frontier().exact_completions.clone();
+        assert!(vm.advance_bytes(b"E @@@@").is_err());
+        assert_eq!(vm.frontier().exact_completions, before, "failed advance must not mutate");
+        vm.advance_bytes(b"E users.name = 'x';").unwrap();
+        assert!(vm.is_complete());
+    }
+
+    #[test]
+    fn toolvm_advance_bytes_is_atomic_on_error() {
+        use crate::tool_vm::{ParamType, ToolCallVM, ToolParam, ToolSpec};
+        let specs = vec![ToolSpec::pure("op", vec![ToolParam::simple("a", ParamType::String, true)])];
+        let mut vm = ToolCallVM::new(specs, "", "");
+        vm.advance_bytes(b"{\"name\": \"op\", \"arguments\": {\"a\": \"x").unwrap();
+        let before = vm.frontier().exact_completions.clone();
+        // '"' closes the string value (valid), '@' then fails: the whole
+        // chunk must roll back under the atomicity contract.
+        assert!(vm.advance_bytes(b"\"@@@").is_err());
+        assert_eq!(vm.frontier().exact_completions, before, "failed advance must not mutate");
+        vm.advance_bytes(b"\"}}").unwrap();
+        assert!(vm.is_complete());
+    }
+
     // ---- Relay T1.1: slow oracle + SemanticDecision -------------------------
 
     fn tier2_ids<V: SemanticVM>(vm: &V, trie: &TokenTrie) -> Vec<u32> {

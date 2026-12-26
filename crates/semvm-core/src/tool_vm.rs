@@ -807,9 +807,14 @@ impl ToolCallVM {
 
 impl SemanticVM for ToolCallVM {
     fn advance_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        // Atomic: a mid-buffer error must leave the VM unchanged (the
+        // SemanticVM contract; can_accept_bytes and backtracking rely on
+        // failed probes not corrupting state).
+        let mut probe = self.clone();
         for &b in bytes {
-            self.advance_byte(b)?;
+            probe.advance_byte(b)?;
         }
+        *self = probe;
         Ok(())
     }
 

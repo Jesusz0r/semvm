@@ -1440,9 +1440,14 @@ impl SqlVM {
 
 impl SemanticVM for SqlVM {
     fn advance_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        // Atomic: a mid-buffer error must leave the VM unchanged (the
+        // SemanticVM contract; can_accept_bytes and backtracking rely on
+        // failed probes not corrupting state).
+        let mut probe = self.clone();
         for &b in bytes {
-            self.step_byte(b)?;
+            probe.step_byte(b)?;
         }
+        *self = probe;
         Ok(())
     }
 
