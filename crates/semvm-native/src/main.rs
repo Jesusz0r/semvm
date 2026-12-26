@@ -253,8 +253,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
     let dec_s = td.elapsed().as_secs_f64();
     println!("{}", tok.decode(&out_ids, true));
+    let (ple_calls, ple_bytes, ple_nanos, ple_hits, ple_misses) = engine.ple_read_stats();
     eprintln!(
-        "\n[semvm-native] type={} | profile={} | kv={} ({:.1}MB) | load={:.1}ms | prefill={} tok ({:.1}ms, {:.1} t/s) | decode={} tok ({:.2} t/s) | spectral={} | sparse_a={:.2} | metal={:.1}MB | rss={:.1}MB | total={:.2}s",
+        "\n[semvm-native] type={} | profile={} | kv={} ({:.1}MB) | load={:.1}ms | prefill={} tok ({:.1}ms, {:.1} t/s) | decode={} tok ({:.2} t/s) | spectral={} | sparse_a={:.2} | metal={:.1}MB | rss={:.1}MB | ple={} reads {}B {:.1}ms (hits={} misses={}) | total={:.2}s",
         engine.spec.model_type,
         engine.active_profile,
         engine.active_kv_mode.name(),
@@ -269,6 +270,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         sparse_alpha,
         engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0),
         process_rss_bytes() as f64 / (1024.0 * 1024.0),
+        ple_calls,
+        ple_bytes,
+        ple_nanos as f64 / 1e6,
+        ple_hits,
+        ple_misses,
         t_start.elapsed().as_secs_f64(),
     );
     Ok(())

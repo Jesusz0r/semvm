@@ -1494,6 +1494,18 @@ struct ZeroRamPleLayer {
     conv_state: MetalBuf,
     conv_k: usize,
     conv_dilation: usize,
+    // Relay T3.2 visible-wait instrumentation: synchronous pread time in
+    // `lookup_into` (CPU encode path; nothing overlaps it today).
+    read_calls: usize,
+    read_bytes: usize,
+    read_nanos: u128,
+    // Relay T3.2 dedup: bounded cache of raw (pre-dequant) row bytes keyed
+    // by (head, row, kind). Weight files are immutable for the process
+    // lifetime, so entries survive `reset()`; when full the whole cache is
+    // dropped (bounded memory, no eviction policy to get wrong).
+    row_cache: std::collections::HashMap<(u16, u32, u8), Vec<u8>>,
+    cache_hits: usize,
+    cache_misses: usize,
 }
 
 fn ple_is_prime(v: u64) -> bool {
@@ -1752,6 +1764,12 @@ impl ZeroRamPleLayer {
             conv_state,
             conv_k,
             conv_dilation,
+            read_calls: 0,
+            read_bytes: 0,
+            read_nanos: 0,
+            row_cache: std::collections::HashMap::new(),
+            cache_hits: 0,
+            cache_misses: 0,
         })
     }
 
@@ -1788,8 +1806,26 @@ impl ZeroRamPleLayer {
         for (_s, h, row) in rows {
                 let t = &self.tables[h];
                 let dst = &mut out_f32[h * self.head_dim..(h + 1) * self.head_dim];
-                w_buf.resize(t.w_row_bytes, 0);
-                store.read_tensor_range(&t.w_key, row * t.w_row_bytes, &mut w_buf)?;
+                // Relay T3.2: dedup raw row reads via bounded per-layer cache.
+                let key_w = (h as u16, row as u32, 0u8);
+                if let Some(cached) = self.row_cache.get(&key_w) {
+                    w_buf.clear();
+                    w_buf.extend_from_slice(cached);
+                    self.cache_hits += 1;
+                } else {
+                    self.cache_misses += 1;
+                    w_buf.resize(t.w_row_bytes, 0);
+                    let t_read = Instant::now();
+                    let r = store.read_tensor_range(&t.w_key, row * t.w_row_bytes, &mut w_buf);
+                    self.read_nanos += t_read.elapsed().as_nanos();
+                    self.read_calls += 1;
+                    self.read_bytes += w_buf.len();
+                    r?;
+                    if self.row_cache.len() >= 8192 {
+                        self.row_cache.clear();
+                    }
+                    self.row_cache.insert(key_w, w_buf.clone());
+                }
                 if t.bits == 0 {
                     let u16s = unsafe {
                         std::slice::from_raw_parts(w_buf.as_ptr() as *const u16, self.head_dim)
@@ -1804,8 +1840,44 @@ impl ZeroRamPleLayer {
                 } else {
                     s_buf.resize(t.sb_row_bytes, 0);
                     b_buf.resize(t.sb_row_bytes, 0);
-                    store.read_tensor_range(t.s_key.as_ref().unwrap(), row * t.sb_row_bytes, &mut s_buf)?;
-                    store.read_tensor_range(t.b_key.as_ref().unwrap(), row * t.sb_row_bytes, &mut b_buf)?;
+                    let key_s = (h as u16, row as u32, 1u8);
+                    if let Some(cached) = self.row_cache.get(&key_s) {
+                        s_buf.clear();
+                        s_buf.extend_from_slice(cached);
+                        self.cache_hits += 1;
+                    } else {
+                        self.cache_misses += 1;
+                        s_buf.resize(t.sb_row_bytes, 0);
+                        let t_read = Instant::now();
+                        let r1 = store.read_tensor_range(t.s_key.as_ref().unwrap(), row * t.sb_row_bytes, &mut s_buf);
+                        self.read_nanos += t_read.elapsed().as_nanos();
+                        self.read_calls += 1;
+                        self.read_bytes += s_buf.len();
+                        r1?;
+                        if self.row_cache.len() >= 8192 {
+                            self.row_cache.clear();
+                        }
+                        self.row_cache.insert(key_s, s_buf.clone());
+                    }
+                    let key_b = (h as u16, row as u32, 2u8);
+                    if let Some(cached) = self.row_cache.get(&key_b) {
+                        b_buf.clear();
+                        b_buf.extend_from_slice(cached);
+                        self.cache_hits += 1;
+                    } else {
+                        self.cache_misses += 1;
+                        b_buf.resize(t.sb_row_bytes, 0);
+                        let t_read = Instant::now();
+                        let r2 = store.read_tensor_range(t.b_key.as_ref().unwrap(), row * t.sb_row_bytes, &mut b_buf);
+                        self.read_nanos += t_read.elapsed().as_nanos();
+                        self.read_calls += 1;
+                        self.read_bytes += b_buf.len();
+                        r2?;
+                        if self.row_cache.len() >= 8192 {
+                            self.row_cache.clear();
+                        }
+                        self.row_cache.insert(key_b, b_buf.clone());
+                    }
                     let n_groups = self.head_dim / t.group_size;
                     let s_u16 = unsafe { std::slice::from_raw_parts(s_buf.as_ptr() as *const u16, n_groups) };
                     let b_u16 = unsafe { std::slice::from_raw_parts(b_buf.as_ptr() as *const u16, n_groups) };
@@ -3141,6 +3213,26 @@ impl UniversalEngine {
 
     pub fn has_spectral(&self) -> bool {
         self.spectral.is_some()
+    }
+
+    /// Relay T3.2: `(physical_reads, bytes, nanos, cache_hits, cache_misses)`
+    /// of PLE row reads accumulated across all PLE layers since load.
+    pub fn ple_read_stats(&self) -> (usize, usize, u128, usize, usize) {
+        let mut calls = 0usize;
+        let mut bytes = 0usize;
+        let mut nanos: u128 = 0;
+        let mut hits = 0usize;
+        let mut misses = 0usize;
+        for l in &self.layers {
+            if let Some(p) = &l.ple {
+                calls += p.read_calls;
+                bytes += p.read_bytes;
+                nanos += p.read_nanos;
+                hits += p.cache_hits;
+                misses += p.cache_misses;
+            }
+        }
+        (calls, bytes, nanos, hits, misses)
     }
 
     pub fn has_recurrent_layers(&self) -> bool {
