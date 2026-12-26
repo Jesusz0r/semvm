@@ -676,16 +676,23 @@ impl UniversalLinear {
     ) -> Result<Self, String> {
         let (wm, w) = store.load_metal_flex(ctx, &format!("{}.weight", prefix))?;
         let out_dim = wm.shape[0];
-        let bias = if store.resolve_name(&format!("{}.bias", prefix)).is_some() {
-            Some(store.load_metal_flex(ctx, &format!("{}.bias", prefix))?.1)
-        } else {
-            None
-        };
         if store.resolve_name(&format!("{}.scales", prefix)).is_some()
             && store.resolve_name(&format!("{}.biases", prefix)).is_some()
         {
             let (sm, s) = store.load_metal_flex(ctx, &format!("{}.scales", prefix))?;
-            let (_, b) = store.load_metal_flex(ctx, &format!("{}.biases", prefix))?;
+            let (bm, b) = store.load_metal_flex(ctx, &format!("{}.biases", prefix))?;
+            if sm.dtype != bm.dtype || !matches!(sm.dtype, DType::F16 | DType::BF16) {
+                return Err(format!(
+                    "{}: incompatible scales ({:?}) / biases ({:?}) dtypes",
+                    prefix, sm.dtype, bm.dtype
+                ));
+            }
+            let is_bf16 = sm.dtype == DType::BF16;
+            let bias = if store.resolve_name(&format!("{}.bias", prefix)).is_some() {
+                Some(store.load_metal_16_matching(ctx, &format!("{}.bias", prefix), is_bf16)?)
+            } else {
+                None
+            };
             let n_groups = *sm.shape.last().unwrap_or(&1);
             let group_size = (expected_in_dim / n_groups.max(1)) as u32;
             let bits = ((wm.shape[1] * 32) / expected_in_dim.max(1)) as u32;
@@ -698,11 +705,26 @@ impl UniversalLinear {
                 in_dim: expected_in_dim,
                 bits,
                 group_size,
-                is_bf16: sm.dtype == DType::BF16,
+                is_bf16,
                 gguf_type: 0,
             })
         } else {
             let in_dim = if wm.shape.len() >= 2 { wm.shape[1] } else { expected_in_dim };
+            let (w, is_bf16) = if wm.dtype == DType::F32 {
+                store.load_metal_16(ctx, &format!("{}.weight", prefix))?
+            } else if matches!(wm.dtype, DType::F16 | DType::BF16) {
+                (w, wm.dtype == DType::BF16)
+            } else {
+                return Err(format!(
+                    "{}.weight: unsupported unquantized linear dtype {:?}",
+                    prefix, wm.dtype
+                ));
+            };
+            let bias = if store.resolve_name(&format!("{}.bias", prefix)).is_some() {
+                Some(store.load_metal_16_matching(ctx, &format!("{}.bias", prefix), is_bf16)?)
+            } else {
+                None
+            };
             Ok(Self {
                 w,
                 s: None,
@@ -712,7 +734,7 @@ impl UniversalLinear {
                 in_dim,
                 bits: 0,
                 group_size: 0,
-                is_bf16: wm.dtype == DType::BF16,
+                is_bf16,
                 gguf_type: 0,
             })
         }
@@ -1173,12 +1195,12 @@ impl HyperConnection {
         lowrank: usize,
         use_combine: bool,
     ) -> Result<Self, String> {
-        let (nm, hc_norm) = store.load_metal_flex(ctx, &format!("{}.hc_norm.weight", prefix))?;
+        let (hc_norm, hc_norm_bf16) = store.load_metal_16(ctx, &format!("{}.hc_norm.weight", prefix))?;
         let down = UniversalLinear::load_auto(store, ctx, &format!("{}.input_mix_weight_down", prefix), hc_dim)?;
         let up = UniversalLinear::load_auto(store, ctx, &format!("{}.input_mix_weight_up", prefix), lowrank)?;
         Ok(Self {
             hc_norm,
-            hc_norm_bf16: nm.dtype == DType::BF16,
+            hc_norm_bf16,
             down,
             up,
             use_combine,
@@ -1317,10 +1339,10 @@ impl ZeroRamPleLayer {
 
         let key_proj = UniversalLinear::load_auto(store, ctx, &format!("{}.key_proj", pp), spec.ple_embed_dim)?;
         let value_proj = UniversalLinear::load_auto(store, ctx, &format!("{}.value_proj", pp), spec.ple_embed_dim)?;
-        let (km, kb) = store.load_metal_flex(ctx, &format!("{}.norm_key.weight", pp))?;
-        let (qm, qb) = store.load_metal_flex(ctx, &format!("{}.norm_query.weight", pp))?;
-        let (cm, cb) = store.load_metal_flex(ctx, &format!("{}.norm_conv.weight", pp))?;
-        let (wm, wb) = store.load_metal_flex(ctx, &format!("{}.conv1d.weight", pp))?;
+        let norm_key = store.load_metal_16(ctx, &format!("{}.norm_key.weight", pp))?;
+        let norm_query = store.load_metal_16(ctx, &format!("{}.norm_query.weight", pp))?;
+        let norm_conv = store.load_metal_16(ctx, &format!("{}.norm_conv.weight", pp))?;
+        let conv1d_w = store.load_metal_16(ctx, &format!("{}.conv1d.weight", pp))?;
 
         let conv_k = spec.ple_conv_kernel_size.max(1);
         let conv_dilation = ngram_size;
@@ -1338,10 +1360,10 @@ impl ZeroRamPleLayer {
             token_hist: vec![spec.ple_eos_token_id; ngram_size - 1],
             key_proj,
             value_proj,
-            norm_key: (kb, km.dtype == DType::BF16),
-            norm_query: (qb, qm.dtype == DType::BF16),
-            norm_conv: (cb, cm.dtype == DType::BF16),
-            conv1d_w: (wb, wm.dtype == DType::BF16),
+            norm_key,
+            norm_query,
+            norm_conv,
+            conv1d_w,
             conv_state,
             conv_k,
             conv_dilation,
@@ -2007,8 +2029,8 @@ impl UniversalEngine {
                 )?;
                 (None, Some(mixer))
             } else {
-                let (fnm, fn_buf) = store.load_metal_flex(&ctx, "model.norm.weight")?;
-                (Some((fn_buf, fnm.dtype == DType::BF16)), None)
+                let (fn_buf, fn_bf16) = store.load_metal_16(&ctx, "model.norm.weight")?;
+                (Some((fn_buf, fn_bf16)), None)
             };
 
         // Hardware-relative auto KV-cache planner!
@@ -2078,8 +2100,8 @@ impl UniversalEngine {
                     true,
                 )?)
             } else {
-                let (inm, b) = store.load_metal_flex(&ctx, &format!("{}.input_layernorm.weight", p))?;
-                LayerNormKind::Standard(b, inm.dtype == DType::BF16)
+                let (b, is_bf16) = store.load_metal_16(&ctx, &format!("{}.input_layernorm.weight", p))?;
+                LayerNormKind::Standard(b, is_bf16)
             };
             let post_norm = if store
                 .resolve_name(&format!("{}.mlp_hyper_connection.hc_norm.weight", p))
@@ -2095,8 +2117,8 @@ impl UniversalEngine {
                     true,
                 )?)
             } else {
-                let (pnm, b) = store.load_metal_flex(&ctx, &format!("{}.post_attention_layernorm.weight", p))?;
-                LayerNormKind::Standard(b, pnm.dtype == DType::BF16)
+                let (b, is_bf16) = store.load_metal_16(&ctx, &format!("{}.post_attention_layernorm.weight", p))?;
+                LayerNormKind::Standard(b, is_bf16)
             };
             let ple = if store.resolve_name(&format!("{}.ple.key_proj.weight", p)).is_some() {
                 has_ple = true;
@@ -2110,14 +2132,12 @@ impl UniversalEngine {
                 None
             };
             let pre_ffn_norm = if store.resolve_name(&format!("{}.pre_feedforward_layernorm.weight", p)).is_some() {
-                let (m, b) = store.load_metal_flex(&ctx, &format!("{}.pre_feedforward_layernorm.weight", p))?;
-                Some((b, m.dtype == DType::BF16))
+                Some(store.load_metal_16(&ctx, &format!("{}.pre_feedforward_layernorm.weight", p))?)
             } else {
                 None
             };
             let post_ffn_norm = if store.resolve_name(&format!("{}.post_feedforward_layernorm.weight", p)).is_some() {
-                let (m, b) = store.load_metal_flex(&ctx, &format!("{}.post_feedforward_layernorm.weight", p))?;
-                Some((b, m.dtype == DType::BF16))
+                Some(store.load_metal_16(&ctx, &format!("{}.post_feedforward_layernorm.weight", p))?)
             } else {
                 None
             };
@@ -2128,10 +2148,10 @@ impl UniversalEngine {
                 let in_proj_z = UniversalLinear::load_auto(&store, &ctx, &format!("{}.in_proj_z", lp), spec.hidden_size)?;
                 let in_proj_a = UniversalLinear::load_auto(&store, &ctx, &format!("{}.in_proj_a", lp), spec.hidden_size)?;
                 let in_proj_b = UniversalLinear::load_auto(&store, &ctx, &format!("{}.in_proj_b", lp), spec.hidden_size)?;
-                let (cm, conv1d_w) = store.load_metal_flex(&ctx, &format!("{}.conv1d.weight", lp))?;
-                let (_, a_log) = store.load_metal_flex(&ctx, &format!("{}.A_log", lp))?;
-                let (dm, dt_bias) = store.load_metal_flex(&ctx, &format!("{}.dt_bias", lp))?;
-                let (nm, norm_w) = store.load_metal_flex(&ctx, &format!("{}.norm.weight", lp))?;
+                let (conv1d_w, conv1d_bf16) = store.load_metal_16(&ctx, &format!("{}.conv1d.weight", lp))?;
+                let (_, a_log) = store.load_metal_f32(&ctx, &format!("{}.A_log", lp))?;
+                let (dt_bias, dt_bias_bf16) = store.load_metal_16(&ctx, &format!("{}.dt_bias", lp))?;
+                let (norm_w, norm_bf16) = store.load_metal_16(&ctx, &format!("{}.norm.weight", lp))?;
                 let val_dim = in_proj_z.out_dim;
                 let conv_dim = in_proj_qkv.out_dim;
                 let out_proj = UniversalLinear::load_auto(&store, &ctx, &format!("{}.out_proj", lp), val_dim)?;
@@ -2149,12 +2169,12 @@ impl UniversalEngine {
                     in_proj_a,
                     in_proj_b,
                     conv1d_w,
-                    conv1d_bf16: cm.dtype == DType::BF16,
+                    conv1d_bf16,
                     a_log,
                     dt_bias,
-                    dt_bias_bf16: dm.dtype == DType::BF16,
+                    dt_bias_bf16,
                     norm_w,
-                    norm_bf16: nm.dtype == DType::BF16,
+                    norm_bf16,
                     out_proj,
                     conv_state: ctx.alloc(conv_state_bytes)?,
                     rec_state: ctx.alloc(rec_state_bytes)?,
@@ -2189,14 +2209,12 @@ impl UniversalEngine {
                     None
                 };
                 let q_norm = if store.resolve_name(&format!("{}.self_attn.q_norm.weight", p)).is_some() {
-                    let (m, b) = store.load_metal_flex(&ctx, &format!("{}.self_attn.q_norm.weight", p))?;
-                    Some((b, m.dtype == DType::BF16))
+                    Some(store.load_metal_16(&ctx, &format!("{}.self_attn.q_norm.weight", p))?)
                 } else {
                     None
                 };
                 let k_norm = if store.resolve_name(&format!("{}.self_attn.k_norm.weight", p)).is_some() {
-                    let (m, b) = store.load_metal_flex(&ctx, &format!("{}.self_attn.k_norm.weight", p))?;
-                    Some((b, m.dtype == DType::BF16))
+                    Some(store.load_metal_16(&ctx, &format!("{}.self_attn.k_norm.weight", p))?)
                 } else {
                     None
                 };
@@ -2240,7 +2258,7 @@ impl UniversalEngine {
                 has_moe_layers = true;
                 let router_gate = UniversalLinear::load_auto(&store, &ctx, &rp, spec.hidden_size)?;
                 let corr_bias = if store.resolve_name(&format!("{}.e_score_correction_bias", rp)).is_some() {
-                    Some(store.load_metal_flex(&ctx, &format!("{}.e_score_correction_bias", rp))?.1)
+                    Some(store.load_metal_f32(&ctx, &format!("{}.e_score_correction_bias", rp))?.1)
                 } else {
                     None
                 };

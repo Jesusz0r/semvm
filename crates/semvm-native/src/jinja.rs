@@ -398,7 +398,9 @@ enum Tok {
     Plus,
     Minus,
     Star,
+    StarStar,
     Slash,
+    SlashSlash,
     Percent,
     Eq,
     EqEq,
@@ -485,6 +487,8 @@ fn lex_expr(s: &str) -> Result<Vec<Tok>, String> {
             "!=" => { out.push(Tok::Neq); i += 2; continue; }
             "<=" => { out.push(Tok::Le); i += 2; continue; }
             ">=" => { out.push(Tok::Ge); i += 2; continue; }
+            "//" => { out.push(Tok::SlashSlash); i += 2; continue; }
+            "**" => { out.push(Tok::StarStar); i += 2; continue; }
             _ => {}
         }
         match c {
@@ -535,7 +539,7 @@ enum Expr {
 
 #[derive(Debug, Clone, Copy)]
 enum BinOp {
-    Or, And, Eq, Neq, Lt, Le, Gt, Ge, In, NotIn, Add, Sub, Concat, Mul, Div, Mod,
+    Or, And, Eq, Neq, Lt, Le, Gt, Ge, In, NotIn, Add, Sub, Concat, Mul, Div, FloorDiv, Mod, Pow,
 }
 
 struct ExprParser {
@@ -629,7 +633,13 @@ impl ExprParser {
                     Tok::Ident(name) => name,
                     other => return Err(format!("expected test name after 'is', got {:?}", other)),
                 };
-                let arg = if test == "sameas" {
+                let arg = if matches!(self.peek(), Tok::LParen) {
+                    let (a, _) = self.parse_call_args()?;
+                    a.into_iter().next().map(Box::new)
+                } else if matches!(
+                    test.as_str(),
+                    "sameas" | "divisibleby" | "equalto" | "eq" | "ne" | "lt" | "lessthan" | "gt" | "greaterthan" | "le" | "ge" | "in"
+                ) {
                     Some(Box::new(self.parse_concat()?))
                 } else {
                     None
@@ -685,14 +695,25 @@ impl ExprParser {
     }
 
     fn parse_mul(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_pow()?;
         loop {
             match self.peek() {
-                Tok::Star => { self.next(); let r = self.parse_unary()?; left = Expr::Bin(BinOp::Mul, Box::new(left), Box::new(r)); }
-                Tok::Slash => { self.next(); let r = self.parse_unary()?; left = Expr::Bin(BinOp::Div, Box::new(left), Box::new(r)); }
-                Tok::Percent => { self.next(); let r = self.parse_unary()?; left = Expr::Bin(BinOp::Mod, Box::new(left), Box::new(r)); }
+                Tok::Star => { self.next(); let r = self.parse_pow()?; left = Expr::Bin(BinOp::Mul, Box::new(left), Box::new(r)); }
+                Tok::Slash => { self.next(); let r = self.parse_pow()?; left = Expr::Bin(BinOp::Div, Box::new(left), Box::new(r)); }
+                Tok::SlashSlash => { self.next(); let r = self.parse_pow()?; left = Expr::Bin(BinOp::FloorDiv, Box::new(left), Box::new(r)); }
+                Tok::Percent => { self.next(); let r = self.parse_pow()?; left = Expr::Bin(BinOp::Mod, Box::new(left), Box::new(r)); }
                 _ => break,
             }
+        }
+        Ok(left)
+    }
+
+    fn parse_pow(&mut self) -> Result<Expr, String> {
+        let left = self.parse_unary()?;
+        if matches!(self.peek(), Tok::StarStar) {
+            self.next();
+            let right = self.parse_pow()?;
+            return Ok(Expr::Bin(BinOp::Pow, Box::new(left), Box::new(right)));
         }
         Ok(left)
     }
@@ -749,6 +770,32 @@ impl ExprParser {
         Ok((args, kwargs))
     }
 
+    fn parse_slice_tail(
+        &mut self,
+        start: Option<Box<Expr>>,
+    ) -> Result<(Option<Box<Expr>>, Option<Box<Expr>>, Option<Box<Expr>>), String> {
+        let end = if matches!(self.peek(), Tok::RBrack | Tok::Colon) {
+            None
+        } else {
+            Some(Box::new(self.parse_expr()?))
+        };
+        let step = if matches!(self.peek(), Tok::Colon) {
+            self.next();
+            if matches!(self.peek(), Tok::RBrack) {
+                None
+            } else {
+                Some(Box::new(self.parse_expr()?))
+            }
+        } else {
+            None
+        };
+        if !matches!(self.peek(), Tok::RBrack) {
+            return Err(format!("expected ']' in slice, got {:?}", self.peek()));
+        }
+        self.next();
+        Ok((start, end, step))
+    }
+
     fn parse_postfix(&mut self) -> Result<Expr, String> {
         let mut e = self.parse_primary()?;
         loop {
@@ -763,40 +810,16 @@ impl ExprParser {
                 }
                 Tok::LBrack => {
                     self.next();
-                    let parse_slice_tail = |p: &mut Self, start: Option<Box<Expr>>| -> Result<Expr, String> {
-                        let end = if matches!(p.peek(), Tok::RBrack | Tok::Colon) {
-                            None
-                        } else {
-                            Some(Box::new(p.parse_expr()?))
-                        };
-                        let step = if matches!(p.peek(), Tok::Colon) {
-                            p.next();
-                            if matches!(p.peek(), Tok::RBrack) {
-                                None
-                            } else {
-                                Some(Box::new(p.parse_expr()?))
-                            }
-                        } else {
-                            None
-                        };
-                        if !matches!(p.peek(), Tok::RBrack) {
-                            return Err(format!("expected ']' in slice, got {:?}", p.peek()));
-                        }
-                        p.next();
-                        Ok(Expr::Slice(Box::new(Expr::Lit(Val::None)), start, end, step))
-                    };
                     if matches!(self.peek(), Tok::Colon) {
                         self.next();
-                        if let Expr::Slice(_, s, en, st) = parse_slice_tail(self, None)? {
-                            e = Expr::Slice(Box::new(e), s, en, st);
-                        }
+                        let (s, en, st) = self.parse_slice_tail(None)?;
+                        e = Expr::Slice(Box::new(e), s, en, st);
                     } else {
                         let first = self.parse_expr()?;
                         if matches!(self.peek(), Tok::Colon) {
                             self.next();
-                            if let Expr::Slice(_, s, en, st) = parse_slice_tail(self, Some(Box::new(first)))? {
-                                e = Expr::Slice(Box::new(e), s, en, st);
-                            }
+                            let (s, en, st) = self.parse_slice_tail(Some(Box::new(first)))?;
+                            e = Expr::Slice(Box::new(e), s, en, st);
                         } else {
                             if !matches!(self.peek(), Tok::RBrack) {
                                 return Err(format!("expected ']' in index, got {:?}", self.peek()));
@@ -905,10 +928,15 @@ enum Node {
         vars: Vec<String>,
         iter: Expr,
         body: Vec<Node>,
+        else_body: Vec<Node>,
     },
     SetVar {
         name: String,
         expr: Expr,
+    },
+    SetBlock {
+        name: String,
+        body: Vec<Node>,
     },
     SetAttr {
         target: String,
@@ -920,6 +948,8 @@ enum Node {
         params: Vec<String>,
         body: Vec<Node>,
     },
+    Break,
+    Continue,
 }
 
 fn parse_nodes(chunks: &[Chunk], pos: &mut usize, stop_kws: &[&str]) -> Result<(Vec<Node>, Option<String>), String> {
@@ -982,31 +1012,54 @@ fn parse_nodes(chunks: &[Chunk], pos: &mut usize, stop_kws: &[&str]) -> Result<(
                             .map(|s| s.trim().to_string())
                             .collect();
                         let iter = ExprParser::new(rest[in_idx + 4..].trim())?.parse_expr_full()?;
-                        let (body, stopper) = parse_nodes(chunks, pos, &["endfor"])?;
-                        if stopper.is_none() {
-                            return Err("unclosed '{% for %}' block: missing '{% endfor %}'".into());
+                        let (body, stopper) = parse_nodes(chunks, pos, &["else", "endfor"])?;
+                        let mut else_body = Vec::new();
+                        match stopper {
+                            Some(st) if st.split_whitespace().next() == Some("else") => {
+                                *pos += 1;
+                                let (eb, end_s) = parse_nodes(chunks, pos, &["endfor"])?;
+                                if end_s.is_none() {
+                                    return Err("unclosed '{% for %}' block: missing '{% endfor %}'".into());
+                                }
+                                *pos += 1;
+                                else_body = eb;
+                            }
+                            Some(_) => {
+                                *pos += 1;
+                            }
+                            None => {
+                                return Err("unclosed '{% for %}' block: missing '{% endfor %}'".into());
+                            }
                         }
-                        *pos += 1;
-                        nodes.push(Node::For { vars, iter, body });
+                        nodes.push(Node::For { vars, iter, body, else_body });
                     }
+                    "break" => nodes.push(Node::Break),
+                    "continue" => nodes.push(Node::Continue),
                     "set" => {
                         let rest = stmt[3..].trim();
-                        let eq_idx = rest
-                            .find('=')
-                            .ok_or_else(|| format!("malformed set: '{}'", stmt))?;
-                        let lhs = rest[..eq_idx].trim();
-                        let rhs = ExprParser::new(rest[eq_idx + 1..].trim())?.parse_expr_full()?;
-                        if let Some((obj, attr)) = lhs.split_once('.') {
-                            nodes.push(Node::SetAttr {
-                                target: obj.trim().to_string(),
-                                attr: attr.trim().to_string(),
-                                expr: rhs,
-                            });
+                        if let Some(eq_idx) = rest.find('=') {
+                            let lhs = rest[..eq_idx].trim();
+                            let rhs = ExprParser::new(rest[eq_idx + 1..].trim())?.parse_expr_full()?;
+                            if let Some((obj, attr)) = lhs.split_once('.') {
+                                nodes.push(Node::SetAttr {
+                                    target: obj.trim().to_string(),
+                                    attr: attr.trim().to_string(),
+                                    expr: rhs,
+                                });
+                            } else {
+                                nodes.push(Node::SetVar {
+                                    name: lhs.to_string(),
+                                    expr: rhs,
+                                });
+                            }
                         } else {
-                            nodes.push(Node::SetVar {
-                                name: lhs.to_string(),
-                                expr: rhs,
-                            });
+                            let name = rest.to_string();
+                            let (body, stopper) = parse_nodes(chunks, pos, &["endset"])?;
+                            if stopper.is_none() {
+                                return Err(format!("unclosed '{{% set {} %}}' block: missing '{{% endset %}}'", name));
+                            }
+                            *pos += 1;
+                            nodes.push(Node::SetBlock { name, body });
                         }
                     }
                     "macro" => {
@@ -1035,7 +1088,7 @@ fn parse_nodes(chunks: &[Chunk], pos: &mut usize, stop_kws: &[&str]) -> Result<(
                         *pos += 1;
                         nodes.extend(body);
                     }
-                    "endif" | "endfor" | "else" | "elif" | "endmacro" | "endgeneration" => {
+                    "endif" | "endfor" | "else" | "elif" | "endmacro" | "endgeneration" | "endset" => {
                         return Err(format!("unexpected closing Jinja tag '{{% {} %}}'", kw));
                     }
                     other => {
@@ -1164,9 +1217,22 @@ fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Val, String> {
                     (a, b) => Ok(Val::Float(a.as_f64().unwrap_or(0.0) * b.as_f64().unwrap_or(0.0))),
                 },
                 BinOp::Div => Ok(Val::Float(l.as_f64().unwrap_or(0.0) / r.as_f64().unwrap_or(1.0))),
+                BinOp::FloorDiv => match (l, r) {
+                    (Val::Int(a), Val::Int(b)) if b != 0 => Ok(Val::Int(a.div_euclid(b))),
+                    (a, b) => {
+                        let fb = b.as_f64().unwrap_or(1.0);
+                        Ok(Val::Float(if fb != 0.0 { (a.as_f64().unwrap_or(0.0) / fb).floor() } else { 0.0 }))
+                    }
+                },
                 BinOp::Mod => match (l, r) {
                     (Val::Int(a), Val::Int(b)) if b != 0 => Ok(Val::Int(a % b)),
                     _ => Ok(Val::Int(0)),
+                },
+                BinOp::Pow => match (l, r) {
+                    (Val::Int(a), Val::Int(b)) if b >= 0 && b <= 63 => {
+                        Ok(Val::Int(a.saturating_pow(b as u32)))
+                    }
+                    (a, b) => Ok(Val::Float(a.as_f64().unwrap_or(0.0).powf(b.as_f64().unwrap_or(0.0)))),
                 },
                 BinOp::In | BinOp::NotIn => {
                     let found = match (&l, &r) {
@@ -1183,27 +1249,8 @@ fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Val, String> {
         }
         Expr::IsTest { expr, negated, test, arg } => {
             let v = eval_expr(expr, env)?;
-            let res = match test.as_str() {
-                "defined" => v.is_defined(),
-                "undefined" => !v.is_defined(),
-                "none" => matches!(v, Val::None),
-                "string" => matches!(v, Val::Str(_)),
-                "mapping" => matches!(v, Val::Map(_) | Val::Namespace(_)),
-                "boolean" => matches!(v, Val::Bool(_)),
-                "true" => matches!(v, Val::Bool(true)),
-                "false" => matches!(v, Val::Bool(false)),
-                "number" => matches!(v, Val::Int(_) | Val::Float(_)),
-                "iterable" | "sequence" => matches!(v, Val::List(_) | Val::Map(_) | Val::Str(_)),
-                "sameas" => {
-                    let av = if let Some(a) = arg { eval_expr(a, env)? } else { Val::None };
-                    match (&v, &av) {
-                        (Val::Bool(a), Val::Bool(b)) => a == b,
-                        (Val::None, Val::None) => true,
-                        _ => false,
-                    }
-                }
-                _ => false,
-            };
+            let av = if let Some(a) = arg { Some(eval_expr(a, env)?) } else { None };
+            let res = eval_is_test(&v, test, av.as_ref());
             Ok(Val::Bool(if *negated { !res } else { res }))
         }
         Expr::Attr(obj, attr) => {
@@ -1275,6 +1322,40 @@ fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Val, String> {
                     };
                     return Ok(Val::Int(n));
                 }
+                if fname == "range" {
+                    let (start, stop, step) = match ev_args.len() {
+                        1 => (0i64, ev_args[0].as_f64().unwrap_or(0.0) as i64, 1i64),
+                        2 => (
+                            ev_args[0].as_f64().unwrap_or(0.0) as i64,
+                            ev_args[1].as_f64().unwrap_or(0.0) as i64,
+                            1i64,
+                        ),
+                        3 => (
+                            ev_args[0].as_f64().unwrap_or(0.0) as i64,
+                            ev_args[1].as_f64().unwrap_or(0.0) as i64,
+                            ev_args[2].as_f64().unwrap_or(1.0) as i64,
+                        ),
+                        _ => (0, 0, 1),
+                    };
+                    let mut out = Vec::new();
+                    if step > 0 {
+                        let mut i = start;
+                        while i < stop && out.len() < 100_000 {
+                            out.push(Val::Int(i));
+                            i += step;
+                        }
+                    } else if step < 0 {
+                        let mut i = start;
+                        while i > stop && out.len() < 100_000 {
+                            out.push(Val::Int(i));
+                            i += step;
+                        }
+                    }
+                    return Ok(Val::List(out));
+                }
+                if fname == "dict" {
+                    return Ok(Val::Map(ev_kw));
+                }
                 if let Some(mdef) = env.macros.get(fname).cloned() {
                     env.push_scope();
                     for (idx, pname) in mdef.params.iter().enumerate() {
@@ -1286,7 +1367,7 @@ fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Val, String> {
                         env.set(pname.clone(), v);
                     }
                     let mut out = String::new();
-                    eval_nodes(&mdef.body, env, &mut out)?;
+                    let _ = eval_nodes(&mdef.body, env, &mut out)?;
                     env.pop_scope();
                     return Ok(Val::Str(out));
                 }
@@ -1294,6 +1375,63 @@ fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Val, String> {
             }
             Err("attempted to call non-callable Jinja expression".into())
         }
+    }
+}
+
+fn eval_is_test(v: &Val, test: &str, arg: Option<&Val>) -> bool {
+    match test {
+        "defined" => v.is_defined(),
+        "undefined" => !v.is_defined(),
+        "none" => matches!(v, Val::None),
+        "string" => matches!(v, Val::Str(_)),
+        "mapping" => matches!(v, Val::Map(_) | Val::Namespace(_)),
+        "boolean" => matches!(v, Val::Bool(_)),
+        "true" => matches!(v, Val::Bool(true)),
+        "false" => matches!(v, Val::Bool(false)),
+        "integer" => matches!(v, Val::Int(_)),
+        "float" => matches!(v, Val::Float(_)),
+        "number" => matches!(v, Val::Int(_) | Val::Float(_)),
+        "iterable" | "sequence" => matches!(v, Val::List(_) | Val::Map(_) | Val::Str(_)),
+        "odd" => matches!(v, Val::Int(i) if i.rem_euclid(2) == 1),
+        "even" => matches!(v, Val::Int(i) if i.rem_euclid(2) == 0),
+        "divisibleby" => match (v, arg) {
+            (Val::Int(a), Some(Val::Int(b))) if *b != 0 => a % b == 0,
+            _ => false,
+        },
+        "lower" => matches!(v, Val::Str(s) if !s.is_empty() && s.chars().all(|c| !c.is_uppercase())),
+        "upper" => matches!(v, Val::Str(s) if !s.is_empty() && s.chars().all(|c| !c.is_lowercase())),
+        "escaped" => true,
+        "eq" | "equalto" => arg.map(|a| v.eq_val(a)).unwrap_or(false),
+        "ne" => arg.map(|a| !v.eq_val(a)).unwrap_or(false),
+        "lt" | "lessthan" => match (v.as_f64(), arg.and_then(|a| a.as_f64())) {
+            (Some(a), Some(b)) => a < b,
+            _ => false,
+        },
+        "le" => match (v.as_f64(), arg.and_then(|a| a.as_f64())) {
+            (Some(a), Some(b)) => a <= b,
+            _ => false,
+        },
+        "gt" | "greaterthan" => match (v.as_f64(), arg.and_then(|a| a.as_f64())) {
+            (Some(a), Some(b)) => a > b,
+            _ => false,
+        },
+        "ge" => match (v.as_f64(), arg.and_then(|a| a.as_f64())) {
+            (Some(a), Some(b)) => a >= b,
+            _ => false,
+        },
+        "in" => match (v, arg) {
+            (Val::Str(needle), Some(Val::Str(hay))) => hay.contains(needle.as_str()),
+            (val, Some(Val::List(items))) => items.iter().any(|x| x.eq_val(val)),
+            (Val::Str(k), Some(Val::Map(m))) => m.contains_key(k),
+            (Val::Str(k), Some(Val::Namespace(ns))) => ns.borrow().contains_key(k),
+            _ => false,
+        },
+        "sameas" => match (v, arg) {
+            (Val::Bool(a), Some(Val::Bool(b))) => a == b,
+            (Val::None, Some(Val::None)) | (Val::None, None) => true,
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -1308,9 +1446,38 @@ fn eval_method(obj: Val, method: &str, args: &[Val]) -> Val {
         }
         (Val::Map(m), "keys") => Val::List(m.keys().map(|k| Val::Str(k.clone())).collect()),
         (Val::Map(m), "values") => Val::List(m.values().cloned().collect()),
-        (Val::Str(s), "strip") => Val::Str(s.trim().to_string()),
+        (Val::Str(s), "strip") => {
+            if let Some(chars) = args.first().map(|v| v.to_render_string()) {
+                Val::Str(s.trim_matches(|c| chars.contains(c)).to_string())
+            } else {
+                Val::Str(s.trim().to_string())
+            }
+        }
+        (Val::Str(s), "lstrip") => {
+            if let Some(chars) = args.first().map(|v| v.to_render_string()) {
+                Val::Str(s.trim_start_matches(|c| chars.contains(c)).to_string())
+            } else {
+                Val::Str(s.trim_start().to_string())
+            }
+        }
+        (Val::Str(s), "rstrip") => {
+            if let Some(chars) = args.first().map(|v| v.to_render_string()) {
+                Val::Str(s.trim_end_matches(|c| chars.contains(c)).to_string())
+            } else {
+                Val::Str(s.trim_end().to_string())
+            }
+        }
         (Val::Str(s), "lower") => Val::Str(s.to_lowercase()),
         (Val::Str(s), "upper") => Val::Str(s.to_uppercase()),
+        (Val::Str(s), "capitalize") => {
+            let mut ch = s.chars();
+            let out = match ch.next() {
+                None => String::new(),
+                Some(first) => first.to_uppercase().collect::<String>() + &ch.as_str().to_lowercase(),
+            };
+            Val::Str(out)
+        }
+        (Val::Str(s), "title") => Val::Str(to_title_case(s)),
         (Val::Str(s), "startswith") => {
             let p = args.first().map(|v| v.to_render_string()).unwrap_or_default();
             Val::Bool(s.starts_with(&p))
@@ -1318,6 +1485,22 @@ fn eval_method(obj: Val, method: &str, args: &[Val]) -> Val {
         (Val::Str(s), "endswith") => {
             let p = args.first().map(|v| v.to_render_string()).unwrap_or_default();
             Val::Bool(s.ends_with(&p))
+        }
+        (Val::Str(s), "find") => {
+            let sub = args.first().map(|v| v.to_render_string()).unwrap_or_default();
+            Val::Int(s.find(&sub).map(|idx| s[..idx].chars().count() as i64).unwrap_or(-1))
+        }
+        (Val::Str(s), "count") => {
+            let sub = args.first().map(|v| v.to_render_string()).unwrap_or_default();
+            Val::Int(if sub.is_empty() { (s.chars().count() + 1) as i64 } else { s.matches(&sub).count() as i64 })
+        }
+        (Val::Str(s), "join") => {
+            if let Some(Val::List(items)) = args.first() {
+                let parts: Vec<String> = items.iter().map(|v| v.to_render_string()).collect();
+                Val::Str(parts.join(s))
+            } else {
+                Val::Str(String::new())
+            }
         }
         (Val::Str(s), "replace") => {
             let a = args.first().map(|v| v.to_render_string()).unwrap_or_default();
@@ -1333,6 +1516,25 @@ fn eval_method(obj: Val, method: &str, args: &[Val]) -> Val {
         }
         _ => Val::Undefined,
     }
+}
+
+fn to_title_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut cap_next = true;
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            if cap_next {
+                for u in c.to_uppercase() { out.push(u); }
+                cap_next = false;
+            } else {
+                for l in c.to_lowercase() { out.push(l); }
+            }
+        } else {
+            out.push(c);
+            cap_next = true;
+        }
+    }
+    out
 }
 
 fn format_utc_strftime(fmt: &str) -> String {
@@ -1411,7 +1613,7 @@ fn apply_filter(v: Val, name: &str, args: &[Val], kwargs: &OrderedMap<Val>) -> R
         "trim" => Ok(Val::Str(v.to_render_string().trim().to_string())),
         "lower" => Ok(Val::Str(v.to_render_string().to_lowercase())),
         "upper" => Ok(Val::Str(v.to_render_string().to_uppercase())),
-        "length" => {
+        "length" | "count" => {
             let n = match &v {
                 Val::List(a) => a.len() as i64,
                 Val::Map(m) => m.len() as i64,
@@ -1419,6 +1621,142 @@ fn apply_filter(v: Val, name: &str, args: &[Val], kwargs: &OrderedMap<Val>) -> R
                 _ => 0,
             };
             Ok(Val::Int(n))
+        }
+        "abs" => Ok(match v {
+            Val::Int(i) => Val::Int(i.abs()),
+            Val::Float(f) => Val::Float(f.abs()),
+            other => other,
+        }),
+        "capitalize" => {
+            let s = v.to_render_string();
+            let mut ch = s.chars();
+            let out = match ch.next() {
+                None => String::new(),
+                Some(first) => first.to_uppercase().collect::<String>() + &ch.as_str().to_lowercase(),
+            };
+            Ok(Val::Str(out))
+        }
+        "title" => Ok(Val::Str(to_title_case(&v.to_render_string()))),
+        "indent" => {
+            let width = args.first().and_then(|x| x.as_f64()).map(|f| f.max(0.0) as usize).unwrap_or(4);
+            let first = args.get(1).or_else(|| kwargs.get("first")).map(|x| x.is_truthy()).unwrap_or(false);
+            let pad = " ".repeat(width);
+            let s = v.to_render_string();
+            let out: Vec<String> = s
+                .split('\n')
+                .enumerate()
+                .map(|(i, line)| {
+                    if (i == 0 && !first) || line.is_empty() {
+                        line.to_string()
+                    } else {
+                        format!("{}{}", pad, line)
+                    }
+                })
+                .collect();
+            Ok(Val::Str(out.join("\n")))
+        }
+        "truncate" => {
+            let max_len = args.first().and_then(|x| x.as_f64()).map(|f| f.max(0.0) as usize).unwrap_or(255);
+            let end = kwargs.get("end").map(|x| x.to_render_string()).unwrap_or_else(|| "...".into());
+            let s = v.to_render_string();
+            let chars: Vec<char> = s.chars().collect();
+            if chars.len() <= max_len {
+                Ok(Val::Str(s))
+            } else {
+                let keep = max_len.saturating_sub(end.chars().count());
+                let mut out: String = chars[..keep].iter().collect();
+                out.push_str(&end);
+                Ok(Val::Str(out))
+            }
+        }
+        "selectattr" | "rejectattr" => {
+            let invert = name == "rejectattr";
+            let attr = args.first().map(|x| x.to_render_string()).unwrap_or_default();
+            let test = args.get(1).map(|x| x.to_render_string());
+            let targ = args.get(2);
+            if let Val::List(items) = v {
+                let mut out = Vec::new();
+                for it in items {
+                    let av = it.get_attr(&attr);
+                    let m = if let Some(ref t) = test {
+                        eval_is_test(&av, t, targ)
+                    } else {
+                        av.is_truthy()
+                    };
+                    if m ^ invert {
+                        out.push(it);
+                    }
+                }
+                Ok(Val::List(out))
+            } else {
+                Ok(Val::List(Vec::new()))
+            }
+        }
+        "select" | "reject" => {
+            let invert = name == "reject";
+            let test = args.first().map(|x| x.to_render_string());
+            let targ = args.get(1);
+            if let Val::List(items) = v {
+                let mut out = Vec::new();
+                for it in items {
+                    let m = if let Some(ref t) = test {
+                        eval_is_test(&it, t, targ)
+                    } else {
+                        it.is_truthy()
+                    };
+                    if m ^ invert {
+                        out.push(it);
+                    }
+                }
+                Ok(Val::List(out))
+            } else {
+                Ok(Val::List(Vec::new()))
+            }
+        }
+        "map" => {
+            if let Val::List(items) = v {
+                if let Some(attr) = kwargs.get("attribute") {
+                    let k = attr.to_render_string();
+                    let def = kwargs.get("default").cloned();
+                    let mut out = Vec::with_capacity(items.len());
+                    for it in items {
+                        let av = it.get_attr(&k);
+                        out.push(if av.is_defined() { av } else { def.clone().unwrap_or(Val::Undefined) });
+                    }
+                    Ok(Val::List(out))
+                } else if let Some(fname) = args.first() {
+                    let fn_s = fname.to_render_string();
+                    let fargs = if args.len() > 1 { &args[1..] } else { &[] };
+                    let mut out = Vec::with_capacity(items.len());
+                    for it in items {
+                        out.push(apply_filter(it, &fn_s, fargs, kwargs)?);
+                    }
+                    Ok(Val::List(out))
+                } else {
+                    Ok(Val::List(items))
+                }
+            } else {
+                Ok(Val::List(Vec::new()))
+            }
+        }
+        "dictsort" => {
+            if let Val::Map(m) = v {
+                let mut pairs: Vec<(String, Val)> = m.iter().map(|(k, vv)| (k.clone(), vv.clone())).collect();
+                let cs = kwargs.get("case_sensitive").map(|x| x.is_truthy()).unwrap_or(false);
+                pairs.sort_by(|a, b| if cs { a.0.cmp(&b.0) } else { a.0.to_lowercase().cmp(&b.0.to_lowercase()) });
+                Ok(Val::List(pairs.into_iter().map(|(k, vv)| Val::List(vec![Val::Str(k), vv])).collect()))
+            } else {
+                Ok(Val::List(Vec::new()))
+            }
+        }
+        "e" | "escape" => {
+            let s = v.to_render_string()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&#39;");
+            Ok(Val::Str(s))
         }
         "replace" => {
             let a = args.first().map(|x| x.to_render_string()).unwrap_or_default();
@@ -1518,7 +1856,14 @@ fn apply_filter(v: Val, name: &str, args: &[Val], kwargs: &OrderedMap<Val>) -> R
     }
 }
 
-fn eval_nodes(nodes: &[Node], env: &mut Env, out: &mut String) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopFlow {
+    Normal,
+    Break,
+    Continue,
+}
+
+fn eval_nodes(nodes: &[Node], env: &mut Env, out: &mut String) -> Result<LoopFlow, String> {
     for node in nodes {
         match node {
             Node::Text(s) => out.push_str(s),
@@ -1526,33 +1871,51 @@ fn eval_nodes(nodes: &[Node], env: &mut Env, out: &mut String) -> Result<(), Str
                 let v = eval_expr(e, env)?;
                 out.push_str(&v.to_render_string());
             }
+            Node::Break => return Ok(LoopFlow::Break),
+            Node::Continue => return Ok(LoopFlow::Continue),
             Node::If { branches, else_body } => {
                 let mut matched = false;
                 for (cond, body) in branches {
                     if eval_expr(cond, env)?.is_truthy() {
-                        eval_nodes(body, env, out)?;
+                        let flow = eval_nodes(body, env, out)?;
+                        if flow != LoopFlow::Normal {
+                            return Ok(flow);
+                        }
                         matched = true;
                         break;
                     }
                 }
                 if !matched {
-                    eval_nodes(else_body, env, out)?;
+                    let flow = eval_nodes(else_body, env, out)?;
+                    if flow != LoopFlow::Normal {
+                        return Ok(flow);
+                    }
                 }
             }
-            Node::For { vars, iter, body } => {
+            Node::For { vars, iter, body, else_body } => {
                 let seq = eval_expr(iter, env)?;
                 let items: Vec<Val> = match seq {
                     Val::List(a) => a,
                     Val::Map(m) => m.keys().map(|k| Val::Str(k.clone())).collect(),
+                    Val::Str(s) => s.chars().map(|c| Val::Str(c.to_string())).collect(),
                     _ => Vec::new(),
                 };
                 let len = items.len();
+                if len == 0 {
+                    let flow = eval_nodes(else_body, env, out)?;
+                    if flow != LoopFlow::Normal {
+                        return Ok(flow);
+                    }
+                    continue;
+                }
                 for idx in 0..len {
                     let item = items[idx].clone();
                     env.push_scope();
                     let mut lp = OrderedMap::new();
                     lp.insert("index0".into(), Val::Int(idx as i64));
                     lp.insert("index".into(), Val::Int((idx + 1) as i64));
+                    lp.insert("revindex0".into(), Val::Int((len - 1 - idx) as i64));
+                    lp.insert("revindex".into(), Val::Int((len - idx) as i64));
                     lp.insert("first".into(), Val::Bool(idx == 0));
                     lp.insert("last".into(), Val::Bool(idx + 1 == len));
                     lp.insert("length".into(), Val::Int(len as i64));
@@ -1572,13 +1935,22 @@ fn eval_nodes(nodes: &[Node], env: &mut Env, out: &mut String) -> Result<(), Str
                             env.set(vn.clone(), tuple.get(vi).cloned().unwrap_or(Val::Undefined));
                         }
                     }
-                    eval_nodes(body, env, out)?;
+                    let flow = eval_nodes(body, env, out)?;
                     env.pop_scope();
+                    match flow {
+                        LoopFlow::Normal | LoopFlow::Continue => {}
+                        LoopFlow::Break => break,
+                    }
                 }
             }
             Node::SetVar { name, expr } => {
                 let v = eval_expr(expr, env)?;
                 env.set(name.clone(), v);
+            }
+            Node::SetBlock { name, body } => {
+                let mut buf = String::new();
+                let _ = eval_nodes(body, env, &mut buf)?;
+                env.set(name.clone(), Val::Str(buf));
             }
             Node::SetAttr { target, attr, expr } => {
                 let v = eval_expr(expr, env)?;
@@ -1597,7 +1969,7 @@ fn eval_nodes(nodes: &[Node], env: &mut Env, out: &mut String) -> Result<(), Str
             }
         }
     }
-    Ok(())
+    Ok(LoopFlow::Normal)
 }
 
 /// Compiled Jinja2 chat template ready for zero-overhead rendering!
@@ -1644,7 +2016,7 @@ impl JinjaTemplate {
         );
         let mut env = Env::new(globals);
         let mut out = String::new();
-        eval_nodes(&self.ast, &mut env, &mut out)?;
+        let _ = eval_nodes(&self.ast, &mut env, &mut out)?;
         Ok(out)
     }
 }

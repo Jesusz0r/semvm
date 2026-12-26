@@ -8,6 +8,7 @@ use std::io::Write;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
+use crate::compiler::{bf16_to_f32, f16_to_f32, f32_to_f16};
 use crate::json::Json;
 use crate::metal::{MetalBuf, MetalCtx};
 
@@ -450,6 +451,108 @@ impl SafetensorsStore {
             .resolve_name(name)
             .ok_or_else(|| format!("tensor '{}' (or language_model.{}) not found", name, name))?;
         self.load_metal(ctx, &key)
+    }
+
+    /// Load a tensor strictly as FP32 `MetalBuf`, converting `F16`/`BF16` -> `F32` cleanly!
+    /// Prevents silent dtype misinterpretation (e.g. BF16 `A_log` or `e_score_correction_bias` read as F32).
+    pub fn load_metal_f32(&self, ctx: &MetalCtx, name: &str) -> Result<(TensorMeta, MetalBuf), String> {
+        let key = self
+            .resolve_name(name)
+            .ok_or_else(|| format!("tensor '{}' (or language_model.{}) not found", name, name))?;
+        let meta = self
+            .meta(&key)
+            .ok_or_else(|| format!("tensor '{}' metadata missing", key))?
+            .clone();
+        match meta.dtype {
+            DType::F32 => self.load_metal(ctx, &key),
+            DType::F16 | DType::BF16 => {
+                let nbytes = meta.nbytes();
+                let mut raw = vec![0u8; nbytes];
+                self.read_tensor_range(&key, 0, &mut raw)?;
+                let mut f32s = Vec::with_capacity(nbytes / 2);
+                if meta.dtype == DType::BF16 {
+                    for ch in raw.chunks_exact(2) {
+                        f32s.push(bf16_to_f32(u16::from_le_bytes([ch[0], ch[1]])));
+                    }
+                } else {
+                    for ch in raw.chunks_exact(2) {
+                        f32s.push(f16_to_f32(u16::from_le_bytes([ch[0], ch[1]])));
+                    }
+                }
+                let buf = ctx.alloc_from_slice(&f32s)?;
+                Ok((meta, buf))
+            }
+            other => Err(format!("tensor '{}' has unsupported dtype {:?} for F32 load", key, other)),
+        }
+    }
+
+    /// Load a 16-bit tensor (`F16` or `BF16`, converting `F32` -> `F16` if needed), returning `(MetalBuf, is_bf16)`.
+    pub fn load_metal_16(&self, ctx: &MetalCtx, name: &str) -> Result<(MetalBuf, bool), String> {
+        let key = self
+            .resolve_name(name)
+            .ok_or_else(|| format!("tensor '{}' (or language_model.{}) not found", name, name))?;
+        let meta = self
+            .meta(&key)
+            .ok_or_else(|| format!("tensor '{}' metadata missing", key))?
+            .clone();
+        match meta.dtype {
+            DType::F16 => Ok((self.load_metal(ctx, &key)?.1, false)),
+            DType::BF16 => Ok((self.load_metal(ctx, &key)?.1, true)),
+            DType::F32 => {
+                let nbytes = meta.nbytes();
+                let mut raw = vec![0u8; nbytes];
+                self.read_tensor_range(&key, 0, &mut raw)?;
+                let mut f16s = Vec::with_capacity(nbytes / 4);
+                for ch in raw.chunks_exact(4) {
+                    f16s.push(f32_to_f16(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]])));
+                }
+                Ok((ctx.alloc_from_slice(&f16s)?, false))
+            }
+            other => Err(format!("tensor '{}' has unsupported dtype {:?} for 16-bit load", key, other)),
+        }
+    }
+
+    /// Load a 16-bit tensor converted to match `want_bf16` (`F16` if false, `BF16` if true).
+    pub fn load_metal_16_matching(
+        &self,
+        ctx: &MetalCtx,
+        name: &str,
+        want_bf16: bool,
+    ) -> Result<MetalBuf, String> {
+        let key = self
+            .resolve_name(name)
+            .ok_or_else(|| format!("tensor '{}' (or language_model.{}) not found", name, name))?;
+        let meta = self
+            .meta(&key)
+            .ok_or_else(|| format!("tensor '{}' metadata missing", key))?
+            .clone();
+        if (want_bf16 && meta.dtype == DType::BF16) || (!want_bf16 && meta.dtype == DType::F16) {
+            return Ok(self.load_metal(ctx, &key)?.1);
+        }
+        let nbytes = meta.nbytes();
+        let mut raw = vec![0u8; nbytes];
+        self.read_tensor_range(&key, 0, &mut raw)?;
+        let f32s: Vec<f32> = match meta.dtype {
+            DType::F32 => raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+            DType::F16 => raw
+                .chunks_exact(2)
+                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect(),
+            DType::BF16 => raw
+                .chunks_exact(2)
+                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect(),
+            other => return Err(format!("tensor '{}' has unsupported dtype {:?} for bias", key, other)),
+        };
+        let out: Vec<u16> = if want_bf16 {
+            f32s.iter().map(|&v| ((v.to_bits() + 0x7FFF + ((v.to_bits() >> 16) & 1)) >> 16) as u16).collect()
+        } else {
+            f32s.iter().map(|&v| f32_to_f16(v)).collect()
+        };
+        ctx.alloc_from_slice(&out)
     }
 
     pub fn tensor_count(&self) -> usize {

@@ -272,6 +272,36 @@ impl BpeTokenizer {
         let json = Json::parse(&txt)?;
         let mut tok = Self::from_json(&json)?;
 
+        let mut add_eos_json = |eos_val: &Json, set_primary: bool| {
+            match eos_val {
+                Json::Int(n) if *n >= 0 => {
+                    let id = *n as u32;
+                    tok.eos_ids.insert(id);
+                    if set_primary {
+                        tok.eos_id = id;
+                    }
+                }
+                Json::Num(n) if *n >= 0.0 => {
+                    let id = *n as u32;
+                    tok.eos_ids.insert(id);
+                    if set_primary {
+                        tok.eos_id = id;
+                    }
+                }
+                Json::Arr(arr) => {
+                    for (idx, item) in arr.iter().enumerate() {
+                        if let Some(id) = item.as_usize() {
+                            tok.eos_ids.insert(id as u32);
+                            if set_primary && idx == 0 {
+                                tok.eos_id = id as u32;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+
         // Enrich `bos_id`, `eos_ids`, `chat_style`, and Jinja2 `chat_template`!
         if let Ok(cfg_txt) = std::fs::read_to_string(model_dir.join("config.json")) {
             if let Ok(cfg) = Json::parse(&cfg_txt) {
@@ -286,30 +316,14 @@ impl BpeTokenizer {
                         tok.bos_str = p.clone();
                     }
                 }
-                if let Some(eos_val) = tc.get("eos_token_id").or_else(|| cfg.get("eos_token_id")) {
-                    match eos_val {
-                        Json::Int(n) if *n >= 0 => {
-                            let id = *n as u32;
-                            tok.eos_ids.insert(id);
-                            tok.eos_id = id;
-                        }
-                        Json::Num(n) if *n >= 0.0 => {
-                            let id = *n as u32;
-                            tok.eos_ids.insert(id);
-                            tok.eos_id = id;
-                        }
-                        Json::Arr(arr) => {
-                            for (idx, item) in arr.iter().enumerate() {
-                                if let Some(id) = item.as_usize() {
-                                    tok.eos_ids.insert(id as u32);
-                                    if idx == 0 {
-                                        tok.eos_id = id as u32;
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                // Union EOS IDs from BOTH `text_config` and top-level `config.json` (VLMs put `<|im_end|>` at root and `<|endoftext|>` in `text_config`).
+                let mut primary_set = false;
+                if let Some(eos_val) = cfg.get("eos_token_id") {
+                    add_eos_json(eos_val, true);
+                    primary_set = true;
+                }
+                if let Some(eos_val) = tc.get("eos_token_id") {
+                    add_eos_json(eos_val, !primary_set);
                 }
                 let mtype = cfg
                     .get("model_type")
@@ -326,6 +340,14 @@ impl BpeTokenizer {
                 }
             }
         }
+        // Also union `generation_config.json` EOS IDs (HuggingFace chat turn terminators).
+        if let Ok(gen_txt) = std::fs::read_to_string(model_dir.join("generation_config.json")) {
+            if let Ok(gen_cfg) = Json::parse(&gen_txt) {
+                if let Some(eos_val) = gen_cfg.get("eos_token_id") {
+                    add_eos_json(eos_val, false);
+                }
+            }
+        }
         // Load exact Jinja2 chat_template from `chat_template.jinja` or `tokenizer_config.json`!
         let mut tmpl_src: Option<String> = None;
         if let Ok(s) = std::fs::read_to_string(model_dir.join("chat_template.jinja")) {
@@ -333,16 +355,21 @@ impl BpeTokenizer {
                 tmpl_src = Some(s);
             }
         }
+        let extract_tok_str = |v: &Json| -> Option<String> {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v.get("content").and_then(|c| c.as_str()).map(|s| s.to_string()))
+        };
         if let Ok(tc_txt) = std::fs::read_to_string(model_dir.join("tokenizer_config.json")) {
             if let Ok(tc_j) = Json::parse(&tc_txt) {
-                if let Some(eos_s) = tc_j.get("eos_token").and_then(|x| x.as_str()) {
-                    tok.eos_str = eos_s.to_string();
-                    if let Some(&id) = tok.vocab.get(eos_s) {
+                if let Some(eos_s) = tc_j.get("eos_token").and_then(extract_tok_str) {
+                    tok.eos_str = eos_s.clone();
+                    if let Some(&id) = tok.vocab.get(&eos_s) {
                         tok.eos_ids.insert(id);
                     }
                 }
-                if let Some(bos_s) = tc_j.get("bos_token").and_then(|x| x.as_str()) {
-                    tok.bos_str = bos_s.to_string();
+                if let Some(bos_s) = tc_j.get("bos_token").and_then(extract_tok_str) {
+                    tok.bos_str = bos_s;
                 }
                 if tmpl_src.is_none() {
                     if let Some(ct) = tc_j.get("chat_template").and_then(|x| x.as_str()) {

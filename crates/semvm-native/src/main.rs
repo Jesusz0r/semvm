@@ -2009,4 +2009,133 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn typed_safetensors_loaders_prevent_silent_bf16_f32_corruption() {
+        use crate::compiler::f32_to_f16;
+        use crate::metal::MetalCtx;
+        use crate::safetensors::{write_safetensors, DType, SafetensorsStore};
+        let f32_to_bf16 = |v: f32| -> u16 {
+            let b = v.to_bits();
+            ((b.wrapping_add(0x7FFF + ((b >> 16) & 1))) >> 16) as u16
+        };
+
+        let Ok(ctx) = MetalCtx::new() else {
+            return;
+        };
+        let tmp = std::env::temp_dir().join("semvm_test_typed_loaders");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let vals: [f32; 8] = [-4.6875, -2.5, -1.0, 0.0, 0.5, 1.25, 3.5, 5.5];
+        let bf16_bytes: Vec<u8> = vals.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect();
+        let f16_bytes: Vec<u8> = vals.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect();
+        let f32_bytes: Vec<u8> = vals.iter().flat_map(|&v| v.to_le_bytes()).collect();
+
+        write_safetensors(
+            &tmp.join("model.safetensors"),
+            &[
+                ("language_model.model.layers.0.linear_attn.A_log", DType::BF16, &[8], &bf16_bytes),
+                ("model.layers.0.f16_vec", DType::F16, &[8], &f16_bytes),
+                ("model.layers.0.f32_vec", DType::F32, &[8], &f32_bytes),
+            ],
+        )
+        .unwrap();
+
+        let store = SafetensorsStore::open_dir(&tmp).unwrap();
+
+        // BF16 -> strict F32 (must be 32 bytes = 8 floats, not 16 raw BF16 bytes!)
+        let (_, buf_bf16_as_f32) = store.load_metal_f32(&ctx, "model.layers.0.linear_attn.A_log").unwrap();
+        assert_eq!(buf_bf16_as_f32.len(), 32);
+        let got_bf16 = buf_bf16_as_f32.as_slice::<f32>(8);
+        for (g, e) in got_bf16.iter().zip(vals.iter()) {
+            assert!((g - e).abs() < 1e-2, "BF16->F32 mismatch: got {} vs {}", g, e);
+        }
+
+        // F16 -> strict F32
+        let (_, buf_f16_as_f32) = store.load_metal_f32(&ctx, "model.layers.0.f16_vec").unwrap();
+        assert_eq!(buf_f16_as_f32.len(), 32);
+        let got_f16 = buf_f16_as_f32.as_slice::<f32>(8);
+        for (g, e) in got_f16.iter().zip(vals.iter()) {
+            assert!((g - e).abs() < 1e-2, "F16->F32 mismatch: got {} vs {}", g, e);
+        }
+
+        // F32 -> 16-bit (F16) via load_metal_16
+        let (buf_f32_as_16, is_bf16) = store.load_metal_16(&ctx, "model.layers.0.f32_vec").unwrap();
+        assert!(!is_bf16);
+        assert_eq!(buf_f32_as_16.len(), 16);
+
+        // Matching target BF16 from F16 source via load_metal_16_matching
+        let buf_matched = store.load_metal_16_matching(&ctx, "model.layers.0.f16_vec", true).unwrap();
+        assert_eq!(buf_matched.len(), 16);
+        let raw_bf16 = buf_matched.as_slice::<u16>(8);
+        for (&bits, &e) in raw_bf16.iter().zip(vals.iter()) {
+            let decoded = f32::from_bits((bits as u32) << 16);
+            assert!((decoded - e).abs() < 5e-2, "F16->BF16 match mismatch: got {} vs {}", decoded, e);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tokenizer_unions_eos_ids_across_root_text_and_generation_configs() {
+        use crate::tokenizer::BpeTokenizer;
+
+        let tmp = std::env::temp_dir().join("semvm_test_eos_union");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        std::fs::write(
+            tmp.join("tokenizer.json"),
+            r#"{"model":{"vocab":{"a":0,"<|endoftext|>":10,"<|im_end|>":11,"<|stop|>":12},"merges":[]},"added_tokens":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("config.json"),
+            r#"{"model_type":"qwen3_5","eos_token_id":11,"text_config":{"eos_token_id":10}}"#,
+        )
+        .unwrap();
+        std::fs::write(tmp.join("generation_config.json"), r#"{"eos_token_id":[11,12]}"#).unwrap();
+        std::fs::write(
+            tmp.join("tokenizer_config.json"),
+            r#"{"eos_token":{"content":"<|im_end|>"}}"#,
+        )
+        .unwrap();
+
+        let tok = BpeTokenizer::from_dir(&tmp).unwrap();
+        assert!(tok.is_eos(10), "must include text_config.eos_token_id");
+        assert!(tok.is_eos(11), "must include root config.json eos_token_id");
+        assert!(tok.is_eos(12), "must include generation_config.json eos_token_id");
+        assert_eq!(tok.eos_str, "<|im_end|>");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn jinja_full_spec_features_work() {
+        use crate::jinja::JinjaTemplate;
+        use crate::json::Json;
+
+        let src = concat!(
+            "{%- set greeting %}hi {{ 7 // 2 }}-{{ 2 ** 3 }}{% endset -%}",
+            "{{ greeting }}|",
+            "{%- for n in range(1, 7) -%}",
+            "{%- if n is even %}{% continue %}{% endif -%}",
+            "{%- if n is divisibleby(5) %}{% break %}{% endif -%}",
+            "{{ n }}({{ loop.revindex }}),",
+            "{%- endfor -%}|",
+            "{%- for x in [] %}bad{% else %}empty{% endfor -%}|",
+            "{{ ', '.join(messages | selectattr('role', 'equalto', 'user') | map(attribute='content')) }}|",
+            "{{ '  hello world  '.strip().title() }}|",
+            "{{ dict(a=1, b=2) | dictsort | length }}"
+        );
+        let t = JinjaTemplate::parse(src).unwrap();
+        let msgs = vec![
+            Json::parse(r#"{"role":"system","content":"sys"}"#).unwrap(),
+            Json::parse(r#"{"role":"user","content":"one"}"#).unwrap(),
+            Json::parse(r#"{"role":"user","content":"two"}"#).unwrap(),
+        ];
+        let out = t.render_chat(&msgs, None, "", "", true, false).unwrap();
+        assert_eq!(out, "hi 3-8|1(6),3(4),|empty|one, two|Hello World|2");
+    }
 }
