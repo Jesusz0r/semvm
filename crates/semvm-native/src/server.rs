@@ -404,18 +404,180 @@ pub(crate) fn validate_tool_call_args(
 }
 
 pub(crate) fn extract_tool_call_json(raw: &str) -> Option<(String, String)> {
-    let inner = if let Some(s) = raw.find("<tool_call>") {
-        let rest = &raw[s + 11..];
-        let end = rest.find("</tool_call>").unwrap_or(rest.len());
-        rest[..end].trim()
-    } else {
-        raw.trim()
-    };
-    let parsed = Json::parse(inner).ok()?;
-    let name = parsed.get("name")?.as_str()?.to_string();
-    let args_val = parsed.get("arguments")?;
-    let args_str = crate::jinja::Val::from_json(args_val).to_json_string();
-    Some((name, args_str))
+    let (_, calls) = extract_all_tool_calls(raw, None);
+    calls.into_iter().next()
+}
+
+fn find_param_schema_type<'a>(tools: Option<&'a [Json]>, fn_name: &str, param_name: &str) -> Option<&'a str> {
+    let tools = tools?;
+    for item in tools {
+        let f = item.get("function").unwrap_or(item);
+        if f.get("name").and_then(|x| x.as_str()) == Some(fn_name) {
+            return f
+                .get("parameters")
+                .and_then(|p| p.get("properties"))
+                .and_then(|props| props.get(param_name))
+                .and_then(|p| p.get("type"))
+                .and_then(|t| t.as_str());
+        }
+    }
+    None
+}
+
+fn coerce_xml_param_to_json(raw_val: &str, schema_ty: Option<&str>) -> String {
+    let trimmed = raw_val.trim();
+    match schema_ty {
+        Some("integer") => {
+            if trimmed.parse::<i64>().is_ok() {
+                return trimmed.to_string();
+            }
+        }
+        Some("number") => {
+            if trimmed.parse::<f64>().is_ok() {
+                return trimmed.to_string();
+            }
+        }
+        Some("boolean") => {
+            if trimmed == "true" || trimmed == "false" {
+                return trimmed.to_string();
+            }
+        }
+        Some("array") | Some("object") => {
+            if Json::parse(trimmed).is_ok() {
+                return trimmed.to_string();
+            }
+        }
+        _ => {}
+    }
+    format!("\"{}\"", json_escape(raw_val))
+}
+
+fn parse_single_tool_call_block(inner: &str, tools: Option<&[Json]>) -> Option<(String, String)> {
+    let trimmed = inner.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(parsed) = Json::parse(trimmed) {
+            let name = parsed.get("name")?.as_str()?.to_string();
+            let args_val = parsed.get("arguments")?;
+            let args_str = match args_val {
+                Json::Str(s) => s.clone(),
+                other => crate::jinja::Val::from_json(other).to_json_string(),
+            };
+            return Some((name, args_str));
+        }
+    }
+    // Qwen3.5 / Qwen4 / Ornith XML format:
+    // <function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>
+    if let Some(fpos) = trimmed.find("<function=") {
+        let after_fn = &trimmed[fpos + 10..];
+        let gt = after_fn.find('>')?;
+        let fn_name = after_fn[..gt].trim().to_string();
+        if fn_name.is_empty() {
+            return None;
+        }
+        let body_end = after_fn.find("</function>").unwrap_or(after_fn.len());
+        let mut rest = &after_fn[gt + 1..body_end];
+        let mut pairs: Vec<String> = Vec::new();
+        while let Some(ppos) = rest.find("<parameter=") {
+            let after_p = &rest[ppos + 11..];
+            let Some(pgt) = after_p.find('>') else { break; };
+            let pname = after_p[..pgt].trim();
+            let val_start = &after_p[pgt + 1..];
+            let (raw_val, next_rest) = if let Some(pend) = val_start.find("</parameter>") {
+                (&val_start[..pend], &val_start[pend + 12..])
+            } else {
+                (val_start, "")
+            };
+            let clean_val = raw_val
+                .strip_prefix('\n')
+                .unwrap_or(raw_val)
+                .strip_suffix('\n')
+                .unwrap_or_else(|| raw_val.strip_prefix('\n').unwrap_or(raw_val));
+            let ty = find_param_schema_type(tools, &fn_name, pname);
+            let jv = coerce_xml_param_to_json(clean_val, ty);
+            pairs.push(format!("\"{}\":{}", json_escape(pname), jv));
+            rest = next_rest;
+        }
+        return Some((fn_name, format!("{{{}}}", pairs.join(","))));
+    }
+    None
+}
+
+/// Extract clean assistant text and all `<tool_call>...</tool_call>` blocks (both XML & JSON formats).
+pub(crate) fn extract_all_tool_calls(
+    raw: &str,
+    tools: Option<&[Json]>,
+) -> (String, Vec<(String, String)>) {
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    let mut rest = raw;
+    while let Some(s) = rest.find("<tool_call>") {
+        text.push_str(&rest[..s]);
+        let after = &rest[s + 11..];
+        let (inner, next) = if let Some(e) = after.find("</tool_call>") {
+            (&after[..e], &after[e + 12..])
+        } else {
+            (after, "")
+        };
+        if let Some(call) = parse_single_tool_call_block(inner, tools) {
+            calls.push(call);
+        }
+        rest = next;
+    }
+    text.push_str(rest);
+    if calls.is_empty() && raw.trim().starts_with('{') {
+        if let Some(call) = parse_single_tool_call_block(raw, tools) {
+            return (String::new(), vec![call]);
+        }
+    }
+    (text.trim().to_string(), calls)
+}
+
+/// Normalize OpenAI messages for Jinja templates:
+/// - converts `role: "developer"` -> `"system"`
+/// - parses JSON-string `tool_calls[*].function.arguments` into `Json::Obj` (required by Qwen4/Qwen3.5 templates!)
+pub(crate) fn normalize_messages_for_template(messages: &[Json]) -> Vec<Json> {
+    messages
+        .iter()
+        .map(|msg| {
+            let Json::Obj(map) = msg else {
+                return msg.clone();
+            };
+            let mut out = map.clone();
+            if let Some(Json::Str(role)) = out.get("role") {
+                if role == "developer" {
+                    out.insert("role".into(), Json::Str("system".into()));
+                }
+            }
+            if let Some(Json::Arr(tcs)) = out.get("tool_calls") {
+                let norm_tcs: Vec<Json> = tcs
+                    .iter()
+                    .map(|tc| {
+                        let Json::Obj(tmap) = tc else {
+                            return tc.clone();
+                        };
+                        let mut nt = tmap.clone();
+                        if let Some(Json::Obj(fmap)) = nt.get("function") {
+                            let mut nf = fmap.clone();
+                            if let Some(Json::Str(arg_s)) = nf.get("arguments") {
+                                let trimmed = arg_s.trim();
+                                let parsed_obj = if trimmed.is_empty() {
+                                    Json::Obj(crate::json::OrderedMap::new())
+                                } else {
+                                    Json::parse(trimmed)
+                                        .unwrap_or_else(|_| Json::Obj(crate::json::OrderedMap::new()))
+                                };
+                                nf.insert("arguments".into(), parsed_obj);
+                            }
+                            nt.insert("function".into(), Json::Obj(nf));
+                        }
+                        Json::Obj(nt)
+                    })
+                    .collect();
+                out.insert("tool_calls".into(), Json::Arr(norm_tcs));
+            }
+            Json::Obj(out)
+        })
+        .collect()
 }
 
 fn json_escape(s: &str) -> String {
@@ -460,7 +622,7 @@ fn parse_sampling(body: &Json) -> (SamplingParams, usize, Vec<String>, bool, boo
         .or_else(|| body.get("max_completion_tokens"))
         .and_then(|x| x.as_usize())
         .or_else(|| opts.and_then(|o| o.get("num_predict")).and_then(|x| x.as_usize()))
-        .unwrap_or(512);
+        .unwrap_or(2048);
     let stream = body.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
     let disable_thinking = body
         .get("disable_thinking")
@@ -511,7 +673,8 @@ fn format_messages(
     tools: Option<&[Json]>,
     disable_thinking: bool,
 ) -> Result<String, String> {
-    tok.apply_chat_template(messages, tools, true, !disable_thinking)
+    let norm = normalize_messages_for_template(messages);
+    tok.apply_chat_template(&norm, tools, true, !disable_thinking)
 }
 
 fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
@@ -540,6 +703,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, String),
     let path = parts[1].split('?').next().unwrap_or(parts[1]).to_string();
 
     let mut content_len = 0usize;
+    let mut is_chunked = false;
     loop {
         let mut line = String::new();
         reader.read_line(&mut line).map_err(|e| e.to_string())?;
@@ -550,12 +714,36 @@ fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, String),
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
             }
         }
     }
 
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
+    let mut body = Vec::new();
+    if is_chunked {
+        loop {
+            let mut size_line = String::new();
+            if reader.read_line(&mut size_line).map_err(|e| e.to_string())? == 0 {
+                break;
+            }
+            let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+            let sz = usize::from_str_radix(hex_part, 16).map_err(|_| format!("invalid chunk size '{}'", hex_part))?;
+            if sz == 0 {
+                let mut trailer = String::new();
+                let _ = reader.read_line(&mut trailer);
+                break;
+            }
+            let start = body.len();
+            body.resize(start + sz, 0);
+            reader.read_exact(&mut body[start..]).map_err(|e| e.to_string())?;
+            let mut crlf = [0u8; 2];
+            let _ = reader.read_exact(&mut crlf);
+        }
+    } else if content_len > 0 {
+        body.resize(content_len, 0);
         reader.read_exact(&mut body).map_err(|e| e.to_string())?;
     }
     Ok((method, path, String::from_utf8_lossy(&body).into_owned()))
@@ -835,6 +1023,9 @@ fn handle_generate_request(
     let mut decode_err: Option<String> = None;
     let strip_first = state.tok.mode != crate::tokenizer::TokenizerMode::ByteLevelBpe;
     let mut emitter = StreamEmitter::new(stops, strip_first);
+    let auto_tools_enabled = !is_ollama && is_chat && tools_arr.map(|a| !a.is_empty()).unwrap_or(false);
+    let mut in_tool_call_tag = false;
+    let mut streamed_text_len = 0usize;
 
     let emit_chunk = |stream: &mut TcpStream, piece: &str| -> bool {
         if !is_stream || piece.is_empty() {
@@ -893,15 +1084,43 @@ fn handle_generate_request(
         }
         gen_ids.push(tok_id);
         history.push(tok_id);
-        let raw_bytes = if state.tok.is_special(tok_id) {
+        // Preserve `<tool_call>` / `</tool_call>` special tokens when tools are active (e.g. Qwen3.5 / Qwen4 / Ornith)!
+        let piece_bytes = state.tok.token_bytes(tok_id);
+        let keep_special_tag = auto_tools_enabled
+            && (piece_bytes == b"<tool_call>" || piece_bytes == b"</tool_call>");
+        let raw_bytes = if state.tok.is_special(tok_id) && !keep_special_tag {
             &[]
         } else {
-            state.tok.token_bytes(tok_id)
+            piece_bytes
         };
         let (piece, hit_stop) = emitter.push_bytes(raw_bytes);
         if !piece.is_empty() {
             full_text.push_str(&piece);
-            if !emit_chunk(stream, &piece) {
+            if auto_tools_enabled {
+                if !in_tool_call_tag {
+                    if let Some(tc_pos) = full_text[streamed_text_len..].find("<tool_call>") {
+                        let abs_pos = streamed_text_len + tc_pos;
+                        if abs_pos > streamed_text_len {
+                            if !emit_chunk(stream, &full_text[streamed_text_len..abs_pos]) {
+                                break;
+                            }
+                            streamed_text_len = abs_pos;
+                        }
+                        in_tool_call_tag = true;
+                    } else if full_text.len() > streamed_text_len + 10 {
+                        let mut safe_end = full_text.len() - 10;
+                        while safe_end > streamed_text_len && !full_text.is_char_boundary(safe_end) {
+                            safe_end -= 1;
+                        }
+                        if safe_end > streamed_text_len {
+                            if !emit_chunk(stream, &full_text[streamed_text_len..safe_end]) {
+                                break;
+                            }
+                            streamed_text_len = safe_end;
+                        }
+                    }
+                }
+            } else if !emit_chunk(stream, &piece) {
                 break;
             }
         }
@@ -936,8 +1155,23 @@ fn handle_generate_request(
     let rem = emitter.finish();
     if !rem.is_empty() {
         full_text.push_str(&rem);
-        let _ = emit_chunk(stream, &rem);
+        if !auto_tools_enabled {
+            let _ = emit_chunk(stream, &rem);
+        }
     }
+
+    let (clean_text, parsed_tool_calls) = if auto_tools_enabled {
+        let (ct, calls) = extract_all_tool_calls(&full_text, tools_arr);
+        if calls.is_empty() && !in_tool_call_tag && full_text.len() > streamed_text_len {
+            let _ = emit_chunk(stream, &full_text[streamed_text_len..]);
+        }
+        if !calls.is_empty() {
+            finish_reason = "tool_calls";
+        }
+        (ct, calls)
+    } else {
+        (full_text.clone(), Vec::new())
+    };
 
     let dec_s = t_dec.elapsed().as_secs_f64();
     let total_ns = t_req.elapsed().as_nanos() as u64;
@@ -949,11 +1183,21 @@ fn handle_generate_request(
     let tps = gen_ids.len() as f64 / dec_s.max(1e-6);
     let metal_mb = state.engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0);
     eprintln!(
-        "[semvm-serve] {} | prompt={} (reused={}) prefill={:.1}ms | gen={} tok ({:.2} t/s) | metal={:.1}MB",
-        path, prompt_ids.len(), lcp, prefill_ms, gen_ids.len(), tps, metal_mb
+        "[semvm-serve] {} | prompt={} (reused={}) prefill={:.1}ms | gen={} tok ({:.2} t/s) | tools={} | metal={:.1}MB",
+        path, prompt_ids.len(), lcp, prefill_ms, gen_ids.len(), tps, parsed_tool_calls.len(), metal_mb
     );
 
     if is_stream {
+        if !is_ollama && !parsed_tool_calls.is_empty() {
+            for (idx, (fn_name, fn_args)) in parsed_tool_calls.iter().enumerate() {
+                let call_id = format!("call_semvm_{}_{}", state.total_requests, idx);
+                let tc_chunk = format!(
+                    "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{},\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                    req_id, created, json_escape(&model_name), idx, call_id, json_escape(fn_name), json_escape(fn_args)
+                );
+                let _ = stream.write_all(tc_chunk.as_bytes());
+            }
+        }
         let tail = if is_ollama {
             format!(
                 "{{\"model\":\"{}\",\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"prompt_eval_count\":{},\"eval_count\":{},\"eval_duration\":{}}}\n",
@@ -986,11 +1230,35 @@ fn handle_generate_request(
                 )
             }
         } else if is_chat {
-            format!(
-                "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{{\"prefix_reused_tokens\":{},\"prefill_ms\":{:.2},\"tokens_per_second\":{:.2}}}}}",
-                req_id, created, json_escape(&model_name), json_escape(&full_text), finish_reason,
-                prompt_ids.len(), gen_ids.len(), prompt_ids.len() + gen_ids.len(), lcp, prefill_ms, tps
-            )
+            if !parsed_tool_calls.is_empty() {
+                let tc_items: Vec<String> = parsed_tool_calls
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (fn_name, fn_args))| {
+                        let call_id = format!("call_semvm_{}_{}", state.total_requests, idx);
+                        format!(
+                            "{{\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
+                            call_id, json_escape(fn_name), json_escape(fn_args)
+                        )
+                    })
+                    .collect();
+                let content_json = if clean_text.is_empty() {
+                    "null".to_string()
+                } else {
+                    format!("\"{}\"", json_escape(&clean_text))
+                };
+                format!(
+                    "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{},\"tool_calls\":[{}]}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{{\"prefix_reused_tokens\":{},\"prefill_ms\":{:.2},\"tokens_per_second\":{:.2}}}}}",
+                    req_id, created, json_escape(&model_name), content_json, tc_items.join(","),
+                    prompt_ids.len(), gen_ids.len(), prompt_ids.len() + gen_ids.len(), lcp, prefill_ms, tps
+                )
+            } else {
+                format!(
+                    "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{{\"prefix_reused_tokens\":{},\"prefill_ms\":{:.2},\"tokens_per_second\":{:.2}}}}}",
+                    req_id, created, json_escape(&model_name), json_escape(&full_text), finish_reason,
+                    prompt_ids.len(), gen_ids.len(), prompt_ids.len() + gen_ids.len(), lcp, prefill_ms, tps
+                )
+            }
         } else {
             format!(
                 "{{\"id\":\"{}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"{}\",\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",

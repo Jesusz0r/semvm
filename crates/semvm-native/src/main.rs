@@ -2300,4 +2300,40 @@ mod tests {
         let c_err = out_c_ref.as_slice::<f32>(conv_dim).iter().zip(out_c_fus.as_slice::<f32>(conv_dim).iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(c_err < 1e-5, "gdn_conv1d_silu_norm_qk mismatch: max_err={}", c_err);
     }
+
+    #[test]
+    fn openai_server_parses_xml_tool_calls_and_normalizes_agent_messages() {
+        use crate::json::Json;
+        use crate::server::{extract_all_tool_calls, normalize_messages_for_template};
+
+        let tools = vec![Json::parse(
+            r#"{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"},"recursive":{"type":"boolean"}}}}}"#,
+        )
+        .unwrap()];
+        let raw = "Let me check that file.\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.rs\n</parameter>\n<parameter=limit>\n120\n</parameter>\n<parameter=recursive>\ntrue\n</parameter>\n</function>\n</tool_call>";
+        let (txt, calls) = extract_all_tool_calls(raw, Some(&tools));
+        assert_eq!(txt, "Let me check that file.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "read_file");
+        let parsed_args = Json::parse(&calls[0].1).unwrap();
+        assert_eq!(parsed_args.get("path").and_then(|v| v.as_str()), Some("src/main.rs"));
+        assert_eq!(parsed_args.get("limit").and_then(|v| v.as_i64()), Some(120));
+        assert_eq!(parsed_args.get("recursive").and_then(|v| v.as_bool()), Some(true));
+
+        let msgs = vec![
+            Json::parse(r#"{"role":"developer","content":"be concise"}"#).unwrap(),
+            Json::parse(r#"{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.rs\",\"limit\":50}"}}]}"#).unwrap(),
+        ];
+        let norm = normalize_messages_for_template(&msgs);
+        assert_eq!(norm[0].get("role").and_then(|v| v.as_str()), Some("system"));
+        let args_obj = norm[1]
+            .get("tool_calls")
+            .and_then(|a| a.as_arr())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("function"))
+            .and_then(|f| f.get("arguments"))
+            .unwrap();
+        assert!(args_obj.as_obj().is_some(), "stringified arguments must be parsed to dict for Qwen4/3.5 Jinja templates");
+        assert_eq!(args_obj.get("path").and_then(|v| v.as_str()), Some("a.rs"));
+    }
 }
