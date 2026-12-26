@@ -604,7 +604,10 @@ impl TypedPipeVM {
                 param_types,
                 ret_ty,
             } => {
-                let last_arg = arg_idx + 1 == param_types.len();
+                // `>=` (not `==`): zero-arg calls push arg_idx=0 with an
+                // empty param list, where 0 + 1 == 0 is false and the ')'
+                // close would be misread as expecting ','.
+                let last_arg = arg_idx + 1 >= param_types.len();
                 if !last_arg && b == b',' {
                     let next_idx = arg_idx + 1;
                     let next_ty = param_types[next_idx];
@@ -715,6 +718,14 @@ impl TypedPipeVM {
             if self.schema.can_reach_expr(sig.ret, target) {
                 if delim == b'(' {
                     return self.enter_fn_call(sig);
+                }
+                // Zero-arg functions may also be used bare (`now;`,
+                // `now + 1;`): the name alone is a value of the return
+                // type. Whitespace first goes through FnExpectLParen so
+                // the spaced form `now ();` keeps working.
+                if sig.params.is_empty() && !is_ws(delim) {
+                    self.cursor = Cursor::AfterValue { cur_ty: sig.ret };
+                    return self.step_byte(delim);
                 }
                 if is_ws(delim) && self.var_type(&ident).is_none() {
                     self.cursor = Cursor::FnExpectLParen { fn_name: ident };
@@ -1067,6 +1078,12 @@ impl TypedPipeVM {
                         .cloned()
                         .ok_or_else(|| format!("unknown fn '{}'", fn_name))?;
                     self.enter_fn_call(sig)
+                } else if self.schema.lookup_function(&fn_name).is_some_and(|s| s.params.is_empty()) {
+                    // Bare zero-arg use after whitespace (`now + 1;`):
+                    // the name was already a complete value.
+                    let ret = self.schema.lookup_function(&fn_name).unwrap().ret;
+                    self.cursor = Cursor::AfterValue { cur_ty: ret };
+                    self.step_byte(b)
                 } else {
                     Err("expected '(' after function name".into())
                 }
@@ -1148,6 +1165,16 @@ impl TypedPipeVM {
             Cursor::AfterValue { cur_ty } => {
                 if is_ws(b) {
                     return Ok(());
+                }
+                // Zero-arg call pending its ')': no operator or field may
+                // be applied before the paren closes (phantom-op bug:
+                // `now() + 1` used to apply '+' to the not-yet-closed call).
+                let pending_zero_call = matches!(
+                    self.frames.last().map(|f| &f.end),
+                    Some(ExprEnd::CallArg { param_types, .. }) if param_types.is_empty()
+                );
+                if pending_zero_call && b != b')' {
+                    return self.try_close_frames_on_byte(cur_ty, b);
                 }
                 let target = self
                     .current_target_ty()
@@ -1309,7 +1336,7 @@ impl TypedPipeVM {
                     param_types,
                     ..
                 } => {
-                    if *arg_idx + 1 == param_types.len() {
+                    if *arg_idx + 1 >= param_types.len() {
                         out.push(")".to_string());
                     } else {
                         out.push(",".to_string());
@@ -1470,6 +1497,11 @@ impl SemanticVM for TypedPipeVM {
                         if let Some(sig) = self.schema.lookup_function(buf) {
                             if self.schema.can_reach_expr(sig.ret, target) {
                                 f.exact_completions.push("(".to_string());
+                                // Zero-arg functions are also complete values
+                                // bare (`now;`, `now + 1;`): offer value follow-ups.
+                                if sig.params.is_empty() {
+                                    self.push_after_value_frontier(sig.ret, target, &mut f);
+                                }
                             }
                         }
                         let exact_ty = if buf == "true" || buf == "false" {
@@ -1485,9 +1517,18 @@ impl SemanticVM for TypedPipeVM {
                     }
                 }
             }
-            Cursor::FnExpectLParen { .. } => {
+            Cursor::FnExpectLParen { fn_name } => {
                 f.allow_leading_ws = true;
                 f.exact_completions.push("(".to_string());
+                // Bare zero-arg completion is also legal from here
+                // (`now + 1`): offer the value follow-ups of the return type.
+                if let Some(target) = self.current_target_ty() {
+                    if let Some(sig) = self.schema.lookup_function(fn_name) {
+                        if sig.params.is_empty() && self.schema.can_reach_expr(sig.ret, target) {
+                            self.push_after_value_frontier(sig.ret, target, &mut f);
+                        }
+                    }
+                }
             }
             Cursor::ExprIntLit { has_digits } => {
                 f.open_classes.push(OpenClass::IntLiteral);
@@ -1535,7 +1576,16 @@ impl SemanticVM for TypedPipeVM {
             }
             Cursor::AfterValue { cur_ty } => {
                 f.allow_leading_ws = true;
-                if let Some(target) = self.current_target_ty() {
+                // Zero-arg call pending ')': only ')' (and whitespace) may
+                // follow — no operators or fields yet (phantom-op guard,
+                // mirroring step_byte).
+                let pending_zero = matches!(
+                    self.frames.last().map(|fr| &fr.end),
+                    Some(ExprEnd::CallArg { param_types, .. }) if param_types.is_empty()
+                );
+                if pending_zero {
+                    f.exact_completions.push(")".to_string());
+                } else if let Some(target) = self.current_target_ty() {
                     self.push_after_value_frontier(*cur_ty, target, &mut f);
                 }
             }

@@ -763,6 +763,48 @@ return concat(user.name, ":" + tag);"#;
     }
 
     #[test]
+    fn typedpipe_zero_arg_fn_calls_bare_and_parens() {
+        // Audit CRIT: zero-arg calls always failed (`last_arg` miscomputed
+        // for empty param lists), `now() +` applied the operator before
+        // ')' (phantom op), and bare zero-arg use was rejected outright.
+        let schema = parse_schema_spec(
+            "STRUCT Org id:Int name:Str plan:Str seats:Int\n\
+             STRUCT User id:Int name:Str email:Str age:Int active:Bool org:Org\n\
+             VAR user User\n\
+             FN now_int -> Int\n\
+             GOAL Int",
+        )
+        .unwrap();
+        for prog in [
+            "return now_int();",
+            "return now_int;",
+            "return now_int() + 1;",
+            "return now_int + 1;",
+            "return now_int ();",
+        ] {
+            let mut vm = TypedPipeVM::new(schema.clone());
+            vm.advance_bytes(prog.as_bytes())
+                .unwrap_or_else(|e| panic!("{prog:?} rejected: {e}"));
+            assert!(vm.is_complete(), "{prog:?} should complete");
+        }
+        for prog in ["return now_int(;", "return now_int()();", "return now_int(1);"] {
+            let mut vm = TypedPipeVM::new(schema.clone());
+            assert!(vm.advance_bytes(prog.as_bytes()).is_err(), "{prog:?} must be rejected");
+        }
+        // Frontier after `now_int(`: only ')' may follow (no phantom '+').
+        let mut vm = TypedPipeVM::new(schema.clone());
+        vm.advance_bytes(b"return now_int(").unwrap();
+        let f = vm.frontier();
+        assert!(f.exact_completions.iter().any(|s| s == ")"), "frontier must offer ')': {:?}", f.exact_completions);
+        assert!(!f.exact_completions.iter().any(|s| s == "+"), "phantom op must not be offered: {:?}", f.exact_completions);
+        // Bare name frontier offers value follow-ups (';').
+        let mut vm = TypedPipeVM::new(schema.clone());
+        vm.advance_bytes(b"return now_int").unwrap();
+        let f = vm.frontier();
+        assert!(f.exact_completions.iter().any(|s| s == ";"), "bare frontier must offer ';': {:?}", f.exact_completions);
+    }
+
+    #[test]
     fn relay_t1_oracle_matches_tier2_on_typedpipe_exact_slots() {
         use crate::vm::{oracle_acceptable_ids_slow, oracle_decision_slow, SemanticDecision};
 
