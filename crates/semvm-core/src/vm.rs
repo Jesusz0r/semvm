@@ -33,6 +33,96 @@ pub struct SemanticFrontier {
     pub check_overshoot: bool,
 }
 
+/// Relay §2 classification of what a `SemanticVM` permits at the current cursor.
+///
+/// `Impossible` / `ForcedToken` / `ExactCandidates` are statements about the
+/// *complete* set of admissible token IDs (after every active restriction).
+/// `SuggestedSequence` only proves a byte sequence is reachable, not unique
+/// (e.g. `draft_semantic_burst` hints). `Unrestricted` means the caller must
+/// use the conventional logits path. Never confuse "Mask not computed" with
+/// `Impossible`, nor a Tier-1 speculative subset with an exact set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SemanticDecision {
+    /// Exact admissible set is empty: dead end, needs backtrack/failure handling.
+    Impossible,
+    /// Exact admissible set is exactly `{k}`: `P(k | M) = 1` under a policy that
+    /// only chooses among admissible IDs, so evaluating `lm_head` to *choose*
+    /// is redundant (Relay T1.3). Invalid if the search policy needs the
+    /// discarded probability mass (friction, accumulated log-probs, logprobs API).
+    ForcedToken(u32),
+    /// Complete admissible ID set, all legal IDs (not mere suggestions).
+    ExactCandidates(Vec<u32>),
+    /// A reachable byte sequence (tokenized); requires verification, not unique.
+    SuggestedSequence(Vec<u32>),
+    /// No certified restriction at this slot: use the conventional path.
+    Unrestricted,
+}
+
+impl SemanticDecision {
+    /// Classify a *complete* admissible ID set. Input need not be sorted/deduped.
+    pub fn from_exact_set(ids: &[u32]) -> Self {
+        let mut ids: Vec<u32> = ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        match ids.len() {
+            0 => SemanticDecision::Impossible,
+            1 => SemanticDecision::ForcedToken(ids[0]),
+            _ => SemanticDecision::ExactCandidates(ids),
+        }
+    }
+
+    pub fn forced_token(&self) -> Option<u32> {
+        match self {
+            SemanticDecision::ForcedToken(k) => Some(*k),
+            _ => None,
+        }
+    }
+
+    /// True only for variants that assert a complete admissible set.
+    pub fn is_exact(&self) -> bool {
+        matches!(
+            self,
+            SemanticDecision::Impossible
+                | SemanticDecision::ForcedToken(_)
+                | SemanticDecision::ExactCandidates(_)
+        )
+    }
+}
+
+/// Slow oracle (Relay §2 step 1): brute-force the *complete* admissible token
+/// set by cloning the VM and feeding every vocabulary token's full bytes.
+/// Includes EOS iff `vm.is_complete()`; skips empty-bytes tokens (special/
+/// unknown IDs carry no byte content and must never be certified by an
+/// `advance_bytes(b"")` that spuriously succeeds).
+///
+/// Cost is `O(|V|)` VM clones: tests/diagnostics only, never the hot path.
+pub fn oracle_acceptable_ids_slow<V: SemanticVM>(vm: &V, trie: &TokenTrie) -> Vec<u32> {
+    let eos = trie.eos_token_id();
+    let complete = vm.is_complete();
+    let mut out = Vec::new();
+    for id in 0..trie.vocab_size() as u32 {
+        if id == eos {
+            if complete {
+                out.push(id);
+            }
+            continue;
+        }
+        let bytes = trie.token_bytes(id);
+        if bytes.is_empty() {
+            continue;
+        }
+        if vm.can_accept_bytes(bytes) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// `SemanticDecision` from the slow oracle over the full vocabulary.
+pub fn oracle_decision_slow<V: SemanticVM>(vm: &V, trie: &TokenTrie) -> SemanticDecision {
+    SemanticDecision::from_exact_set(&oracle_acceptable_ids_slow(vm, trie))
+}
+
 /// Pluggable Semantic Virtual Machine interface.
 ///
 /// Any domain-specific semantic validator (bidirectional type-checker, SQL schema resolver,

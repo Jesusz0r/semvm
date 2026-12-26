@@ -788,6 +788,218 @@ return concat(user.name, ":" + tag);"#;
         assert!(tvm.is_complete());
     }
 
+    // ---- Relay T1.1: slow oracle + SemanticDecision -------------------------
+
+    fn tier2_ids<V: SemanticVM>(vm: &V, trie: &TokenTrie) -> Vec<u32> {
+        let engine = MaskEngine::new(MaskConfig::default());
+        let mut mask = TokenMask::new(trie.vocab_size());
+        engine.compute_tier2_mask(vm, trie, &mut mask);
+        let mut ids: Vec<u32> = mask.allowed_ids().to_vec();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn relay_t1_oracle_matches_tier2_on_typedpipe_exact_slots() {
+        use crate::vm::{oracle_acceptable_ids_slow, oracle_decision_slow, SemanticDecision};
+
+        let vocab: Vec<&[u8]> = vec![
+            b"<eos>", // 0
+            b"return", b" ", b"user", b" user", b"user.", b"order", b"or", b"g.",
+            b"name", b"name;", b"age", b"age;", b";", b".", // 1..=14
+        ];
+        let pairs: Vec<(&[u8], u32)> =
+            vocab.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+        let schema = parse_schema_spec(sample_schema_spec()).unwrap();
+
+        // AfterDot (exact slot): acceptable = {or(7), name(9), name;(10)}.
+        // `g.` must NOT appear here (no partial `or` typed yet), `age*` is ill-typed.
+        let mut vm = TypedPipeVM::new(schema.clone());
+        vm.advance_bytes(b"return user.").unwrap();
+        assert!(vm.is_exact_sparse_slot());
+        assert_eq!(oracle_acceptable_ids_slow(&vm, &trie), vec![7, 9, 10]);
+        assert_eq!(tier2_ids(&vm, &trie), vec![7, 9, 10], "Tier2 must equal oracle at AfterDot");
+        assert_eq!(
+            oracle_decision_slow(&vm, &trie),
+            SemanticDecision::ExactCandidates(vec![7, 9, 10])
+        );
+
+        // Partial field `or`: only `g.` (completes `org`, overshoots `.`) is acceptable.
+        let mut vm = TypedPipeVM::new(schema.clone());
+        vm.advance_bytes(b"return user.or").unwrap();
+        assert_eq!(oracle_acceptable_ids_slow(&vm, &trie), vec![8]);
+        assert_eq!(oracle_decision_slow(&vm, &trie), SemanticDecision::ForcedToken(8));
+        assert_eq!(tier2_ids(&vm, &trie), vec![8], "Tier2 must equal oracle at partial field");
+
+        // Typed leaf field: `;` completes, and the VM also skips a raw space
+        // token here (AfterValue leading-ws), so the exact set is {space, `;`}.
+        let mut vm = TypedPipeVM::new(schema.clone());
+        vm.advance_bytes(b"return user.name").unwrap();
+        assert_eq!(oracle_acceptable_ids_slow(&vm, &trie), vec![2, 13]);
+        assert_eq!(
+            oracle_decision_slow(&vm, &trie),
+            SemanticDecision::ExactCandidates(vec![2, 13])
+        );
+        assert_eq!(tier2_ids(&vm, &trie), vec![2, 13], "Tier2 must equal oracle after leaf field");
+
+        // Same state in a vocab WITHOUT a whitespace token: `;` is truly forced.
+        let vocab_f: Vec<&[u8]> = vec![b"<eos>", b"return", b"user.", b"name", b"name;", b";", b"."];
+        let pairs_f: Vec<(&[u8], u32)> =
+            vocab_f.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie_f = TokenTrie::build(vocab_f.len(), 0, &pairs_f);
+        let mut vm_f = TypedPipeVM::new(schema.clone());
+        vm_f.advance_bytes(b"return user.name").unwrap();
+        assert_eq!(oracle_acceptable_ids_slow(&vm_f, &trie_f), vec![5]);
+        assert_eq!(oracle_decision_slow(&vm_f, &trie_f), SemanticDecision::ForcedToken(5));
+        assert_eq!(tier2_ids(&vm_f, &trie_f), vec![5], "Tier2 must equal oracle at forced `;`");
+
+        // Done (exact slot): EOS plus a trailing-space token (VM skips ws at Done).
+        let mut vm = TypedPipeVM::new(schema.clone());
+        vm.advance_bytes(b"return user.name;").unwrap();
+        assert!(vm.is_complete() && vm.is_exact_sparse_slot());
+        assert_eq!(oracle_acceptable_ids_slow(&vm, &trie), vec![0, 2]);
+        assert_eq!(
+            oracle_decision_slow(&vm, &trie),
+            SemanticDecision::ExactCandidates(vec![0, 2])
+        );
+        assert_eq!(tier2_ids(&vm, &trie), vec![0, 2], "Tier2 must equal oracle at Done");
+    }
+
+    #[test]
+    fn relay_t1_oracle_matches_tier2_on_sql_exact_slots() {
+        use crate::sql_vm::{SqlSchema, SqlVM};
+        use crate::vm::{oracle_acceptable_ids_slow, oracle_decision_slow, SemanticDecision};
+
+        let spec = r#"
+            TABLE users id:INT name:TEXT country:TEXT active:INT
+            TABLE orders id:INT user_id:INT amount:REAL status:TEXT
+        "#;
+        let schema = SqlSchema::parse(spec).unwrap();
+        let vocab: Vec<&[u8]> = vec![
+            b"<eos>",   // 0
+            b"users",   // 1
+            b"orders",  // 2
+            b"customers", // 3 (not a table)
+            b" ",       // 4
+            b";",       // 5
+            b"WHERE",   // 6
+        ];
+        let pairs: Vec<(&[u8], u32)> =
+            vocab.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+
+        // FromTable (exact slot): both tables (+ optional leading space if VM accepts it).
+        let mut vm = SqlVM::new(schema.clone());
+        vm.advance_bytes(b"SELECT name FROM ").unwrap();
+        assert!(vm.is_exact_sparse_slot(), "FromTable must be an exact slot");
+        let oracle = oracle_acceptable_ids_slow(&vm, &trie);
+        assert!(oracle.contains(&1) && oracle.contains(&2), "tables acceptable: {oracle:?}");
+        assert!(!oracle.contains(&3) && !oracle.contains(&0) && !oracle.contains(&5));
+        assert_eq!(tier2_ids(&vm, &trie), oracle, "Tier2 must equal oracle at FromTable");
+        assert!(matches!(
+            oracle_decision_slow(&vm, &trie),
+            SemanticDecision::ExactCandidates(_)
+        ));
+
+        // After a complete predicate SqlVM is_complete() is already true:
+        // exact set = {EOS, space, `;`} in this mini-vocab (no clause keywords).
+        let mut vm = SqlVM::new(schema.clone());
+        vm.advance_bytes(b"SELECT name FROM users WHERE country = 'US'").unwrap();
+        assert_eq!(oracle_acceptable_ids_slow(&vm, &trie), vec![0, 4, 5]);
+        assert_eq!(
+            oracle_decision_slow(&vm, &trie),
+            SemanticDecision::ExactCandidates(vec![0, 4, 5])
+        );
+        assert_eq!(tier2_ids(&vm, &trie), vec![0, 4, 5], "Tier2 must equal oracle after predicate");
+
+        // WhereRhs (TEXT lhs): only the opening quote may start the value here.
+        let vocab_s: Vec<&[u8]> = vec![b"<eos>", b"'", b"US", b";"];
+        let pairs_s: Vec<(&[u8], u32)> =
+            vocab_s.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie_s = TokenTrie::build(vocab_s.len(), 0, &pairs_s);
+        let mut vm_s = SqlVM::new(schema);
+        vm_s.advance_bytes(b"SELECT name FROM users WHERE country =").unwrap();
+        assert_eq!(oracle_acceptable_ids_slow(&vm_s, &trie_s), vec![1]);
+        assert_eq!(oracle_decision_slow(&vm_s, &trie_s), SemanticDecision::ForcedToken(1));
+        // KNOWN GAP (not certified): Tier2 is empty here because SqlVM enters
+        // WhereRhs with buf="=" after a token ending at `=`, and frontier()
+        // slices completions by that buf. WhereRhs is not an exact slot, so the
+        // Relay planner must never certify it. Fixing SqlVM buf/frontier
+        // semantics is a separate task from T1.1 (see final report).
+        assert!(tier2_ids(&vm_s, &trie_s).is_empty(), "documents the Tier2 WhereRhs gap");
+    }
+
+    #[test]
+    fn relay_t1_oracle_toolcall_forced_close_brace_and_custom_vm_edges() {
+        use crate::tool_vm::{ParamType, ToolCallVM, ToolParam, ToolSpec};
+        use crate::vm::{oracle_acceptable_ids_slow, oracle_decision_slow, SemanticDecision};
+
+        let specs = vec![ToolSpec::pure(
+            "place_order",
+            vec![
+                ToolParam::simple("x", ParamType::Integer, true),
+                ToolParam::simple("y", ParamType::Number, false),
+                ToolParam::simple("drink", ParamType::Enum(vec!["café".into()]), false),
+                ToolParam::simple("note", ParamType::String, false),
+            ],
+        )];
+        let vocab: Vec<&[u8]> = vec![
+            b"<eos>", // 0
+            b"}",     // 1
+            b",",     // 2
+            b"\"",    // 3
+            b"x",     // 4
+        ];
+        let pairs: Vec<(&[u8], u32)> =
+            vocab.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+
+        // All params present except the closing braces: only `}` may follow.
+        let mut vm = ToolCallVM::new(specs, "", "");
+        vm.advance_bytes(
+            b"{\"name\": \"place_order\", \"arguments\": {\"x\": 2, \"y\": 3, \"drink\": \"caf\xc3\xa9\", \"note\": \"ok\"",
+        )
+        .unwrap();
+        assert_eq!(oracle_acceptable_ids_slow(&vm, &trie), vec![1]);
+        assert_eq!(oracle_decision_slow(&vm, &trie), SemanticDecision::ForcedToken(1));
+
+        // Custom VMs: dead state -> Impossible; empty-bytes token must be skipped
+        // even when the VM would accept empty input; EOS only when complete.
+        #[derive(Clone)]
+        struct StubVm {
+            accept_all: bool,
+        }
+        impl SemanticVM for StubVm {
+            fn advance_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+                if bytes.is_empty() || self.accept_all {
+                    Ok(())
+                } else {
+                    Err("dead".into())
+                }
+            }
+            fn frontier(&self) -> SemanticFrontier {
+                SemanticFrontier::default()
+            }
+            fn is_complete(&self) -> bool {
+                false
+            }
+        }
+        use crate::vm::SemanticFrontier;
+        let vocab2: Vec<&[u8]> = vec![b"<eos>", b"", b"a", b"b"];
+        let pairs2: Vec<(&[u8], u32)> =
+            vocab2.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie2 = TokenTrie::build(vocab2.len(), 0, &pairs2);
+        let dead = StubVm { accept_all: false };
+        assert_eq!(oracle_decision_slow(&dead, &trie2), SemanticDecision::Impossible);
+        let open = StubVm { accept_all: true };
+        assert_eq!(oracle_acceptable_ids_slow(&open, &trie2), vec![2, 3]);
+        assert_eq!(
+            oracle_decision_slow(&open, &trie2),
+            SemanticDecision::ExactCandidates(vec![2, 3])
+        );
+    }
+
     #[test]
     fn blood_effects_capabilities_refinements_and_def_cache() {
         use crate::effects::{CapabilityPolicy, DefCache, EffectSet, ParamRefinement, ToolInvariant};
