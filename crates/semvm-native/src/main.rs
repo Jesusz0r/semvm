@@ -57,8 +57,8 @@ fn print_usage() {
 USAGE:
   semvm-native inspect    [model_path]
   semvm-native compile    <model_dir> --mode rht_q2|rht_q3|q4
-  semvm-native serve      <model_path> [--host 127.0.0.1] [--port 8080] [--ctx-size 4096] [--kv-cache auto|fp32|fp16|q8|rht4|rht2] [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--sparse-alpha F] [--capabilities all|pure|fs_read,db_read,...] [--no-spectral]
-  semvm-native run        <model_path> --prompt <text> [--max-tokens N] [--ctx-size N] [--kv-cache auto|fp32|fp16|q8|rht4|rht2] [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--sparse-alpha F] [--no-spectral] [--chat]
+  semvm-native serve      <model_path> [--host 127.0.0.1] [--port 8080] [--ctx-size 4096] [--kv-cache auto|fp32|fp16|q8|rht4|rht2] [--session <dir>] [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--sparse-alpha F] [--capabilities all|pure|fs_read,db_read,...] [--no-spectral]
+  semvm-native run        <model_path> --prompt <text> [--max-tokens N] [--ctx-size N] [--kv-cache auto|fp32|fp16|q8|rht4|rht2] [--session <dir>] [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--sparse-alpha F] [--no-spectral] [--chat]
   semvm-native kv-bench   <model_path> [--ctx-size 4096] [--kv-cache fp16,q8,rht4,rht2] [--niah-len 2048]
   semvm-native tool-bench <model_path> [--ctx-size 2048] [--kv-cache rht4]
   semvm-native parity     <model_path> --prompt <text> [--max-tokens N]
@@ -223,6 +223,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     };
     let use_spectral = !has_flag(args, "--no-spectral");
     let use_chat = has_flag(args, "--chat");
+    let session_dir = arg_val(args, "--session").map(PathBuf::from);
 
     let t_start = Instant::now();
     let tok = BpeTokenizer::from_path(&dir)?;
@@ -240,6 +241,16 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         },
     )?;
 
+    let mut committed_ids = Vec::new();
+    let mut resumed_ms = 0.0f64;
+    if let Some(ref sdir) = session_dir {
+        if sdir.join("manifest.json").exists() {
+            let tr = Instant::now();
+            committed_ids = engine.load_session(sdir)?;
+            resumed_ms = tr.elapsed().as_secs_f64() * 1000.0;
+        }
+    }
+
     let prompt = if use_chat {
         let msgs = vec![
             Json::parse("{\"role\":\"system\",\"content\":\"You are a concise expert assistant.\"}")?,
@@ -256,6 +267,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     let tp = Instant::now();
     engine.prefill(&ids)?;
+    committed_ids.extend_from_slice(&ids);
     let prefill_ms = tp.elapsed().as_secs_f64() * 1000.0;
 
     engine.reset_arena_stats();
@@ -270,6 +282,16 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         out_ids.push(next_tok);
     }
     let dec_s = td.elapsed().as_secs_f64();
+    if let Some(ref sdir) = session_dir {
+        committed_ids.extend_from_slice(&out_ids[..out_ids.len().saturating_sub(1)]);
+        engine.save_session(sdir, &committed_ids)?;
+        eprintln!(
+            "[semvm-session] dir={} | saved={} tok | cold_resume={:.1}ms",
+            sdir.display(),
+            committed_ids.len(),
+            resumed_ms
+        );
+    }
     println!("{}", tok.decode(&out_ids, true));
     let (ple_calls, ple_bytes, ple_nanos, ple_hits, ple_misses) = engine.ple_read_stats();
     eprintln!(
@@ -649,6 +671,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     } else {
         semvm_core::effects::EffectSet::ALL
     };
+    let session_dir = arg_val(args, "--session").map(PathBuf::from);
     run_server(
         &dir,
         ServeConfig {
@@ -661,6 +684,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             sparse_alpha,
             use_spectral,
             capabilities,
+            session_dir,
         },
     )
 }

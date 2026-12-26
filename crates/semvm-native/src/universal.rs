@@ -11,6 +11,7 @@
 //!   - **Shift-Invariant `Centered-RHT-KV`** (`fp32`/`fp16`/`q8`/`rht4`/`rht2`/`auto`) + Ring-Buffer Sliding Window
 //!   - **Layer 1 `SpectralLMHead`** + **Layer 3 SemVM Constrained Decoding** (`SqlVM`, `TypedPipeVM`, `ToolCallVM`)
 
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -3598,6 +3599,296 @@ impl UniversalEngine {
                 .copy_from_slice(&snap.norm_out);
         }
         Ok(())
+    }
+
+    /// Deterministic FNV-1a 64-bit model geometry fingerprint so cold sessions reject mismatched models.
+    pub fn model_fingerprint(&self) -> String {
+        let sig = format!(
+            "{}|h={}|l={}|nh={}|nkv={}|hd={}|v={}",
+            self.spec.model_type,
+            self.spec.hidden_size,
+            self.spec.num_hidden_layers,
+            self.spec.num_attention_heads,
+            self.spec.num_key_value_heads,
+            self.spec.head_dim,
+            self.spec.vocab_size
+        );
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in sig.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("{:016x}", h)
+    }
+
+    /// Persist full engine state (`manifest.json` + binary `state.bin`) to `dir` for millisecond
+    /// cold resume across restarts without re-prefilling. Supports ALL composable mixers:
+    /// Attention (`FP32`/`FP16`/`Q8`/`RHT-4`/`RHT-2`), `GatedDeltaNet`, `Mamba-2`, and `PLE`.
+    pub fn save_session(&self, dir: &Path, committed_tokens: &[u32]) -> Result<(), String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create session dir {:?}: {}", dir, e))?;
+
+        let state_path = dir.join("state.bin");
+        let tmp_state = dir.join("state.bin.tmp");
+        let mut sf = std::io::BufWriter::new(
+            std::fs::File::create(&tmp_state).map_err(|e| format!("create {:?}: {}", tmp_state, e))?,
+        );
+        let write_u32 = |w: &mut std::io::BufWriter<std::fs::File>, v: u32| -> Result<(), String> {
+            w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())
+        };
+        let write_u64 = |w: &mut std::io::BufWriter<std::fs::File>, v: u64| -> Result<(), String> {
+            w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())
+        };
+        let write_blob = |w: &mut std::io::BufWriter<std::fs::File>, b: &[u8]| -> Result<(), String> {
+            w.write_all(&(b.len() as u64).to_le_bytes()).map_err(|e| e.to_string())?;
+            w.write_all(b).map_err(|e| e.to_string())
+        };
+
+        sf.write_all(b"SEMVMSS1").map_err(|e| e.to_string())?;
+        write_u64(&mut sf, self.kv_len as u64)?;
+        write_u64(&mut sf, self.rht_mean_prefix_len as u64)?;
+        write_blob(&mut sf, self.norm_out.as_slice::<u8>(self.norm_out.len()))?;
+        write_u32(&mut sf, self.layers.len() as u32)?;
+
+        let n_kv = self.spec.num_key_value_heads;
+        let vec_bytes = self.active_kv_mode.data_bytes_per_vec(self.spec.head_dim);
+        let has_scales = self.active_kv_mode.has_scales();
+
+        for layer in &self.layers {
+            if let Some(ref ple) = layer.ple {
+                sf.write_all(&[1u8]).map_err(|e| e.to_string())?;
+                write_u32(&mut sf, ple.token_hist.len() as u32)?;
+                for &t in &ple.token_hist {
+                    sf.write_all(&t.to_le_bytes()).map_err(|e| e.to_string())?;
+                }
+                write_blob(&mut sf, ple.conv_state.as_slice::<u8>(ple.conv_state.len()))?;
+            } else {
+                sf.write_all(&[0u8]).map_err(|e| e.to_string())?;
+            }
+            match &layer.mixer {
+                LayerMixer::None => sf.write_all(&[0u8]).map_err(|e| e.to_string())?,
+                LayerMixer::Attention {
+                    kv_cap,
+                    oldest_resident,
+                    k_cache,
+                    v_cache,
+                    k_scales,
+                    v_scales,
+                    k_mu,
+                    ..
+                } => {
+                    sf.write_all(&[1u8]).map_err(|e| e.to_string())?;
+                    write_u64(&mut sf, *oldest_resident as u64)?;
+                    write_blob(&mut sf, k_mu.as_slice::<u8>(k_mu.len()))?;
+                    let save_slots = self.kv_len.min(*kv_cap);
+                    write_u32(&mut sf, save_slots as u32)?;
+                    let k_all = k_cache.as_slice::<u8>(n_kv * (*kv_cap) * vec_bytes);
+                    let v_all = v_cache.as_slice::<u8>(n_kv * (*kv_cap) * vec_bytes);
+                    let ks_all = if has_scales { k_scales.as_slice::<u8>(n_kv * (*kv_cap) * 2) } else { &[] };
+                    let vs_all = if has_scales { v_scales.as_slice::<u8>(n_kv * (*kv_cap) * 2) } else { &[] };
+                    for h in 0..n_kv {
+                        let k0 = h * (*kv_cap) * vec_bytes;
+                        let klen = save_slots * vec_bytes;
+                        sf.write_all(&k_all[k0..k0 + klen]).map_err(|e| e.to_string())?;
+                        sf.write_all(&v_all[k0..k0 + klen]).map_err(|e| e.to_string())?;
+                        if has_scales {
+                            let s0 = h * (*kv_cap) * 2;
+                            let slen = save_slots * 2;
+                            sf.write_all(&ks_all[s0..s0 + slen]).map_err(|e| e.to_string())?;
+                            sf.write_all(&vs_all[s0..s0 + slen]).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                LayerMixer::GatedDeltaNet { conv_state, rec_state, .. } => {
+                    sf.write_all(&[2u8]).map_err(|e| e.to_string())?;
+                    write_blob(&mut sf, conv_state.as_slice::<u8>(conv_state.len()))?;
+                    write_blob(&mut sf, rec_state.as_slice::<u8>(rec_state.len()))?;
+                }
+                LayerMixer::Mamba2 { conv_state, ssm_state, .. } => {
+                    sf.write_all(&[3u8]).map_err(|e| e.to_string())?;
+                    write_blob(&mut sf, conv_state.as_slice::<u8>(conv_state.len()))?;
+                    write_blob(&mut sf, ssm_state.as_slice::<u8>(ssm_state.len()))?;
+                }
+            }
+        }
+        sf.flush().map_err(|e| e.to_string())?;
+        drop(sf);
+        std::fs::rename(&tmp_state, &state_path).map_err(|e| format!("rename state.bin: {}", e))?;
+
+        let toks: Vec<String> = committed_tokens.iter().map(|t| t.to_string()).collect();
+        let manifest_json = format!(
+            "{{\n  \"version\": 1,\n  \"model_fingerprint\": \"{}\",\n  \"model_type\": \"{}\",\n  \"kv_len\": {},\n  \"kv_mode\": \"{}\",\n  \"committed_tokens\": [{}]\n}}\n",
+            self.model_fingerprint(),
+            self.spec.model_type,
+            self.kv_len,
+            self.active_kv_mode.name(),
+            toks.join(",")
+        );
+        let tmp_m = dir.join("manifest.json.tmp");
+        let final_m = dir.join("manifest.json");
+        std::fs::write(&tmp_m, manifest_json).map_err(|e| format!("write {:?}: {}", tmp_m, e))?;
+        std::fs::rename(&tmp_m, &final_m).map_err(|e| format!("rename manifest: {}", e))?;
+        Ok(())
+    }
+
+    /// Cold-resume a saved session from `dir` in milliseconds without re-prefilling.
+    /// Validates model fingerprint, KV mode, and `max_seq` before touching GPU buffers.
+    pub fn load_session(&mut self, dir: &Path) -> Result<Vec<u32>, String> {
+        let m_txt = std::fs::read_to_string(dir.join("manifest.json"))
+            .map_err(|e| format!("read session manifest {:?}: {}", dir, e))?;
+        let j = Json::parse(&m_txt)?;
+        let version = j.get("version").and_then(|x| x.as_usize()).unwrap_or(0);
+        if version != 1 {
+            return Err(format!("unsupported session manifest version {} (expected 1)", version));
+        }
+        let fp = j.get("model_fingerprint").and_then(|x| x.as_str()).ok_or("missing model_fingerprint")?;
+        let my_fp = self.model_fingerprint();
+        if fp != my_fp {
+            return Err(format!("session model mismatch: saved={} != loaded={}", fp, my_fp));
+        }
+        let saved_kv_mode = j.get("kv_mode").and_then(|x| x.as_str()).ok_or("missing kv_mode")?;
+        if saved_kv_mode != self.active_kv_mode.name() {
+            return Err(format!(
+                "session kv_mode mismatch: saved='{}' != loaded='{}'",
+                saved_kv_mode,
+                self.active_kv_mode.name()
+            ));
+        }
+        let saved_kv_len = j.get("kv_len").and_then(|x| x.as_usize()).ok_or("missing kv_len")?;
+        if saved_kv_len > self.opts.max_seq {
+            return Err(format!(
+                "session kv_len {} exceeds engine max_seq {}",
+                saved_kv_len, self.opts.max_seq
+            ));
+        }
+        let mut committed_tokens = Vec::new();
+        if let Some(arr) = j.get("committed_tokens").and_then(|x| x.as_arr()) {
+            committed_tokens.reserve(arr.len());
+            for item in arr {
+                if let Some(id) = item.as_usize() {
+                    committed_tokens.push(id as u32);
+                }
+            }
+        }
+
+        let state_path = dir.join("state.bin");
+        let mut sf = std::io::BufReader::new(
+            std::fs::File::open(&state_path).map_err(|e| format!("open {:?}: {}", state_path, e))?,
+        );
+        let read_u32 = |r: &mut std::io::BufReader<std::fs::File>| -> Result<u32, String> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b).map_err(|e| e.to_string())?;
+            Ok(u32::from_le_bytes(b))
+        };
+        let read_u64 = |r: &mut std::io::BufReader<std::fs::File>| -> Result<u64, String> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b).map_err(|e| e.to_string())?;
+            Ok(u64::from_le_bytes(b))
+        };
+        let read_blob_into = |r: &mut std::io::BufReader<std::fs::File>, dst: &mut [u8]| -> Result<(), String> {
+            let len = read_u64(r)? as usize;
+            if len != dst.len() {
+                return Err(format!("session state blob length {} != buffer {}", len, dst.len()));
+            }
+            r.read_exact(dst).map_err(|e| e.to_string())
+        };
+
+        let mut magic = [0u8; 8];
+        sf.read_exact(&mut magic).map_err(|e| e.to_string())?;
+        if &magic != b"SEMVMSS1" {
+            return Err("invalid session state.bin magic".into());
+        }
+        let kv_len = read_u64(&mut sf)? as usize;
+        if kv_len != saved_kv_len {
+            return Err(format!("session state kv_len {} != manifest kv_len {}", kv_len, saved_kv_len));
+        }
+        let rht_mean_prefix_len = read_u64(&mut sf)? as usize;
+        read_blob_into(&mut sf, self.norm_out.as_mut_slice::<u8>(self.norm_out.len()))?;
+        let n_layers = read_u32(&mut sf)? as usize;
+        if n_layers != self.layers.len() {
+            return Err(format!("session layer count {} != {}", n_layers, self.layers.len()));
+        }
+
+        let n_kv = self.spec.num_key_value_heads;
+        let vec_bytes = self.active_kv_mode.data_bytes_per_vec(self.spec.head_dim);
+        let has_scales = self.active_kv_mode.has_scales();
+
+        for layer in &mut self.layers {
+            let mut hp = [0u8; 1];
+            sf.read_exact(&mut hp).map_err(|e| e.to_string())?;
+            if hp[0] == 1 {
+                let Some(ref mut ple) = layer.ple else {
+                    return Err("session has PLE state but loaded model does not".into());
+                };
+                let hl = read_u32(&mut sf)? as usize;
+                ple.token_hist.resize(hl, 0);
+                for x in &mut ple.token_hist {
+                    let mut b = [0u8; 8];
+                    sf.read_exact(&mut b).map_err(|e| e.to_string())?;
+                    *x = i64::from_le_bytes(b);
+                }
+                let cl = ple.conv_state.len();
+                read_blob_into(&mut sf, ple.conv_state.as_mut_slice::<u8>(cl))?;
+            }
+            let mut tag = [0u8; 1];
+            sf.read_exact(&mut tag).map_err(|e| e.to_string())?;
+            match (&mut layer.mixer, tag[0]) {
+                (LayerMixer::None, 0) => {}
+                (
+                    LayerMixer::Attention {
+                        kv_cap,
+                        oldest_resident,
+                        k_cache,
+                        v_cache,
+                        k_scales,
+                        v_scales,
+                        k_mu,
+                        ..
+                    },
+                    1,
+                ) => {
+                    *oldest_resident = read_u64(&mut sf)? as usize;
+                    let mu_len = k_mu.len();
+                    read_blob_into(&mut sf, k_mu.as_mut_slice::<u8>(mu_len))?;
+                    let save_slots = read_u32(&mut sf)? as usize;
+                    if save_slots > *kv_cap {
+                        return Err(format!("session save_slots {} > kv_cap {}", save_slots, *kv_cap));
+                    }
+                    let k_all = k_cache.as_mut_slice::<u8>(n_kv * (*kv_cap) * vec_bytes);
+                    let v_all = v_cache.as_mut_slice::<u8>(n_kv * (*kv_cap) * vec_bytes);
+                    let ks_all = if has_scales { k_scales.as_mut_slice::<u8>(n_kv * (*kv_cap) * 2) } else { &mut [] };
+                    let vs_all = if has_scales { v_scales.as_mut_slice::<u8>(n_kv * (*kv_cap) * 2) } else { &mut [] };
+                    for h in 0..n_kv {
+                        let k0 = h * (*kv_cap) * vec_bytes;
+                        let klen = save_slots * vec_bytes;
+                        sf.read_exact(&mut k_all[k0..k0 + klen]).map_err(|e| e.to_string())?;
+                        sf.read_exact(&mut v_all[k0..k0 + klen]).map_err(|e| e.to_string())?;
+                        if has_scales {
+                            let s0 = h * (*kv_cap) * 2;
+                            let slen = save_slots * 2;
+                            sf.read_exact(&mut ks_all[s0..s0 + slen]).map_err(|e| e.to_string())?;
+                            sf.read_exact(&mut vs_all[s0..s0 + slen]).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                (LayerMixer::GatedDeltaNet { conv_state, rec_state, .. }, 2) => {
+                    let cl = conv_state.len();
+                    let rl = rec_state.len();
+                    read_blob_into(&mut sf, conv_state.as_mut_slice::<u8>(cl))?;
+                    read_blob_into(&mut sf, rec_state.as_mut_slice::<u8>(rl))?;
+                }
+                (LayerMixer::Mamba2 { conv_state, ssm_state, .. }, 3) => {
+                    let cl = conv_state.len();
+                    let sl = ssm_state.len();
+                    read_blob_into(&mut sf, conv_state.as_mut_slice::<u8>(cl))?;
+                    read_blob_into(&mut sf, ssm_state.as_mut_slice::<u8>(sl))?;
+                }
+                (_, t) => return Err(format!("session mixer tag {} mismatch", t)),
+            }
+        }
+
+        self.kv_len = kv_len;
+        self.rht_mean_prefix_len = rht_mean_prefix_len;
+        Ok(committed_tokens)
     }
 
     /// Check whether rewinding KV cache in-place to `new_pos` is mathematically sound:
@@ -8383,6 +8674,91 @@ mod speculative_and_splitk_tests {
         let gpu_out = out_b.as_slice::<f32>(d_inner);
         let max_err = gpu_out.iter().zip(ref_out.iter()).map(|(&a, &b)| (a as f64 - b).abs()).fold(0.0f64, f64::max);
         assert!(max_err < 1e-4, "Mamba-2 Metal vs FP64 reference mismatch: max_err={:e}", max_err);
+    }
+
+    #[test]
+    fn session_save_and_cold_resume_bit_exact() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/qwen2.5-coder-1.5b-4bit");
+        if !base.exists() || MetalCtx::new().is_err() {
+            return;
+        }
+        let tmp_dir = std::env::temp_dir().join(format!("semvm_sess_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let tok = crate::tokenizer::BpeTokenizer::from_path(&base).unwrap();
+        let prompt = "def dijkstra(graph, start):\n    import heapq\n    dist = {start: 0}\n";
+        let pids = tok.encode(prompt);
+
+        let mut eng1 = UniversalEngine::load(
+            &base,
+            UniversalOptions {
+                max_seq: 1024,
+                sparse_alpha: 0.0,
+                use_spectral_head: false,
+                slab_manifest: None,
+                kv_mode: KvCacheMode::Rht4,
+                profile: "auto".into(),
+                ram_budget_gb: None,
+                io_threads: 2,
+            },
+        )
+        .unwrap();
+        eng1.prefill(&pids).unwrap();
+        eng1.save_session(&tmp_dir, &pids).unwrap();
+
+        let mut live = vec![eng1.current_greedy().unwrap()];
+        let mut cur = live[0];
+        for _ in 1..16 {
+            cur = eng1.step_greedy(cur).unwrap();
+            live.push(cur);
+        }
+
+        // Cold resume in a fresh engine instance -> bit-exact match in milliseconds!
+        let mut eng2 = UniversalEngine::load(
+            &base,
+            UniversalOptions {
+                max_seq: 1024,
+                sparse_alpha: 0.0,
+                use_spectral_head: false,
+                slab_manifest: None,
+                kv_mode: KvCacheMode::Rht4,
+                profile: "auto".into(),
+                ram_budget_gb: None,
+                io_threads: 2,
+            },
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let restored = eng2.load_session(&tmp_dir).unwrap();
+        let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(restored, pids);
+        let mut resumed = vec![eng2.current_greedy().unwrap()];
+        let mut cur2 = resumed[0];
+        for _ in 1..16 {
+            cur2 = eng2.step_greedy(cur2).unwrap();
+            resumed.push(cur2);
+        }
+        eprintln!("SESSION_COLD_RESUME: {} tok in {:.2} ms | exact={}", pids.len(), load_ms, resumed == live);
+        assert_eq!(resumed, live, "cold-resumed session must match live generation bit-for-bit");
+
+        // Mismatched KV mode must fail cleanly without corrupting state
+        let mut eng_bad = UniversalEngine::load(
+            &base,
+            UniversalOptions {
+                max_seq: 1024,
+                sparse_alpha: 0.0,
+                use_spectral_head: false,
+                slab_manifest: None,
+                kv_mode: KvCacheMode::Fp16,
+                profile: "auto".into(),
+                ram_budget_gb: None,
+                io_threads: 2,
+            },
+        )
+        .unwrap();
+        assert!(eng_bad.load_session(&tmp_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
 

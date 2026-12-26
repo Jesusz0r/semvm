@@ -41,6 +41,7 @@ pub struct ServeConfig {
     pub sparse_alpha: f32,
     pub use_spectral: bool,
     pub capabilities: EffectSet,
+    pub session_dir: Option<std::path::PathBuf>,
 }
 
 struct ServerState {
@@ -55,6 +56,7 @@ struct ServerState {
     cached_tokens: Vec<u32>,
     sys_snapshot: Option<EngineStateSnapshot>,
     last_snapshot: Option<EngineStateSnapshot>,
+    session_dir: Option<std::path::PathBuf>,
     total_requests: u64,
     total_gen_tokens: u64,
 }
@@ -1737,6 +1739,15 @@ fn handle_generate_request(
         };
         write_http_json(stream, "200 OK", &resp_body);
     }
+
+    // Auto-checkpoint persistent session AFTER flushing client response (0 ms client latency!)
+    if let Some(ref sdir) = state.session_dir {
+        if !state.cached_tokens.is_empty() {
+            if let Err(e) = state.engine.save_session(sdir, &state.cached_tokens) {
+                eprintln!("[semvm-serve] warning: failed to save session {:?}: {}", sdir, e);
+            }
+        }
+    }
 }
 
 pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
@@ -1760,7 +1771,7 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
     };
 
     let tok = BpeTokenizer::from_path(model_dir)?;
-    let engine = UniversalEngine::load(
+    let mut engine = UniversalEngine::load(
         model_dir,
         UniversalOptions {
             max_seq: cfg.ctx_size,
@@ -1774,6 +1785,24 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
         },
     )?;
 
+    let mut resumed_tokens = Vec::new();
+    let mut initial_last_snap = None;
+    if let Some(ref sdir) = cfg.session_dir {
+        if sdir.join("manifest.json").exists() {
+            let tr = Instant::now();
+            resumed_tokens = engine.load_session(sdir)?;
+            if engine.has_recurrent_layers() {
+                initial_last_snap = Some(engine.capture_snapshot(&resumed_tokens));
+            }
+            println!(
+                "  Cold Resume  : {} tokens restored from {} in {:.1} ms",
+                resumed_tokens.len(),
+                sdir.display(),
+                tr.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+    }
+
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {}: {}", addr, e))?;
     let metal_mb = engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0);
@@ -1783,6 +1812,9 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
     println!("  Profile      : {} | KV={}", engine.active_profile, engine.active_kv_mode.name());
     println!("  Chat Template: {}", if tok.chat_template.is_some() { "Native Jinja2 AST" } else { "Family fallback" });
     println!("  Context Win  : {} tokens (Prefix Reuse: {})", cfg.ctx_size, if engine.has_recurrent_layers() { "Recurrent Snapshot ON" } else { "KV Rewind ON" });
+    if let Some(ref sdir) = cfg.session_dir {
+        println!("  Session Dir  : {} (auto-checkpoint ON)", sdir.display());
+    }
     println!("  Metal RAM    : {:.1} MB", metal_mb);
     println!("  Capabilities : [{}]", cfg.capabilities.to_names().join(", "));
     println!("  Endpoints    : /v1/chat/completions (incl. tools), /v1/completions, /v1/models, /api/chat, /api/generate, /api/tags, /health");
@@ -1796,9 +1828,10 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
         tok,
         trie: None,
         engine,
-        cached_tokens: Vec::new(),
+        cached_tokens: resumed_tokens,
         sys_snapshot: None,
-        last_snapshot: None,
+        last_snapshot: initial_last_snap,
+        session_dir: cfg.session_dir,
         total_requests: 0,
         total_gen_tokens: 0,
     };
