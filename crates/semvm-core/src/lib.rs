@@ -3,6 +3,7 @@ pub mod certify;
 pub mod effects;
 pub mod gdn;
 pub mod eval;
+pub mod kvdrift;
 pub mod search;
 pub mod slab;
 pub mod sql_vm;
