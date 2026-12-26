@@ -123,6 +123,33 @@ pub fn oracle_decision_slow<V: SemanticVM>(vm: &V, trie: &TokenTrie) -> Semantic
     SemanticDecision::from_exact_set(&oracle_acceptable_ids_slow(vm, trie))
 }
 
+/// Relay §7 capability contract (extracted in T6 once two real paths —
+/// TypedPipe/SqlVM sparse-head gating and the shared semantic planner —
+/// proved to rely on the same exhaustiveness claim). A VM declares
+/// `EXACT_FRONTIER` only where its Tier-2 frontier is provably the complete
+/// admissible set (oracle-validated per cursor class in T1.1 tests);
+/// everywhere else it is `OPAQUE` and planners must use the dense path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VmCapabilities {
+    bits: u32,
+}
+
+impl VmCapabilities {
+    /// No certified frontier: dense/conventional path only.
+    pub const OPAQUE: Self = Self { bits: 0 };
+    /// `frontier()` is exhaustive at the current cursor: Tier-2 masks may
+    /// be treated as the complete admissible set (sparse head, forced-skip).
+    pub const EXACT_FRONTIER: Self = Self { bits: 1 << 0 };
+
+    pub fn contains(&self, other: Self) -> bool {
+        self.bits & other.bits == other.bits
+    }
+
+    pub fn is_opaque(&self) -> bool {
+        self.bits == 0
+    }
+}
+
 /// Pluggable Semantic Virtual Machine interface.
 ///
 /// Any domain-specific semantic validator (bidirectional type-checker, SQL schema resolver,
@@ -159,6 +186,17 @@ pub trait SemanticVM: Clone {
     /// to skip dense `lm_head` completely via Metal `sparse_lm_head_q4` with ZERO accuracy loss.
     fn is_exact_sparse_slot(&self) -> bool {
         false
+    }
+
+    /// Relay §7 capabilities. Default derivation: the exact-slot claim
+    /// (`is_exact_sparse_slot`) is the single source for `EXACT_FRONTIER`.
+    /// VMs may override to declare finer-grained capabilities later.
+    fn capabilities(&self) -> VmCapabilities {
+        if self.is_exact_sparse_slot() {
+            VmCapabilities::EXACT_FRONTIER
+        } else {
+            VmCapabilities::OPAQUE
+        }
     }
 
     /// Optional progress score in `[0.0, 1.0]` used to break ties between branches.

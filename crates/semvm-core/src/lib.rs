@@ -1215,6 +1215,43 @@ return concat(user.name, ":" + tag);"#;
     }
 
     #[test]
+    fn relay_t6_capabilities_gate_planner_and_sparse_mask() {
+        // T6 (Relay §7): one capability contract (`EXACT_FRONTIER`) drives
+        // both the semantic planner and the sparse-head mask gate.
+        use crate::vm::VmCapabilities;
+
+        let vocab: Vec<&[u8]> = vec![
+            b"<eos>", b"return", b" ", b"user", b" user", b"user.", b"order", b"or",
+            b"g.", b"name", b"name;", b"age", b"age;", b";", b".",
+        ];
+        let pairs: Vec<(&[u8], u32)> =
+            vocab.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+        let schema = parse_schema_spec(sample_schema_spec()).unwrap();
+
+        // Exact slot (AfterDot): capability present, planner certifies a set.
+        let mut vm = TypedPipeVM::new(schema.clone());
+        vm.advance_bytes(b"return user.").unwrap();
+        assert!(vm.capabilities().contains(VmCapabilities::EXACT_FRONTIER));
+        let mut ctrl = SearchController::new(vm, vocab.len(), SearchConfig::default());
+        let dec = ctrl.plan_semantic_decision(&trie);
+        assert!(dec.is_exact(), "exact slot must classify exactly, got {dec:?}");
+        assert!(ctrl.prepare_sparse_mask(&trie) > 0, "sparse mask gate must open on exact slot");
+
+        // Non-exact slot (statement start): opaque, planner unrestricted,
+        // sparse mask closed — even though Tier2 could project candidates.
+        let vm = TypedPipeVM::new(schema);
+        assert!(vm.capabilities().is_opaque());
+        let mut ctrl = SearchController::new(vm, vocab.len(), SearchConfig::default());
+        assert_eq!(ctrl.plan_semantic_decision(&trie), crate::vm::SemanticDecision::Unrestricted);
+        assert_eq!(ctrl.prepare_sparse_mask(&trie), 0);
+
+        // Capability derivation is exactly the VM's exact-slot claim.
+        assert_eq!(VmCapabilities::EXACT_FRONTIER.contains(VmCapabilities::EXACT_FRONTIER), true);
+        assert_eq!(VmCapabilities::OPAQUE.contains(VmCapabilities::EXACT_FRONTIER), false);
+    }
+
+    #[test]
     fn blood_effects_capabilities_refinements_and_def_cache() {
         use crate::effects::{CapabilityPolicy, DefCache, EffectSet, ParamRefinement, ToolInvariant};
         use crate::tool_vm::{ParamType, ToolCallVM, ToolParam, ToolSpec};

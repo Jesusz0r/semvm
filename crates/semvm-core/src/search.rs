@@ -13,7 +13,9 @@
 
 use crate::effects::{DefCache, VerifyRecord};
 use crate::trie::{TokenMask, TokenTrie};
-use crate::vm::{MaskConfig, MaskEngine, MaskTelemetry, SemanticDecision, SemanticVM};
+use crate::vm::{
+    MaskConfig, MaskEngine, MaskTelemetry, SemanticDecision, SemanticVM, VmCapabilities,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SearchConfig {
@@ -209,8 +211,9 @@ impl<V: SemanticVM> SearchController<V> {
     }
 
     /// Relay §2 planner (v1 certification rule, shared by T1.2 observation
-    /// and T1.3 head-skipping): a slot is certified only when the VM itself
-    /// declares its frontier exhaustive via `is_exact_sparse_slot()`. The
+    /// and T1.3 head-skipping): a slot is certified only when the VM declares
+    /// the `EXACT_FRONTIER` capability (T6: single contract, also gating
+    /// `prepare_sparse_mask`). The
     /// Tier-2 mask is then computed on the scratch `obs_mask` (the operative
     /// mask and VM state are untouched) and classified as a complete set.
     /// Tier2 == slow-oracle equality on such slots is pinned by T1.1 tests
@@ -218,7 +221,7 @@ impl<V: SemanticVM> SearchController<V> {
     /// declare exact (e.g. TypedPipe `AfterValue`, SqlVM `WhereRhs`) always
     /// classify as `Unrestricted` here.
     pub fn plan_semantic_decision(&mut self, trie: &TokenTrie) -> SemanticDecision {
-        if !self.vm.is_exact_sparse_slot() {
+        if !self.vm.capabilities().contains(VmCapabilities::EXACT_FRONTIER) {
             return SemanticDecision::Unrestricted;
         }
         let _ = self
@@ -590,7 +593,9 @@ impl<V: SemanticVM> SearchController<V> {
     /// Returns `|allowed_ids|`. If `<= max_sparse` (e.g. 4096), caller skips dense 122 MB `lm_head`
     /// completely and runs Metal `sparse_lm_head_q4` ONLY on `current_allowed_ids()`!
     pub fn prepare_sparse_mask(&mut self, trie: &TokenTrie) -> usize {
-        if self.emitted_tokens.len() >= self.config.max_steps || !self.vm.is_exact_sparse_slot() {
+        if self.emitted_tokens.len() >= self.config.max_steps
+            || !self.vm.capabilities().contains(VmCapabilities::EXACT_FRONTIER)
+        {
             self.mask.clear();
             return 0;
         }
