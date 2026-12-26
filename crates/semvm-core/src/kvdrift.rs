@@ -249,9 +249,9 @@ pub fn output_error_bound(z_attended: f64, log_r: f64, m_omitted: f64, y_attende
 ///
 /// `z_attended` MUST be <= the true attended mass (same shift), or the
 /// epsilon certificate is void — see the module contract for the
-/// two-pass kernel recipe. Complexity is O(pages^2) bound evaluations
-/// (trial vectors are cloned per candidate); adequate for core
-/// measurement, a kernel implementation needs incremental logsumexp.
+/// two-pass kernel recipe. Complexity is O(pages log pages): one sort
+/// plus O(1) incremental logsumexp/omitted-max updates per candidate
+/// (no trial-vector clones).
 pub fn select_pages_to_attend(
     metas: &[PageDriftMeta],
     q: &[f64],
@@ -267,25 +267,39 @@ pub fn select_pages_to_attend(
     }
     let uppers: Vec<f64> = metas.iter().map(|m| page_drift_upper_bound(m, q, alpha)).collect();
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| uppers[a].total_cmp(&uppers[b]));
-    let mut omitted_bounds: Vec<f64> = Vec::new();
-    let mut omitted_counts: Vec<usize> = Vec::new();
+    order.sort_by(|&a, &b| uppers[a].total_cmp(&uppers[b]).then(a.cmp(&b)));
+    // Incremental logsumexp over omitted terms ln(n_p) + U_p, maintained
+    // as (max_term, sum exp(term - max_term)) so each trial is O(1).
+    let mut omit_max = f64::NEG_INFINITY;
+    let mut omit_sum = 0.0f64;
     let mut omitted_m: f64 = 0.0;
     for &p in &order {
         if !uppers[p].is_finite() {
             continue;
         }
-        let mut trial_bounds = omitted_bounds.clone();
-        trial_bounds.push(uppers[p]);
-        let mut trial_counts = omitted_counts.clone();
-        trial_counts.push(metas[p].n_visible);
-        let log_r = omitted_log_mass(&trial_bounds, &trial_counts);
+        let term = if metas[p].n_visible == 0 {
+            f64::NEG_INFINITY
+        } else {
+            (metas[p].n_visible as f64).ln() + uppers[p]
+        };
+        let (trial_max, trial_sum) = if term == f64::NEG_INFINITY && omit_max == f64::NEG_INFINITY {
+            (omit_max, omit_sum)
+        } else if term > omit_max {
+            (term, omit_sum * (omit_max - term).exp() + 1.0)
+        } else {
+            (omit_max, omit_sum + (term - omit_max).exp())
+        };
+        let log_r = if trial_max == f64::NEG_INFINITY {
+            f64::NEG_INFINITY
+        } else {
+            trial_max + trial_sum.ln()
+        };
         let trial_m = omitted_m.max(metas[p].max_value_norm);
         let err = output_error_bound(z_attended, log_r, trial_m, y_attended_norm);
         if err <= epsilon {
             attend[p] = false;
-            omitted_bounds = trial_bounds;
-            omitted_counts = trial_counts;
+            omit_max = trial_max;
+            omit_sum = trial_sum;
             omitted_m = trial_m;
         }
     }
@@ -421,6 +435,63 @@ mod tests {
         // Alpha mismatch inside selection: every page fails closed.
         let mask = select_pages_to_attend(&metas, &q, 2.0, 10.0, 1.0, 100.0);
         assert_eq!(mask, vec![true; 3]);
+    }
+
+    #[test]
+    fn incremental_selection_matches_from_scratch_greedy() {
+        // Reference greedy recomputes logsumexp from scratch per trial
+        // (the pre-incremental implementation); masks must agree.
+        fn reference_select(metas: &[PageDriftMeta], q: &[f64], alpha: f64, z: f64, yn: f64, eps: f64) -> Vec<bool> {
+            let n = metas.len();
+            let mut attend = vec![true; n];
+            let uppers: Vec<f64> = metas.iter().map(|m| page_drift_upper_bound(m, q, alpha)).collect();
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&a, &b| uppers[a].total_cmp(&uppers[b]).then(a.cmp(&b)));
+            let mut bounds: Vec<f64> = Vec::new();
+            let mut counts: Vec<usize> = Vec::new();
+            let mut m_omit = 0.0f64;
+            for &p in &order {
+                if !uppers[p].is_finite() {
+                    continue;
+                }
+                let mut tb = bounds.clone();
+                tb.push(uppers[p]);
+                let mut tc = counts.clone();
+                tc.push(metas[p].n_visible);
+                let log_r = omitted_log_mass(&tb, &tc);
+                let tm = m_omit.max(metas[p].max_value_norm);
+                if output_error_bound(z, log_r, tm, yn) <= eps {
+                    attend[p] = false;
+                    bounds = tb;
+                    counts = tc;
+                    m_omit = tm;
+                }
+            }
+            attend
+        }
+        let (d, dv, n) = (16usize, 8usize, 16usize);
+        let alpha = 0.25f64;
+        let mut rng = Rng(0x11C3_5EED);
+        for trial in 0..60 {
+            let npages = 24usize;
+            let q_ref = rng.vec(d, 1.0);
+            let q = rng.vec(d, 1.0);
+            let mut metas: Vec<PageDriftMeta> = Vec::with_capacity(npages);
+            for _ in 0..npages {
+                let keys: Vec<f64> = (0..n * d).map(|_| rng.gauss() * 2.0).collect();
+                let vals: Vec<f64> = (0..n * dv).map(|_| rng.gauss() * 0.3).collect();
+                let mut m = page_drift_metadata(&keys, &vals, d, dv).unwrap();
+                if trial % 3 != 0 {
+                    assert!(refresh_page(&mut m, &keys, &q_ref, alpha));
+                }
+                metas.push(m);
+            }
+            for &eps in &[0.0f64, 0.05, 0.3, 2.0] {
+                let got = select_pages_to_attend(&metas, &q, alpha, 50.0, 1.5, eps);
+                let want = reference_select(&metas, &q, alpha, 50.0, 1.5, eps);
+                assert_eq!(got, want, "mask mismatch trial={trial} eps={eps}");
+            }
+        }
     }
 
     #[test]
