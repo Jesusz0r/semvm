@@ -320,23 +320,35 @@ pub fn compile_moe_slab_native(model_dir: &Path, mode: &str) -> Result<std::path
     let slab_path = cache_dir.join(slab_name);
     let manifest_path = cache_dir.join(manifest_name);
 
-    // Compute exact slice byte offsets for 1 expert record (g=64, F16 scales/biases)
-    let gw_len = moe_inter * (hidden_size / 64) * (bits as usize * 8);
-    let gs_len = moe_inter * (hidden_size / 64) * 2;
-    let dw_len = hidden_size * (moe_inter / 64) * (bits as usize * 8);
-    let ds_len = hidden_size * (moe_inter / 64) * 2;
+    // Compute exact slice byte offsets for 1 expert record (g=64, F16 scales/biases).
+    // All dimensions come from model config: checked arithmetic only, and
+    // divisibility by the group size is required (truncating division
+    // would silently lay out a wrong record format).
+    if hidden_size % 64 != 0 || moe_inter % 64 != 0 {
+        return Err("hidden_size and moe_intermediate_size must be divisible by 64".into());
+    }
+    let cmul = |a: usize, b: usize| -> Result<usize, String> {
+        a.checked_mul(b).ok_or_else(|| "slab layout overflow".to_string())
+    };
+    let cadd = |a: usize, b: usize| -> Result<usize, String> {
+        a.checked_add(b).ok_or_else(|| "slab layout overflow".to_string())
+    };
+    let gw_len = cmul(cmul(moe_inter, hidden_size / 64)?, bits as usize * 8)?;
+    let gs_len = cmul(cmul(moe_inter, hidden_size / 64)?, 2)?;
+    let dw_len = cmul(cmul(hidden_size, moe_inter / 64)?, bits as usize * 8)?;
+    let ds_len = cmul(cmul(hidden_size, moe_inter / 64)?, 2)?;
     let offsets = [
         0usize,
         gw_len,
-        gw_len + gs_len,
-        gw_len + 2 * gs_len,
-        2 * gw_len + 2 * gs_len,
-        2 * gw_len + 3 * gs_len,
-        2 * gw_len + 4 * gs_len,
-        2 * gw_len + 4 * gs_len + dw_len,
-        2 * gw_len + 4 * gs_len + dw_len + ds_len,
+        cadd(gw_len, gs_len)?,
+        cadd(gw_len, cmul(gs_len, 2)?)?,
+        cadd(cmul(gw_len, 2)?, cmul(gs_len, 2)?)?,
+        cadd(cmul(gw_len, 2)?, cmul(gs_len, 3)?)?,
+        cadd(cmul(gw_len, 2)?, cmul(gs_len, 4)?)?,
+        cadd(cadd(cmul(gw_len, 2)?, cmul(gs_len, 4)?)?, dw_len)?,
+        cadd(cadd(cmul(gw_len, 2)?, cmul(gs_len, 4)?)?, cadd(dw_len, ds_len)?)?,
     ];
-    let record_bytes = 2 * gw_len + 4 * gs_len + dw_len + 2 * ds_len;
+    let record_bytes = cadd(cadd(cmul(gw_len, 2)?, cmul(gs_len, 4)?)?, cadd(dw_len, cmul(ds_len, 2)?)?)?;
 
     let mut out_file = File::create(&slab_path).map_err(|e| format!("create {:?}: {}", slab_path, e))?;
     let n_threads = std::thread::available_parallelism()
@@ -350,7 +362,10 @@ pub fn compile_moe_slab_native(model_dir: &Path, mode: &str) -> Result<std::path
             .is_some();
 
         // Parallelize across all experts in layer `l` using direct range `pread()` (works on 5GB+ shards!)
-        let mut layer_buf = vec![0u8; num_experts * record_bytes];
+        let layer_bytes = num_experts
+            .checked_mul(record_bytes)
+            .ok_or("slab layer buffer overflow")?;
+        let mut layer_buf = vec![0u8; layer_bytes];
         let next_e = std::sync::atomic::AtomicUsize::new(0);
         let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
         let layer_ptr = layer_buf.as_mut_ptr() as usize;
@@ -460,7 +475,13 @@ pub fn compile_moe_slab_native(model_dir: &Path, mode: &str) -> Result<std::path
                             rec.extend_from_slice(&qs);
                             rec.extend_from_slice(&qb);
                         }
-                        debug_assert_eq!(rec.len(), record_bytes);
+                        if rec.len() != record_bytes {
+                            return Err(format!(
+                                "expert record length {} != layout {} (config/shape mismatch)",
+                                rec.len(),
+                                record_bytes
+                            ));
+                        }
                         unsafe {
                             let dst = (layer_ptr as *mut u8).add(e * record_bytes);
                             std::ptr::copy_nonoverlapping(rec.as_ptr(), dst, record_bytes);

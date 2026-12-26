@@ -570,7 +570,7 @@ impl BpeTokenizer {
     }
 
     pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
-        let mut bytes = Vec::with_capacity(ids.len() * 4);
+        let mut bytes = Vec::with_capacity(ids.len().saturating_mul(4).min(1 << 20));
         for &id in ids {
             let idx = id as usize;
             if idx >= self.id_to_bytes.len() {
@@ -784,8 +784,11 @@ impl BpeTokenizer {
 
     pub fn build_trie(&self, model_vocab_size: usize) -> TokenTrie {
         let total = model_vocab_size.max(self.vocab_size);
-        let mut pairs: Vec<(&[u8], u32)> = Vec::with_capacity(self.vocab_size);
-        for id in 0..self.vocab_size {
+        // vocab_size comes from parsed tokenizer data: never preallocate
+        // or index beyond the byte table we actually loaded.
+        let n_ids = self.vocab_size.min(self.id_to_bytes.len());
+        let mut pairs: Vec<(&[u8], u32)> = Vec::with_capacity(n_ids);
+        for id in 0..n_ids {
             if self.special_ids.contains_key(&(id as u32)) {
                 continue;
             }

@@ -252,13 +252,17 @@ impl MetalBuf {
 
     #[inline]
     pub fn as_slice<T: Copy>(&self, count: usize) -> &[T] {
-        debug_assert!(count * std::mem::size_of::<T>() <= self.len());
+        // Clamp instead of trusting count: an over-long count in release
+        // would fabricate a slice past the buffer (UB on read).
+        let max_count = self.len() / std::mem::size_of::<T>().max(1);
+        let count = count.min(max_count);
         unsafe { std::slice::from_raw_parts(self.as_ptr() as *const T, count) }
     }
 
     #[inline]
     pub fn as_mut_slice<T: Copy>(&mut self, count: usize) -> &mut [T] {
-        debug_assert!(count * std::mem::size_of::<T>() <= self.len());
+        let max_count = self.len() / std::mem::size_of::<T>().max(1);
+        let count = count.min(max_count);
         unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr() as *mut T, count) }
     }
 

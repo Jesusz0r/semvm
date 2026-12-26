@@ -74,7 +74,7 @@ pub struct TensorMeta {
 #[allow(dead_code)]
 impl TensorMeta {
     pub fn nbytes(&self) -> usize {
-        self.data_end - self.data_start
+        self.data_end.saturating_sub(self.data_start)
     }
 }
 
@@ -186,7 +186,9 @@ impl SafetensorsFile {
             return Err(format!("truncated safetensors header in {:?}", path));
         }
         let header_len = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
-        let data_base = 8 + header_len;
+        let data_base = 8usize
+            .checked_add(header_len)
+            .ok_or_else(|| format!("corrupt safetensors header_len {} in {:?}", header_len, path))?;
         if data_base > raw.len() {
             return Err(format!("corrupt safetensors header_len {} in {:?}", header_len, path));
         }
@@ -220,6 +222,15 @@ impl SafetensorsFile {
             }
             let s = offs[0].as_usize().ok_or("bad offset start")?;
             let e = offs[1].as_usize().ok_or("bad offset end")?;
+            // Reject corrupt ranges at open: every reader computes e-s and
+            // data_base+offset unchecked, and tensors beyond the mmap
+            // window are still legal here (pread path reads them).
+            if e < s {
+                return Err(format!("invalid data_offsets for '{}': end < start", k));
+            }
+            data_base
+                .checked_add(e)
+                .ok_or_else(|| format!("data_offsets overflow for '{}'", k))?;
             tensors.insert(
                 k.clone(),
                 TensorMeta {
@@ -242,9 +253,15 @@ impl SafetensorsFile {
             .tensors
             .get(name)
             .ok_or_else(|| format!("tensor '{}' not found", name))?;
-        let start = self.data_base + meta.data_start;
-        let end = self.data_base + meta.data_end;
-        if end > self.mmap.len {
+        let start = self
+            .data_base
+            .checked_add(meta.data_start)
+            .ok_or_else(|| format!("tensor '{}' offset overflow", name))?;
+        let end = self
+            .data_base
+            .checked_add(meta.data_end)
+            .ok_or_else(|| format!("tensor '{}' offset overflow", name))?;
+        if end > self.mmap.len || start > end {
             return Err(format!(
                 "tensor '{}' exceeds partial mmap window (use read_tensor_range for >1GB shards)",
                 name
@@ -277,10 +294,12 @@ impl SafetensorsFile {
         }
         if !dst.is_empty() {
             let file_off = self.data_base + meta.data_start + rel_offset;
-            if self.mmap.use_nocache_pread || file_off + dst.len() > self.mmap.len {
+            let end = file_off.checked_add(dst.len());
+            let in_window = matches!(end, Some(e) if e <= self.mmap.len);
+            if self.mmap.use_nocache_pread || !in_window {
                 self.mmap.read_exact_at(file_off, dst.as_mut_ptr(), dst.len())?;
             } else {
-                dst.copy_from_slice(&self.mmap.bytes()[file_off..file_off + dst.len()]);
+                dst.copy_from_slice(&self.mmap.bytes()[file_off..end.unwrap()]);
             }
         }
         Ok(meta.clone())
@@ -306,10 +325,12 @@ impl SafetensorsFile {
         let mut buf = ctx.alloc_uninit(nbytes)?;
         if nbytes > 0 {
             let file_off = self.data_base + meta.data_start;
-            if self.mmap.use_nocache_pread {
+            let end = file_off.checked_add(nbytes);
+            let in_window = matches!(end, Some(e) if e <= self.mmap.len);
+            if self.mmap.use_nocache_pread || !in_window {
                 self.mmap.read_exact_at(file_off, buf.as_mut_ptr(), nbytes)?;
             } else {
-                let bytes = &self.mmap.bytes()[file_off..file_off + nbytes];
+                let bytes = &self.mmap.bytes()[file_off..end.unwrap()];
                 unsafe {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr(), nbytes);
                 }
