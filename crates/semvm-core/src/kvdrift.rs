@@ -668,7 +668,6 @@ mod kv_measurement_tests {
                 assert!(refresh_page(m, &keys[p * page * d..(p + 1) * page * d], &queries[0], alpha, 0));
             }
             let (mut prune_sum, mut err_sum, mut slack_sum, mut slack_n) = (0f64, 0f64, 0f64, 0usize);
-            let mut tight_prune_sum = 0.0f64;
             for (t, q) in queries.iter().enumerate() {
                 let scores: Vec<f64> = (0..seq)
                     .map(|i| alpha * keys[i * d..(i + 1) * d].iter().zip(q.iter()).map(|(a, b)| a * b).sum::<f64>())
@@ -679,7 +678,7 @@ mod kv_measurement_tests {
                 let y_full: Vec<f64> = (0..dv)
                     .map(|j| vals.iter().skip(j).step_by(dv).zip(w.iter()).map(|(v, x)| v * x).sum::<f64>() / w.iter().sum::<f64>())
                     .collect();
-                let mut attend = select_pages_to_attend(&metas, q, &history, alpha, z_all, norm(&y_full), eps);
+                let attend = select_pages_to_attend(&metas, q, &history, alpha, z_all, norm(&y_full), eps);
                 // Slack of omitted pages at selection time.
                 for p in 0..metas.len() {
                     if !attend[p] {
@@ -720,93 +719,6 @@ mod kv_measurement_tests {
                 );
                 prune_sum += 1.0 - kept as f64 / seq as f64;
                 err_sum += err;
-                if eps == 0.05 {
-                    // Two-pass tightened expansion: the greedy pass stopped
-                    // under the loose (M + ||y_A||) bound. Retry the remaining
-                    // attended pages (ascending upper) against the exact
-                    // omitted-set bound max_i ||v_i - y_A|| * R/(Z_A + R),
-                    // recomputing y_A per tentative omission. A tentative
-                    // omission is accepted only while the tightened bound
-                    // stays <= eps; the first rejection stops the pass
-                    // (later candidates have larger uppers). The attended
-                    // refresh below uses the EXPANDED mask.
-                    let mut att_num = vec![0.0f64; dv];
-                    for i in 0..seq {
-                        if w_att[i] > 0.0 {
-                            for j in 0..dv {
-                                att_num[j] += w_att[i] * vals[i * dv + j];
-                            }
-                        }
-                    }
-                    let mut z_att_w: f64 = w_att.iter().sum();
-                    let mut omit_bounds: Vec<f64> = uppers.iter().zip(attend.iter()).filter(|(_, a)| !**a).map(|(u, _)| *u).collect();
-                    let mut omit_counts: Vec<usize> = counts.iter().zip(attend.iter()).filter(|(_, a)| !**a).map(|(c, _)| *c).collect();
-                    let mut candidates: Vec<usize> = (0..metas.len()).filter(|&p| attend[p] && uppers[p].is_finite()).collect();
-                    candidates.sort_by(|&a, &b| uppers[a].total_cmp(&uppers[b]).then(a.cmp(&b)));
-                    for &cand in &candidates {
-                        let mut new_num = att_num.clone();
-                        let mut page_w = 0.0f64;
-                        for i in cand * page..(cand + 1) * page {
-                            page_w += w[i];
-                            for j in 0..dv {
-                                new_num[j] -= w[i] * vals[i * dv + j];
-                            }
-                        }
-                        let new_z_w = z_att_w - page_w;
-                        if new_z_w <= 0.0 {
-                            break;
-                        }
-                        let y_new: Vec<f64> = new_num.iter().map(|x| x / new_z_w).collect();
-                        let mut m_prime = 0.0f64;
-                        for p in 0..metas.len() {
-                            if !attend[p] || p == cand {
-                                for i in p * page..(p + 1) * page {
-                                    let dist: f64 = (0..dv).map(|j| { let dd = vals[i * dv + j] - y_new[j]; dd * dd }).sum::<f64>().sqrt();
-                                    if dist > m_prime {
-                                        m_prime = dist;
-                                    }
-                                }
-                            }
-                        }
-                        let mut tb = omit_bounds.clone();
-                        tb.push(uppers[cand]);
-                        let mut tc = omit_counts.clone();
-                        tc.push(counts[cand]);
-                        let log_r_new = omitted_log_mass(&tb, &tc);
-                        let bound_tight = output_error_bound(new_z_w * gmax.exp(), log_r_new, m_prime, 0.0);
-                        if bound_tight <= eps {
-                            attend[cand] = false;
-                            att_num = new_num;
-                            z_att_w = new_z_w;
-                            omit_bounds = tb;
-                            omit_counts = tc;
-                        } else {
-                            break;
-                        }
-                    }
-                    // Final tightened validity on the expanded set.
-                    let y_tight: Vec<f64> = att_num.iter().map(|x| x / z_att_w).collect();
-                    let mut m_final = 0.0f64;
-                    for p in 0..metas.len() {
-                        if !attend[p] {
-                            for i in p * page..(p + 1) * page {
-                                let dist: f64 = (0..dv).map(|j| { let dd = vals[i * dv + j] - y_tight[j]; dd * dd }).sum::<f64>().sqrt();
-                                if dist > m_final {
-                                    m_final = dist;
-                                }
-                            }
-                        }
-                    }
-                    let log_r_final = omitted_log_mass(&omit_bounds, &omit_counts);
-                    let bound_final = output_error_bound(z_att_w * gmax.exp(), log_r_final, m_final, 0.0);
-                    let err_tight = y_full.iter().zip(y_tight.iter()).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
-                    assert!(
-                        err_tight <= bound_final * (1.0 + 1e-6) + 1e-12,
-                        "tightened bound violated: err={err_tight} bound={bound_final} step={t}"
-                    );
-                    let kept_tight: usize = attend.iter().zip(counts.iter()).map(|(a, c)| if *a { *c } else { 0 }).sum();
-                    tight_prune_sum += 1.0 - kept_tight as f64 / seq as f64;
-                }
                 // Attended pages refresh for free (kernel computed scores).
                 for (p, m) in metas.iter_mut().enumerate() {
                     if attend[p] {
@@ -823,7 +735,6 @@ mod kv_measurement_tests {
             );
             if eps == 0.05 {
                 gate_prune = prune_sum / nsteps;
-                eprintln!("DRIFT-TIGHT prune={:.3} (two-pass tightened M' expansion over greedy {:.3})", tight_prune_sum / nsteps, gate_prune);
             }
         }
         // Oracle calibration: refresh every page at the current query
