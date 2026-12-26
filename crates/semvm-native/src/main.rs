@@ -1302,6 +1302,17 @@ mod tests {
             assert!(rendered.contains("<|im_start|>user\nWhat is 2+2?<|im_end|>"));
             assert!(rendered.contains("get_weather"));
         }
+
+        // 5. Real Ornith-1.5-9B 150-line chat_template.jinja (3-part slice [::-1] + safe + sequence + loop.previtem!)
+        let ornith_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/ornith-1.5-9b-4bit");
+        if ornith_dir.exists() {
+            let tok = BpeTokenizer::from_dir(&ornith_dir).unwrap();
+            assert!(tok.chat_template.is_some(), "Ornith-1.5-9B Jinja2 template should parse cleanly");
+            let rendered = tok.apply_chat_template(&msgs, Some(&tools), true, false).unwrap();
+            assert!(rendered.contains("<|im_start|>user\nWhat is 2+2?<|im_end|>"));
+            assert!(rendered.contains("get_weather"));
+            assert!(rendered.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+        }
     }
 
     #[test]

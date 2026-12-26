@@ -201,31 +201,51 @@ impl Val {
         }
     }
 
-    fn slice(&self, start: Option<i64>, end: Option<i64>) -> Val {
-        let resolve = |opt: Option<i64>, len: i64, default: i64| -> usize {
-            let mut i = opt.unwrap_or(default);
-            if i < 0 {
-                i += len;
+    fn slice(&self, start: Option<i64>, end: Option<i64>, step: Option<i64>) -> Val {
+        let st = step.unwrap_or(1);
+        if st == 0 {
+            return Val::Undefined;
+        }
+        let indices = |len: i64| -> Vec<usize> {
+            let mut out = Vec::new();
+            if st > 0 {
+                let mut s = start.unwrap_or(0);
+                let mut e = end.unwrap_or(len);
+                if s < 0 { s += len; }
+                if e < 0 { e += len; }
+                s = s.clamp(0, len);
+                e = e.clamp(0, len);
+                let mut i = s;
+                while i < e {
+                    out.push(i as usize);
+                    i += st;
+                }
+            } else {
+                let mut s = start.unwrap_or(len - 1);
+                let mut e = end.unwrap_or(-len - 1);
+                if s < 0 { s += len; }
+                if e < 0 { e += len; }
+                s = s.clamp(-1, len - 1);
+                e = e.clamp(-1, len - 1);
+                let mut i = s;
+                while i > e {
+                    if i >= 0 && i < len {
+                        out.push(i as usize);
+                    }
+                    i += st;
+                }
             }
-            i.clamp(0, len) as usize
+            out
         };
         match self {
             Val::List(v) => {
-                let len = v.len() as i64;
-                let s = resolve(start, len, 0);
-                let e = resolve(end, len, len);
-                if s >= e { Val::List(Vec::new()) } else { Val::List(v[s..e].to_vec()) }
+                let idxs = indices(v.len() as i64);
+                Val::List(idxs.into_iter().map(|i| v[i].clone()).collect())
             }
             Val::Str(s_val) => {
                 let chars: Vec<char> = s_val.chars().collect();
-                let len = chars.len() as i64;
-                let s = resolve(start, len, 0);
-                let e = resolve(end, len, len);
-                if s >= e {
-                    Val::Str(String::new())
-                } else {
-                    Val::Str(chars[s..e].iter().collect())
-                }
+                let idxs = indices(chars.len() as i64);
+                Val::Str(idxs.into_iter().map(|i| chars[i]).collect())
             }
             _ => Val::Undefined,
         }
@@ -508,7 +528,7 @@ enum Expr {
     Ternary { cond: Box<Expr>, then_e: Box<Expr>, else_e: Box<Expr> },
     Attr(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
-    Slice(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>),
+    Slice(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>, Option<Box<Expr>>),
     Call { callee: Box<Expr>, args: Vec<Expr>, kwargs: Vec<(String, Expr)> },
     Filter { expr: Box<Expr>, name: String, args: Vec<Expr>, kwargs: Vec<(String, Expr)> },
 }
@@ -743,32 +763,40 @@ impl ExprParser {
                 }
                 Tok::LBrack => {
                     self.next();
-                    if matches!(self.peek(), Tok::Colon) {
-                        self.next();
-                        let end = if matches!(self.peek(), Tok::RBrack) {
+                    let parse_slice_tail = |p: &mut Self, start: Option<Box<Expr>>| -> Result<Expr, String> {
+                        let end = if matches!(p.peek(), Tok::RBrack | Tok::Colon) {
                             None
                         } else {
-                            Some(Box::new(self.parse_expr()?))
+                            Some(Box::new(p.parse_expr()?))
                         };
-                        if !matches!(self.peek(), Tok::RBrack) {
-                            return Err(format!("expected ']' in slice, got {:?}", self.peek()));
+                        let step = if matches!(p.peek(), Tok::Colon) {
+                            p.next();
+                            if matches!(p.peek(), Tok::RBrack) {
+                                None
+                            } else {
+                                Some(Box::new(p.parse_expr()?))
+                            }
+                        } else {
+                            None
+                        };
+                        if !matches!(p.peek(), Tok::RBrack) {
+                            return Err(format!("expected ']' in slice, got {:?}", p.peek()));
                         }
+                        p.next();
+                        Ok(Expr::Slice(Box::new(Expr::Lit(Val::None)), start, end, step))
+                    };
+                    if matches!(self.peek(), Tok::Colon) {
                         self.next();
-                        e = Expr::Slice(Box::new(e), None, end);
+                        if let Expr::Slice(_, s, en, st) = parse_slice_tail(self, None)? {
+                            e = Expr::Slice(Box::new(e), s, en, st);
+                        }
                     } else {
                         let first = self.parse_expr()?;
                         if matches!(self.peek(), Tok::Colon) {
                             self.next();
-                            let end = if matches!(self.peek(), Tok::RBrack) {
-                                None
-                            } else {
-                                Some(Box::new(self.parse_expr()?))
-                            };
-                            if !matches!(self.peek(), Tok::RBrack) {
-                                return Err(format!("expected ']' in slice, got {:?}", self.peek()));
+                            if let Expr::Slice(_, s, en, st) = parse_slice_tail(self, Some(Box::new(first)))? {
+                                e = Expr::Slice(Box::new(e), s, en, st);
                             }
-                            self.next();
-                            e = Expr::Slice(Box::new(e), Some(Box::new(first)), end);
                         } else {
                             if !matches!(self.peek(), Tok::RBrack) {
                                 return Err(format!("expected ']' in index, got {:?}", self.peek()));
@@ -1162,8 +1190,10 @@ fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Val, String> {
                 "string" => matches!(v, Val::Str(_)),
                 "mapping" => matches!(v, Val::Map(_) | Val::Namespace(_)),
                 "boolean" => matches!(v, Val::Bool(_)),
+                "true" => matches!(v, Val::Bool(true)),
+                "false" => matches!(v, Val::Bool(false)),
                 "number" => matches!(v, Val::Int(_) | Val::Float(_)),
-                "iterable" => matches!(v, Val::List(_) | Val::Map(_) | Val::Str(_)),
+                "iterable" | "sequence" => matches!(v, Val::List(_) | Val::Map(_) | Val::Str(_)),
                 "sameas" => {
                     let av = if let Some(a) = arg { eval_expr(a, env)? } else { Val::None };
                     match (&v, &av) {
@@ -1185,7 +1215,7 @@ fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Val, String> {
             let iv = eval_expr(idx, env)?;
             Ok(v.get_index(&iv))
         }
-        Expr::Slice(obj, s, e) => {
+        Expr::Slice(obj, s, e, st) => {
             let v = eval_expr(obj, env)?;
             let si = match s {
                 Some(se) => match eval_expr(se, env)? { Val::Int(i) => Some(i), _ => None },
@@ -1195,7 +1225,11 @@ fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Val, String> {
                 Some(ee) => match eval_expr(ee, env)? { Val::Int(i) => Some(i), _ => None },
                 None => None,
             };
-            Ok(v.slice(si, ei))
+            let sti = match st {
+                Some(ste) => match eval_expr(ste, env)? { Val::Int(i) => Some(i), _ => None },
+                None => None,
+            };
+            Ok(v.slice(si, ei, sti))
         }
         Expr::Filter { expr, name, args, kwargs } => {
             let v = eval_expr(expr, env)?;
@@ -1471,6 +1505,7 @@ fn apply_filter(v: Val, name: &str, args: &[Val], kwargs: &OrderedMap<Val>) -> R
             Val::Str(s) => s.trim().parse::<f64>().unwrap_or(0.0),
             _ => 0.0,
         })),
+        "safe" => Ok(v),
         "items" => match v {
             Val::Map(m) => Ok(Val::List(
                 m.iter()
@@ -1512,7 +1547,8 @@ fn eval_nodes(nodes: &[Node], env: &mut Env, out: &mut String) -> Result<(), Str
                     _ => Vec::new(),
                 };
                 let len = items.len();
-                for (idx, item) in items.into_iter().enumerate() {
+                for idx in 0..len {
+                    let item = items[idx].clone();
                     env.push_scope();
                     let mut lp = OrderedMap::new();
                     lp.insert("index0".into(), Val::Int(idx as i64));
@@ -1520,6 +1556,14 @@ fn eval_nodes(nodes: &[Node], env: &mut Env, out: &mut String) -> Result<(), Str
                     lp.insert("first".into(), Val::Bool(idx == 0));
                     lp.insert("last".into(), Val::Bool(idx + 1 == len));
                     lp.insert("length".into(), Val::Int(len as i64));
+                    lp.insert(
+                        "previtem".into(),
+                        if idx > 0 { items[idx - 1].clone() } else { Val::Undefined },
+                    );
+                    lp.insert(
+                        "nextitem".into(),
+                        if idx + 1 < len { items[idx + 1].clone() } else { Val::Undefined },
+                    );
                     env.set("loop".into(), Val::Map(lp));
                     if vars.len() == 1 {
                         env.set(vars[0].clone(), item);
