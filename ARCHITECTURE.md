@@ -14,7 +14,7 @@
 flowchart TB
     subgraph Interface["CLI & HTTP Server (crates/semvm-native)"]
         CLI["main.rs: inspect | compile | run | serve | bench | kv-bench | tool-bench | sql | memory | parity"]
-        HTTP["server.rs: OpenAI /v1/* + Ollama /api/* + SSE/NDJSON + StreamEmitter + Prefix KV-Cache"]
+        HTTP["server.rs: OpenAI /v1/* (XML+JSON tools, capabilities) + Ollama /api/* + SSE Keepalive/Cancel + Recurrent Prefix Snapshots"]
         JINJA["jinja.rs + json.rs: Zero-Dep Strict Jinja2 AST + Lossless BigNum JSON"]
         TOK["tokenizer.rs: ByteLevel BPE / Metaspace BPE / Unigram"]
     end
@@ -32,7 +32,7 @@ flowchart TB
     subgraph Core["Layers 2 & 3 (memory.rs + crates/semvm-core)"]
         L2["Layer 2: PersistentMemoryStore (Sherman-Morrison RLS + q^T P q < 1.0, Atomic v2)"]
         TRIE["Layer 3: Frozen CSR TokenTrie + Two-Tier MaskEngine (mask ⊆ acceptable_tokens)"]
-        VMS["SemanticVMs: TypedPipeVM (Nominal Types) | SqlVM (libsqlite3) | ToolCallVM (RFC 8259)"]
+        VMS["SemanticVMs: TypedPipeVM | SqlVM (libsqlite3) | ToolCallVM (RFC 8259 + effects.rs + DefCache)"]
         CTRL["SearchController: R_t Friction Backtracking + EGTS + SemVM-Burst + O(1) kv_rewind"]
     end
 
@@ -88,8 +88,8 @@ Automatically queries macOS RAM and Metal `recommendedMaxWorkingSetSize` (`17.76
   - **3.87×–7.5× KV RAM reduction** via 1D Lloyd-Max Gaussian quantization (`LM4_LUT` / `LM2_LUT`, 1 FP16 scale per vector), scanned directly in the Hadamard domain during attention with a single `rht_inverse_tg` on the output.
 - **Persistent Monotonic Ring-Buffer Rewind Safety:** Each `Attention` layer maintains a monotonic `oldest_resident` index updated on every advance and checked by `can_rewind_to()`, preventing cumulative ring-buffer rewind corruption across sliding-window layers (`W + B - 1` capacity).
 
-### Hardware-MMA Prefill & Unified GGUF Algebra (`gguf.rs`, `kernels.metal`)
-- **`simdgroup_half8x8` Fused Dequant GEMM (`qmm_simd_q4_bm64`, `qmm_simd_universal`, `qmm_simd_gguf`)** + **Online FlashAttention-Metal (`flash_attn_simd_prefill`, `flash_attn_simd_compressed`)** eliminate $O(T^2)$ attention buffers and run prefill at up to `860.8 t/s` on 1K prompts.
+### Hardware-MMA Composable `B=64` Prefill & Unified GGUF Algebra (`gguf.rs`, `kernels.metal`)
+- **`simdgroup_half8x8` Fused Dequant GEMM (`qmm_simd_q4_bm64`, `qmm_simd_universal`, `qmm_simd_gguf`)** + **Online FlashAttention-Metal (`flash_attn_simd_prefill`, `flash_attn_simd_compressed`)** + **100% Composable `B=64` Prefill** (covering `Attention`, `GatedDeltaNet`, `HyperConnection`, register-buffered `PLE` Conv1d, `Dense`, and Zero-CPU-Sync GPU Expert-Grouped `SwitchGLU` MoE) eliminate $O(T^2)$ attention buffers and run prefill at up to `860.8 t/s` @ 1K dense, `117.1 t/s` @ 1K 9B hybrid, and `54.7 t/s` @ 1K 35B MoE.
 - **Native GGUF v2/v3 Loader (`gguf.rs`):** Bounded incremental header parsing (`<= 256 MiB`, capped metadata arrays/strings, checked cursor arithmetic, strict block divisibility, offset alignment, and `attention.value_length == attention.key_length` validation) loading `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, and `IQ4_XS` directly into Metal buffers via `F_NOCACHE` `pread()`.
 
 ---

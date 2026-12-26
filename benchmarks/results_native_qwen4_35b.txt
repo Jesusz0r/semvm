@@ -39,7 +39,7 @@ Techniques: Zero-RAM MMAP/NVMe PLE N-gram Lookup (~11.5 GB -> 0 MB GPU RAM) + Co
 
 === 2. Dense 9B Hybrid: Ornith-1.5-9B-MLX-4bit (ornith-ai/Ornith-1.5-9B-MLX-4bit) ===
   exact (Q4, rht4, B=64 Universal Prefill)  : load  1.93s | prefill 105.55 t/s | decode  20.29 t/s | metal  4.84 GB | KV  66.5 MB | PPL 1.2747
-  exact (Q4, fp16, B=32 Hybrid Prefill)     : load  0.94s | prefill  92.81 t/s | decode  21.12 t/s | metal  4.82 GB | KV 114.2 MB | PPL 1.2793
+  exact (Q4, fp16)                          : load  0.94s | prefill  92.81 t/s | decode  21.12 t/s | metal  4.82 GB | KV 114.2 MB | PPL 1.2793
   quality (RHT-Q3 Zero-Disk GPU, rht4)      : load  1.86s | prefill  72.75 t/s | decode  22.52 t/s | metal  4.21 GB | KV  66.5 MB | PPL 1.3620
   fast (RHT-Q2 Zero-Disk GPU, rht4)         : load  1.85s | prefill  71.32 t/s | decode  23.21 t/s | metal  3.65 GB | KV  66.5 MB | PPL 2.5770 (dense 2-bit limit)
   kv-bench (ctx=2048, NIAH=1024, fp16)      : 114.2 MB KV | 5004.5 MB Metal | 117.1 t/s prefill | 17.79 t/s decode | PPL 1.7095 | NIAH PASS/PASS/PASS

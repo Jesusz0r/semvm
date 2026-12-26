@@ -131,7 +131,7 @@ Showcases **Universal Composable Batched Prefill (`B=64`)**, **Zero-Disk GPU `RH
 | `q8` | `82.5 MB` | `4,901.2 MB` | `89.8 t/s` | `18.64 t/s` | `1.7110` | `PASS / PASS / PASS` |
 | **`rht4`** | **`66.5 MB`** *(attn KV: `64 → 16.5 MB`, `3.88×`)* | **`4,957.0 MB`** | **`79.0 t/s`** | `16.65 t/s` | **`1.6773`** *(beats FP16 & Q8!)* | **`PASS / PASS / PASS`** |
 
-*(Full raw log in [benchmarks/results_native_ornith_9b.txt](benchmarks/results_native_ornith_9b.txt).)*
+*(Full raw log in [benchmarks/results_native_ornith_9b.txt](benchmarks/results_native_ornith_9b.txt) and [benchmarks/results_ornith_9b.json](benchmarks/results_ornith_9b.json).)*
 
 ### 3. Dense 30B (Meta 2026) — `Muse-Glimmer-1.5-30B-MLX-4bit` (`17.40 GB`, `52` Layers, `1,037` Mixed-Precision Per-Tensor Overrides)
 

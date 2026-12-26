@@ -1,0 +1,92 @@
+{
+  "hardware": {
+    "device_name": "Apple M4",
+    "total_ram_gb": 24.0,
+    "metal_working_set_gb": 17.76,
+    "dram_bandwidth_gbs": 120.0,
+    "nvme_bandwidth_gbs": 3.5
+  },
+  "model": {
+    "repo": "ornith-ai/Ornith-1.5-9B-MLX-4bit",
+    "model_type": "qwen3_5",
+    "is_moe": false,
+    "num_layers": 32,
+    "gated_deltanet_layers": 24,
+    "gated_attention_layers": 8,
+    "checkpoint_disk_gib": 4.7,
+    "extra_disk_cache_bytes": 0
+  },
+  "profiles": {
+    "exact_q4_rht4": {
+      "extra_disk_bytes": 0,
+      "kv_cache_mode": "rht4",
+      "kv_cache_mb": 66.5,
+      "cold_load_s": 1.93,
+      "metal_allocated_gb": 4.84,
+      "peak_rss_gb": 4.99,
+      "prefill_tok_s": 105.55,
+      "decode_tok_s": 20.29,
+      "held_out_ppl": 1.2747
+    },
+    "exact_q4_fp16": {
+      "extra_disk_bytes": 0,
+      "kv_cache_mode": "fp16",
+      "kv_cache_mb": 114.2,
+      "cold_load_s": 0.94,
+      "metal_allocated_gb": 4.82,
+      "peak_rss_gb": 5.04,
+      "prefill_tok_s": 92.81,
+      "decode_tok_s": 21.12,
+      "held_out_ppl": 1.2793
+    },
+    "quality_rht_q3_zero_disk_gpu": {
+      "extra_disk_bytes": 0,
+      "kv_cache_mode": "rht4",
+      "kv_cache_mb": 66.5,
+      "cold_load_s": 1.86,
+      "metal_allocated_gb": 4.21,
+      "peak_rss_gb": 4.49,
+      "prefill_tok_s": 72.75,
+      "decode_tok_s": 22.52,
+      "held_out_ppl": 1.3620
+    },
+    "fast_rht_q2_zero_disk_gpu": {
+      "extra_disk_bytes": 0,
+      "kv_cache_mode": "rht4",
+      "kv_cache_mb": 66.5,
+      "cold_load_s": 1.85,
+      "metal_allocated_gb": 3.65,
+      "peak_rss_gb": 3.93,
+      "prefill_tok_s": 71.32,
+      "decode_tok_s": 23.21,
+      "held_out_ppl": 2.5770,
+      "note": "Honest quality limit of 2-bit RHT on dense 9B MLPs; use exact or quality for dense models"
+    }
+  },
+  "kv_bench_ctx2048_niah1024": {
+    "fp16": {
+      "kv_ram_mb": 114.2,
+      "metal_mb": 5004.5,
+      "prefill_tok_s": 117.1,
+      "decode_at_ctx_tok_s": 17.79,
+      "unseen_ppl": 1.7095,
+      "niah_10_50_90": "PASS/PASS/PASS"
+    },
+    "q8": {
+      "kv_ram_mb": 82.5,
+      "metal_mb": 4901.2,
+      "prefill_tok_s": 89.8,
+      "decode_at_ctx_tok_s": 18.64,
+      "unseen_ppl": 1.7110,
+      "niah_10_50_90": "PASS/PASS/PASS"
+    },
+    "rht4": {
+      "kv_ram_mb": 66.5,
+      "metal_mb": 4957.0,
+      "prefill_tok_s": 79.0,
+      "decode_at_ctx_tok_s": 16.65,
+      "unseen_ppl": 1.6773,
+      "niah_10_50_90": "PASS/PASS/PASS"
+    }
+  }
+}
