@@ -10,9 +10,12 @@ End-to-End Verification Suite for Front 3:
 3. Verifies multi-turn Prefix KV-Cache reuse + `/health` + `/v1/models` + `/api/tags`.
 """
 import json
+from pathlib import Path
 import subprocess
 import time
 import urllib.request
+
+ROOT = Path(__file__).resolve().parent.parent
 
 TOOLS = [
     {
@@ -111,7 +114,7 @@ def run_suite(model_path: str, label: str, port: int):
     print(f"\n=== End-to-End HTTP Tool-Calling & Multi-Turn Suite: {label} ===")
     proc = subprocess.Popen(
         [
-            "models/target/release/semvm-native",
+            str(ROOT / "target/release/semvm-native"),
             "serve",
             model_path,
             "--host", "127.0.0.1",
@@ -211,5 +214,5 @@ def run_suite(model_path: str, label: str, port: int):
         except Exception:
             proc.kill()
 
-run_suite("models/models/qwen2.5-coder-1.5b-4bit", "Qwen2.5-Coder-1.5B (MLX Safetensors)", 18081)
-run_suite("models/models/gguf/Qwen3-1.7B-Q4_K_M.gguf", "Qwen3-1.7B-Q4_K_M (Native GGUF)", 18082)
+run_suite(str(ROOT / "models/qwen2.5-coder-1.5b-4bit"), "Qwen2.5-Coder-1.5B (MLX Safetensors)", 18081)
+run_suite(str(ROOT / "models/gguf/Qwen3-1.7B-Q4_K_M.gguf"), "Qwen3-1.7B-Q4_K_M (Native GGUF)", 18082)

@@ -578,7 +578,7 @@ def main() -> None:
 
         out_path = pathlib.Path(args.save_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps({"model": args.model, "results": results}, indent=2))
+        out_path.write_text(json.dumps({"results": results}, indent=2))
         print(f"\nSaved detailed results to {out_path}")
     finally:
         semvm.lib.semvm_trie_free(trie_ptr)
