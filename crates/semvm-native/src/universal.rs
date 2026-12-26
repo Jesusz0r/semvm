@@ -451,6 +451,36 @@ struct Mamba2FusedArgs {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
+struct Mamba2ConvBatchArgs {
+    d_inner: u32,
+    conv_dim: u32,
+    proj_stride: u32,
+    batch: u32,
+    is_bf16_w: u32,
+    has_bias: u32,
+    is_bf16_b: u32,
+    _p0: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Mamba2SsdArgs {
+    num_heads: u32,
+    head_dim: u32,
+    state_size: u32,
+    n_groups: u32,
+    d_inner: u32,
+    conv_dim: u32,
+    proj_stride: u32,
+    dt_offset: u32,
+    batch: u32,
+    dt_min: f32,
+    dt_max: f32,
+    _p0: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
 struct QmmSimdArgs {
     out_dim: u32,
     in_dim: u32,
@@ -791,6 +821,7 @@ struct PrefillScratch {
     b_b: MetalBuf,
     gdn_norm_b: MetalBuf,
     mamba_proj_b: MetalBuf,
+    mamba_xbc_b: MetalBuf,
     mamba_y_b: MetalBuf,
     mamba_norm_b: MetalBuf,
     sh_out_b: MetalBuf,
@@ -2083,6 +2114,8 @@ struct UniversalPipes {
     mamba2_ssm_step: LazyPipe,
     mamba2_rms_norm_gated_group: LazyPipe,
     mamba2_fused_step_fp16: LazyPipe,
+    mamba2_conv1d_silu_batch: LazyPipe,
+    mamba2_ssd_chunk_scan_fp16: LazyPipe,
     rms_norm_rht64_dual: LazyPipe,
     relu2_inplace: LazyPipe,
     switch_up_relu2_q2: LazyPipe,
@@ -2093,6 +2126,18 @@ struct UniversalPipes {
     switch_up_relu2_grouped_q3: LazyPipe,
     switch_up_relu2_grouped_q4_f16: LazyPipe,
     switch_up_relu2_grouped_q4_bf16: LazyPipe,
+    switch_up_relu2_mma_q2: LazyPipe,
+    switch_up_relu2_mma_q3: LazyPipe,
+    switch_up_relu2_mma_q4_f16: LazyPipe,
+    switch_up_relu2_mma_q4_bf16: LazyPipe,
+    switch_gate_up_mma_q2: LazyPipe,
+    switch_gate_up_mma_q3: LazyPipe,
+    switch_gate_up_mma_q4_f16: LazyPipe,
+    switch_gate_up_mma_q4_bf16: LazyPipe,
+    switch_down_mma_q2: LazyPipe,
+    switch_down_mma_q3: LazyPipe,
+    switch_down_mma_q4_f16: LazyPipe,
+    switch_down_mma_q4_bf16: LazyPipe,
 }
 
 impl UniversalPipes {
@@ -2204,6 +2249,8 @@ impl UniversalPipes {
             mamba2_ssm_step: LazyPipe::new("mamba2_ssm_step"),
             mamba2_rms_norm_gated_group: LazyPipe::new("mamba2_rms_norm_gated_group"),
             mamba2_fused_step_fp16: LazyPipe::new("mamba2_fused_step_fp16"),
+            mamba2_conv1d_silu_batch: LazyPipe::new("mamba2_conv1d_silu_batch"),
+            mamba2_ssd_chunk_scan_fp16: LazyPipe::new("mamba2_ssd_chunk_scan_fp16"),
             rms_norm_rht64_dual: LazyPipe::new("rms_norm_rht64_dual"),
             relu2_inplace: LazyPipe::new("relu2_inplace"),
             switch_up_relu2_q2: LazyPipe::new("switch_up_relu2_q2_f16"),
@@ -2214,6 +2261,18 @@ impl UniversalPipes {
             switch_up_relu2_grouped_q3: LazyPipe::new("switch_up_relu2_grouped_q3_f16"),
             switch_up_relu2_grouped_q4_f16: LazyPipe::new("switch_up_relu2_grouped_q4_f16"),
             switch_up_relu2_grouped_q4_bf16: LazyPipe::new("switch_up_relu2_grouped_q4_bf16"),
+            switch_up_relu2_mma_q2: LazyPipe::new("switch_up_relu2_mma_q2_f16"),
+            switch_up_relu2_mma_q3: LazyPipe::new("switch_up_relu2_mma_q3_f16"),
+            switch_up_relu2_mma_q4_f16: LazyPipe::new("switch_up_relu2_mma_q4_f16"),
+            switch_up_relu2_mma_q4_bf16: LazyPipe::new("switch_up_relu2_mma_q4_bf16"),
+            switch_gate_up_mma_q2: LazyPipe::new("switch_gate_up_silu_mma_q2_f16"),
+            switch_gate_up_mma_q3: LazyPipe::new("switch_gate_up_silu_mma_q3_f16"),
+            switch_gate_up_mma_q4_f16: LazyPipe::new("switch_gate_up_silu_mma_q4_f16"),
+            switch_gate_up_mma_q4_bf16: LazyPipe::new("switch_gate_up_silu_mma_q4_bf16"),
+            switch_down_mma_q2: LazyPipe::new("switch_down_mma_q2_f16"),
+            switch_down_mma_q3: LazyPipe::new("switch_down_mma_q3_f16"),
+            switch_down_mma_q4_f16: LazyPipe::new("switch_down_mma_q4_f16"),
+            switch_down_mma_q4_bf16: LazyPipe::new("switch_down_mma_q4_bf16"),
         }
     }
 }
@@ -5907,6 +5966,7 @@ impl UniversalEngine {
         let mut max_val_dim = 0usize;
         let mut max_nv = 0usize;
         let mut max_mamba_proj = 0usize;
+        let mut max_mamba_conv = 0usize;
         let mut max_mamba_inner = 0usize;
         let mut max_sh_inter = 0usize;
         let mut has_dense = false;
@@ -5925,8 +5985,9 @@ impl UniversalEngine {
                 max_val_dim = max_val_dim.max(in_proj_z.out_dim);
                 max_nv = max_nv.max(in_proj_a.out_dim);
             }
-            if let LayerMixer::Mamba2 { in_proj, d_inner, .. } = &l.mixer {
+            if let LayerMixer::Mamba2 { in_proj, d_inner, conv_dim, .. } = &l.mixer {
                 max_mamba_proj = max_mamba_proj.max(in_proj.out_dim);
+                max_mamba_conv = max_mamba_conv.max(*conv_dim);
                 max_mamba_inner = max_mamba_inner.max(*d_inner);
             }
             match &l.ffn {
@@ -5975,6 +6036,7 @@ impl UniversalEngine {
             b_b: if max_nv > 0 { self.ctx.alloc_uninit(b * max_nv * 4)? } else { self.ctx.alloc(16)? },
             gdn_norm_b: if max_val_dim > 0 { self.ctx.alloc_uninit(b * max_val_dim * 4)? } else { self.ctx.alloc(16)? },
             mamba_proj_b: if max_mamba_proj > 0 { self.ctx.alloc_uninit(b * max_mamba_proj * 4)? } else { self.ctx.alloc(16)? },
+            mamba_xbc_b: if max_mamba_conv > 0 { self.ctx.alloc_uninit(b * max_mamba_conv * 4)? } else { self.ctx.alloc(16)? },
             mamba_y_b: if max_mamba_inner > 0 { self.ctx.alloc_uninit(b * max_mamba_inner * 4)? } else { self.ctx.alloc(16)? },
             mamba_norm_b: if max_mamba_inner > 0 { self.ctx.alloc_uninit(b * max_mamba_inner * 4)? } else { self.ctx.alloc(16)? },
             sh_out_b: if has_sandwich_or_rht_or_moe { self.ctx.alloc_uninit(b * h_dim * 4)? } else { self.ctx.alloc(16)? },
@@ -6570,7 +6632,69 @@ impl UniversalEngine {
                     };
                     let proj_stride = in_proj.out_dim;
                     let group_size = *d_inner / (*n_groups).max(1);
-                    if group_size <= 1024 && *state_size <= 128 && *d_inner % (*n_groups).max(1) == 0 {
+                    let use_mamba_ssd = !capture_spec
+                        && batch >= 16
+                        && *head_dim == 64
+                        && *state_size <= 128
+                        && std::env::var_os("SEMVM_NO_MAMBA_SSD").is_none();
+                    if use_mamba_ssd {
+                        // Hardware simdgroup_half8x8 Mamba-2 SSD Chunked Prefill Scan (3 dispatches total for up to 256 tokens!)
+                        let cb_args = Mamba2ConvBatchArgs {
+                            d_inner: *d_inner as u32,
+                            conv_dim: *conv_dim as u32,
+                            proj_stride: proj_stride as u32,
+                            batch: batch as u32,
+                            is_bf16_w: if *conv1d_bf16 { 1 } else { 0 },
+                            has_bias,
+                            is_bf16_b: cb_bf16,
+                            _p0: 0,
+                        };
+                        cmd.dispatch(
+                            self.pipes.mamba2_conv1d_silu_batch.get(&self.ctx),
+                            (((*conv_dim + 255) / 256) as u32, 1, 1),
+                            (256, 1, 1),
+                            &[&sc.mamba_proj_b, conv_state, conv1d_w, cb_buf, &sc.mamba_xbc_b],
+                            &cb_args,
+                        );
+                        let ssd_args = Mamba2SsdArgs {
+                            num_heads: *num_heads as u32,
+                            head_dim: *head_dim as u32,
+                            state_size: *state_size as u32,
+                            n_groups: *n_groups as u32,
+                            d_inner: *d_inner as u32,
+                            conv_dim: *conv_dim as u32,
+                            proj_stride: proj_stride as u32,
+                            dt_offset: (*d_inner + *conv_dim) as u32,
+                            batch: batch as u32,
+                            dt_min: self.spec.mamba_dt_min,
+                            dt_max: self.spec.mamba_dt_max,
+                            _p0: 0,
+                        };
+                        cmd.dispatch(
+                            self.pipes.mamba2_ssd_chunk_scan_fp16.get(&self.ctx),
+                            (*num_heads as u32, 1, 1),
+                            (128, 1, 1),
+                            &[&sc.mamba_proj_b, &sc.mamba_xbc_b, a_log, dt_bias, d_skip, ssm_state, &sc.mamba_y_b],
+                            &ssd_args,
+                        );
+                        let mn_args = Mamba2NormArgs {
+                            d_inner: *d_inner as u32,
+                            proj_stride: proj_stride as u32,
+                            n_groups: *n_groups as u32,
+                            group_size: group_size as u32,
+                            eps: self.spec.rms_norm_eps,
+                            is_bf16: if *norm_bf16 { 1 } else { 0 },
+                            _p0: 0,
+                            _p1: 0,
+                        };
+                        cmd.dispatch(
+                            self.pipes.mamba2_rms_norm_gated_group.get(&self.ctx),
+                            (*n_groups as u32, batch as u32, 1),
+                            (256, 1, 1),
+                            &[&sc.mamba_y_b, &sc.mamba_proj_b, norm_w, &sc.mamba_norm_b],
+                            &mn_args,
+                        );
+                    } else if group_size <= 1024 && *state_size <= 128 && *d_inner % (*n_groups).max(1) == 0 {
                         let flags = (if *conv1d_bf16 { 1u32 } else { 0u32 })
                             | (has_bias << 1)
                             | (cb_bf16 << 2)
@@ -7386,24 +7510,47 @@ impl UniversalEngine {
                         top_k: self.spec.top_k as u32,
                         _pad: shared_flags,
                     };
-                    let gu_pipe = if !m.has_gate {
-                        match (m.bits, m.is_bf16) {
-                            (2, _) => self.pipes.switch_up_relu2_grouped_q2.get(&self.ctx),
-                            (3, _) => self.pipes.switch_up_relu2_grouped_q3.get(&self.ctx),
-                            (4, true) => self.pipes.switch_up_relu2_grouped_q4_bf16.get(&self.ctx),
-                            _ => self.pipes.switch_up_relu2_grouped_q4_f16.get(&self.ctx),
-                        }
+                    let use_moe_mma = !capture_spec
+                        && batch >= 16
+                        && std::env::var_os("SEMVM_NO_MOE_MMA").is_none();
+                    let (gu_pipe, gu_tg_x) = if use_moe_mma {
+                        let p = if !m.has_gate {
+                            match (m.bits, m.is_bf16) {
+                                (2, _) => self.pipes.switch_up_relu2_mma_q2.get(&self.ctx),
+                                (3, _) => self.pipes.switch_up_relu2_mma_q3.get(&self.ctx),
+                                (4, true) => self.pipes.switch_up_relu2_mma_q4_bf16.get(&self.ctx),
+                                _ => self.pipes.switch_up_relu2_mma_q4_f16.get(&self.ctx),
+                            }
+                        } else {
+                            match (m.bits, m.is_bf16) {
+                                (2, _) => self.pipes.switch_gate_up_mma_q2.get(&self.ctx),
+                                (3, _) => self.pipes.switch_gate_up_mma_q3.get(&self.ctx),
+                                (4, true) => self.pipes.switch_gate_up_mma_q4_bf16.get(&self.ctx),
+                                _ => self.pipes.switch_gate_up_mma_q4_f16.get(&self.ctx),
+                            }
+                        };
+                        (p, ((self.spec.moe_intermediate_size + 31) / 32) as u32)
                     } else {
-                        match (m.bits, m.is_bf16) {
-                            (2, _) => self.pipes.switch_gate_up_grouped_q2.get(&self.ctx),
-                            (3, _) => self.pipes.switch_gate_up_grouped_q3.get(&self.ctx),
-                            (4, true) => self.pipes.switch_gate_up_grouped_q4_bf16.get(&self.ctx),
-                            _ => self.pipes.switch_gate_up_grouped_q4_f16.get(&self.ctx),
-                        }
+                        let p = if !m.has_gate {
+                            match (m.bits, m.is_bf16) {
+                                (2, _) => self.pipes.switch_up_relu2_grouped_q2.get(&self.ctx),
+                                (3, _) => self.pipes.switch_up_relu2_grouped_q3.get(&self.ctx),
+                                (4, true) => self.pipes.switch_up_relu2_grouped_q4_bf16.get(&self.ctx),
+                                _ => self.pipes.switch_up_relu2_grouped_q4_f16.get(&self.ctx),
+                            }
+                        } else {
+                            match (m.bits, m.is_bf16) {
+                                (2, _) => self.pipes.switch_gate_up_grouped_q2.get(&self.ctx),
+                                (3, _) => self.pipes.switch_gate_up_grouped_q3.get(&self.ctx),
+                                (4, true) => self.pipes.switch_gate_up_grouped_q4_bf16.get(&self.ctx),
+                                _ => self.pipes.switch_gate_up_grouped_q4_f16.get(&self.ctx),
+                            }
+                        };
+                        (p, ((self.spec.moe_intermediate_size + 3) / 4) as u32)
                     };
                     cmd.dispatch(
                         gu_pipe,
-                        (((self.spec.moe_intermediate_size + 3) / 4) as u32, max_active, 1),
+                        (gu_tg_x, max_active, 1),
                         (128, 1, 1),
                         &[
                             &arena.layer_bufs[l],
@@ -7430,15 +7577,26 @@ impl UniversalEngine {
                     } else {
                         &sc.moe_mid_b
                     };
-                    let down_pipe = match (m.bits, m.is_bf16) {
-                        (2, _) => self.pipes.switch_down_grouped_q2.get(&self.ctx),
-                        (3, _) => self.pipes.switch_down_grouped_q3.get(&self.ctx),
-                        (4, true) => self.pipes.switch_down_grouped_q4_bf16.get(&self.ctx),
-                        _ => self.pipes.switch_down_grouped_q4_f16.get(&self.ctx),
+                    let (down_pipe, down_tg_x) = if use_moe_mma {
+                        let p = match (m.bits, m.is_bf16) {
+                            (2, _) => self.pipes.switch_down_mma_q2.get(&self.ctx),
+                            (3, _) => self.pipes.switch_down_mma_q3.get(&self.ctx),
+                            (4, true) => self.pipes.switch_down_mma_q4_bf16.get(&self.ctx),
+                            _ => self.pipes.switch_down_mma_q4_f16.get(&self.ctx),
+                        };
+                        (p, ((self.spec.hidden_size + 31) / 32) as u32)
+                    } else {
+                        let p = match (m.bits, m.is_bf16) {
+                            (2, _) => self.pipes.switch_down_grouped_q2.get(&self.ctx),
+                            (3, _) => self.pipes.switch_down_grouped_q3.get(&self.ctx),
+                            (4, true) => self.pipes.switch_down_grouped_q4_bf16.get(&self.ctx),
+                            _ => self.pipes.switch_down_grouped_q4_f16.get(&self.ctx),
+                        };
+                        (p, ((self.spec.hidden_size + 3) / 4) as u32)
                     };
                     cmd.dispatch(
                         down_pipe,
-                        (((self.spec.hidden_size + 3) / 4) as u32, max_active, 1),
+                        (down_tg_x, max_active, 1),
                         (128, 1, 1),
                         &[
                             &arena.layer_bufs[l],
@@ -9014,6 +9172,241 @@ mod speculative_and_splitk_tests {
             cmd.dispatch(&p_gen, ((m_h / 4) as u32, 1, 1), (128, 1, 1), &[&slab_buf, &mid_buf, &slot_ids, &top_w, &dummy, &dummy, &out_gen], &sw_gen);
             cmd.commit_and_wait().unwrap();
             assert!(max_d(out_2r.as_slice::<f32>(m_h), out_gen.as_slice::<f32>(m_h)) < 1e-4, "Q{} 2-row/SG down mismatch vs generic", bits);
+        }
+    }
+
+    #[test]
+    fn mamba2_ssd_chunked_and_moe_mma_match_exact_reference() {
+        let Ok(ctx) = MetalCtx::new() else { return; };
+
+        // 1. Mamba-2 SSD Chunked Scan (batch=77: 2 full C=32 chunks + 13-token tail, head_dim=64, state_size=128)
+        let num_heads = 4usize;
+        let head_dim = 64usize;
+        let state_size = 128usize;
+        let n_groups = 2usize;
+        let d_inner = num_heads * head_dim; // 256
+        let conv_dim = d_inner + 2 * n_groups * state_size; // 768
+        let proj_dim = d_inner + conv_dim + num_heads; // 1028
+        let batch = 77usize;
+
+        let mut proj_flat = vec![0.0f32; batch * proj_dim];
+        for t in 0..batch {
+            for i in 0..proj_dim {
+                proj_flat[t * proj_dim + i] = (((i * 7 + t * 29) % 37) as f32 - 18.0) * 0.025;
+            }
+        }
+        let conv_w_f16: Vec<u16> = (0..conv_dim * 4).map(|i| f32_to_f16(((i % 17) as f32 - 8.0) * 0.04)).collect();
+        let conv_b_f16: Vec<u16> = (0..conv_dim).map(|i| f32_to_f16(((i % 11) as f32 - 5.0) * 0.03)).collect();
+        let a_log_v: Vec<f32> = (0..num_heads).map(|h| ((h + 1) as f32 * 0.5).ln()).collect();
+        let dt_bias_v: Vec<f32> = (0..num_heads).map(|h| -1.8 + 0.3 * h as f32).collect();
+        let d_skip_v: Vec<f32> = (0..num_heads).map(|h| 0.7 + 0.1 * h as f32).collect();
+
+        // Exact FP64 CPU reference over all 77 tokens
+        let mut ref_conv = vec![0.0f64; 3 * conv_dim];
+        let mut ref_ssm = vec![0.0f64; num_heads * head_dim * state_size];
+        let mut ref_y = vec![0.0f64; batch * d_inner];
+        for t in 0..batch {
+            let p = &proj_flat[t * proj_dim..(t + 1) * proj_dim];
+            let mut xbc = vec![0.0f64; conv_dim];
+            for c in 0..conv_dim {
+                let s0 = ref_conv[0 * conv_dim + c];
+                let s1 = ref_conv[1 * conv_dim + c];
+                let s2 = ref_conv[2 * conv_dim + c];
+                let s3 = p[d_inner + c] as f64;
+                ref_conv[0 * conv_dim + c] = s1;
+                ref_conv[1 * conv_dim + c] = s2;
+                ref_conv[2 * conv_dim + c] = s3;
+                let raw = s0 * f16_to_f32(conv_w_f16[c * 4]) as f64
+                    + s1 * f16_to_f32(conv_w_f16[c * 4 + 1]) as f64
+                    + s2 * f16_to_f32(conv_w_f16[c * 4 + 2]) as f64
+                    + s3 * f16_to_f32(conv_w_f16[c * 4 + 3]) as f64
+                    + f16_to_f32(conv_b_f16[c]) as f64;
+                xbc[c] = raw / (1.0 + (-raw).exp());
+            }
+            for h in 0..num_heads {
+                let g = h / (num_heads / n_groups);
+                let dt_raw = p[d_inner + conv_dim + h] as f64 + dt_bias_v[h] as f64;
+                let dt = (1.0 + dt_raw.exp()).ln();
+                let da = (dt * (-(a_log_v[h] as f64).exp())).exp();
+                for d in 0..head_dim {
+                    let idx = h * head_dim + d;
+                    let xv = xbc[idx];
+                    let mut acc = 0.0f64;
+                    for n in 0..state_size {
+                        let st_i = idx * state_size + n;
+                        let bv = xbc[d_inner + g * state_size + n];
+                        let cv = xbc[d_inner + (n_groups + g) * state_size + n];
+                        ref_ssm[st_i] = ref_ssm[st_i] * da + dt * xv * bv;
+                        acc += ref_ssm[st_i] * cv;
+                    }
+                    ref_y[t * d_inner + idx] = acc + (d_skip_v[h] as f64) * xv;
+                }
+            }
+        }
+
+        let p_conv_b = ctx.pipeline("mamba2_conv1d_silu_batch").unwrap();
+        let p_ssd = ctx.pipeline("mamba2_ssd_chunk_scan_fp16").unwrap();
+        let proj_b = ctx.alloc_from_slice(&proj_flat).unwrap();
+        let conv_st = ctx.alloc(3 * conv_dim * 4).unwrap();
+        let ssm_st = ctx.alloc(num_heads * head_dim * state_size * 2).unwrap();
+        let cw_b = ctx.alloc_from_slice(&conv_w_f16).unwrap();
+        let cb_b = ctx.alloc_from_slice(&conv_b_f16).unwrap();
+        let al_b = ctx.alloc_from_slice(&a_log_v).unwrap();
+        let dt_b = ctx.alloc_from_slice(&dt_bias_v).unwrap();
+        let ds_b = ctx.alloc_from_slice(&d_skip_v).unwrap();
+        let xbc_b = ctx.alloc(batch * conv_dim * 4).unwrap();
+        let y_b = ctx.alloc(batch * d_inner * 4).unwrap();
+
+        let cb_args = Mamba2ConvBatchArgs {
+            d_inner: d_inner as u32,
+            conv_dim: conv_dim as u32,
+            proj_stride: proj_dim as u32,
+            batch: batch as u32,
+            is_bf16_w: 0,
+            has_bias: 1,
+            is_bf16_b: 0,
+            _p0: 0,
+        };
+        let ssd_args = Mamba2SsdArgs {
+            num_heads: num_heads as u32,
+            head_dim: head_dim as u32,
+            state_size: state_size as u32,
+            n_groups: n_groups as u32,
+            d_inner: d_inner as u32,
+            conv_dim: conv_dim as u32,
+            proj_stride: proj_dim as u32,
+            dt_offset: (d_inner + conv_dim) as u32,
+            batch: batch as u32,
+            dt_min: 0.0,
+            dt_max: 1e30,
+            _p0: 0,
+        };
+        let mut cmd = ctx.begin_cmd().unwrap();
+        cmd.dispatch(&p_conv_b, (((conv_dim + 255) / 256) as u32, 1, 1), (256, 1, 1), &[&proj_b, &conv_st, &cw_b, &cb_b, &xbc_b], &cb_args);
+        cmd.dispatch(&p_ssd, (num_heads as u32, 1, 1), (128, 1, 1), &[&proj_b, &xbc_b, &al_b, &dt_b, &ds_b, &ssm_st, &y_b], &ssd_args);
+        cmd.commit_and_wait().unwrap();
+
+        let gpu_y = y_b.as_slice::<f32>(batch * d_inner);
+        let max_y_err = gpu_y.iter().zip(ref_y.iter()).map(|(&a, &b)| (a as f64 - b).abs()).fold(0.0f64, f64::max);
+        let gpu_ssm = ssm_st.as_slice::<u16>(num_heads * head_dim * state_size);
+        let max_s_err = gpu_ssm.iter().zip(ref_ssm.iter()).map(|(&a, &b)| (f16_to_f32(a) as f64 - b).abs()).fold(0.0f64, f64::max);
+        assert!(max_y_err < 5e-3, "Mamba-2 SSD chunk scan y mismatch vs FP64: {:e}", max_y_err);
+        assert!(max_s_err < 5e-3, "Mamba-2 SSD chunk scan ssm_state mismatch vs FP64: {:e}", max_s_err);
+
+        // 2. MoE MMA Prefill (BM=16, BN=32, BK=64) vs Scalar Grouped across Q2, Q3, Q4_f16 (batch=20 -> 16+4 tail!)
+        let m_batch = 20usize;
+        let m_h = 128usize;
+        let m_inter = 128usize;
+        let num_experts = 4usize;
+        let top_k = 2usize;
+        let n_pairs = m_batch * top_k;
+        let mut x_batch = vec![0.0f32; m_batch * m_h];
+        for i in 0..x_batch.len() {
+            x_batch[i] = (((i * 19 + 5) % 41) as f32 - 20.0) * 0.03;
+        }
+        // Route 18 pairs to expert 0 (tests 16+2 MMA tail!), rest across experts 1..3
+        let mut top_ids = vec![0u32; n_pairs];
+        for t in 0..m_batch {
+            top_ids[t * top_k] = if t < 18 { 0 } else { 1 };
+            top_ids[t * top_k + 1] = ((t % 3) + 1) as u32;
+        }
+        let x_b = ctx.alloc_from_slice(&x_batch).unwrap();
+        let top_ids_b = ctx.alloc_from_slice(&top_ids).unwrap();
+        let offsets_b = ctx.alloc((num_experts + 1) * 4).unwrap();
+        let act_exp_b = ctx.alloc(num_experts * 4).unwrap();
+        let act_cnt_b = ctx.alloc(16).unwrap();
+        let pairs_b = ctx.alloc(n_pairs * 4).unwrap();
+        let p_grp = ctx.pipeline("moe_group_tokens_by_expert").unwrap();
+        {
+            let ga = MoeGroupArgs { num_experts: num_experts as u32, top_k: top_k as u32, batch: m_batch as u32, _p0: 0 };
+            let mut cmd = ctx.begin_cmd().unwrap();
+            cmd.dispatch(&p_grp, (1, 1, 1), (256, 1, 1), &[&top_ids_b, &offsets_b, &act_exp_b, &act_cnt_b, &pairs_b], &ga);
+            cmd.commit_and_wait().unwrap();
+        }
+        for bits in [2u32, 3u32, 4u32] {
+            let n_grp_h = m_h / 64;
+            let n_grp_m = m_inter / 64;
+            let rb_h = n_grp_h * (bits as usize * 8);
+            let rb_m = n_grp_m * (bits as usize * 8);
+            let mut off = 0usize;
+            let align16 = |o: usize| (o + 15) & !15;
+            let gate_w_off = off; off = align16(off + m_inter * rb_h);
+            let gate_s_off = off; off = align16(off + m_inter * n_grp_h * 2);
+            let gate_b_off = off; off = align16(off + m_inter * n_grp_h * 2);
+            let up_w_off   = off; off = align16(off + m_inter * rb_h);
+            let up_s_off   = off; off = align16(off + m_inter * n_grp_h * 2);
+            let up_b_off   = off; off = align16(off + m_inter * n_grp_h * 2);
+            let down_w_off = off; off = align16(off + m_h * rb_m);
+            let down_s_off = off; off = align16(off + m_h * n_grp_m * 2);
+            let down_b_off = off; off = align16(off + m_h * n_grp_m * 2);
+            let record_bytes = off;
+            let mut slab_bytes = vec![0u8; num_experts * record_bytes];
+            for e in 0..num_experts {
+                let rec = &mut slab_bytes[e * record_bytes..(e + 1) * record_bytes];
+                for (i, b) in rec.iter_mut().enumerate() {
+                    *b = ((i * 31 + e * 67 + bits as usize * 17) & 0xff) as u8;
+                }
+                for sb_off in [gate_s_off, gate_b_off, up_s_off, up_b_off] {
+                    for j in 0..(m_inter * n_grp_h) {
+                        let v = f32_to_f16((((j + e * 5) % 19) as f32 - 9.0) * 0.015);
+                        rec[sb_off + j * 2..sb_off + j * 2 + 2].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+                for sb_off in [down_s_off, down_b_off] {
+                    for j in 0..(m_h * n_grp_m) {
+                        let v = f32_to_f16((((j + e * 7) % 17) as f32 - 8.0) * 0.015);
+                        rec[sb_off + j * 2..sb_off + j * 2 + 2].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            let slab_buf = ctx.alloc_from_slice(&slab_bytes).unwrap();
+            let mid_r2_ref = ctx.alloc(n_pairs * m_inter * 4).unwrap();
+            let mid_r2_mma = ctx.alloc(n_pairs * m_inter * 4).unwrap();
+            let mid_gu_ref = ctx.alloc(n_pairs * m_inter * 4).unwrap();
+            let mid_gu_mma = ctx.alloc(n_pairs * m_inter * 4).unwrap();
+            let dn_ref = ctx.alloc(n_pairs * m_h * 4).unwrap();
+            let dn_mma = ctx.alloc(n_pairs * m_h * 4).unwrap();
+            let sw = SwitchArgs {
+                record_bytes: record_bytes as u32,
+                gate_w_off: gate_w_off as u32, gate_s_off: gate_s_off as u32, gate_b_off: gate_b_off as u32,
+                up_w_off: up_w_off as u32,     up_s_off: up_s_off as u32,     up_b_off: up_b_off as u32,
+                down_w_off: down_w_off as u32, down_s_off: down_s_off as u32, down_b_off: down_b_off as u32,
+                hidden_size: m_h as u32,
+                moe_inter: m_inter as u32,
+                bits,
+                is_bf16: 0,
+                top_k: top_k as u32,
+                _pad: 0,
+            };
+            let sfx = match bits { 2 => "q2_f16", 3 => "q3_f16", _ => "q4_f16" };
+            let r2_g = ctx.pipeline(&format!("switch_up_relu2_grouped_{}", sfx)).unwrap();
+            let r2_m = ctx.pipeline(&format!("switch_up_relu2_mma_{}", sfx)).unwrap();
+            let gu_g = ctx.pipeline(&format!("switch_gate_up_silu_grouped_{}", sfx)).unwrap();
+            let gu_m = ctx.pipeline(&format!("switch_gate_up_silu_mma_{}", sfx)).unwrap();
+            let dn_g = ctx.pipeline(&format!("switch_down_grouped_{}", sfx)).unwrap();
+            let dn_m = ctx.pipeline(&format!("switch_down_mma_{}", sfx)).unwrap();
+
+            let mut cmd = ctx.begin_cmd().unwrap();
+            cmd.dispatch(&r2_g, ((m_inter / 4) as u32, num_experts as u32, 1), (128, 1, 1), &[&slab_buf, &x_b, &offsets_b, &act_exp_b, &act_cnt_b, &pairs_b, &mid_r2_ref], &sw);
+            cmd.dispatch(&r2_m, ((m_inter / 32) as u32, num_experts as u32, 1), (128, 1, 1), &[&slab_buf, &x_b, &offsets_b, &act_exp_b, &act_cnt_b, &pairs_b, &mid_r2_mma], &sw);
+            cmd.dispatch(&gu_g, ((m_inter / 4) as u32, num_experts as u32, 1), (128, 1, 1), &[&slab_buf, &x_b, &offsets_b, &act_exp_b, &act_cnt_b, &pairs_b, &mid_gu_ref], &sw);
+            cmd.dispatch(&gu_m, ((m_inter / 32) as u32, num_experts as u32, 1), (128, 1, 1), &[&slab_buf, &x_b, &offsets_b, &act_exp_b, &act_cnt_b, &pairs_b, &mid_gu_mma], &sw);
+            cmd.dispatch(&dn_g, ((m_h / 4) as u32, num_experts as u32, 1), (128, 1, 1), &[&slab_buf, &mid_gu_ref, &offsets_b, &act_exp_b, &act_cnt_b, &pairs_b, &dn_ref], &sw);
+            cmd.dispatch(&dn_m, ((m_h / 32) as u32, num_experts as u32, 1), (128, 1, 1), &[&slab_buf, &mid_gu_ref, &offsets_b, &act_exp_b, &act_cnt_b, &pairs_b, &dn_mma], &sw);
+            cmd.commit_and_wait().unwrap();
+
+            let max_rel = |a: &[f32], b: &[f32]| {
+                a.iter()
+                    .zip(b.iter())
+                    .map(|(&x, &y)| (x - y).abs() / (1.0f32 + x.abs().max(y.abs())))
+                    .fold(0.0f32, f32::max)
+            };
+            let e_r2 = max_rel(mid_r2_ref.as_slice::<f32>(n_pairs * m_inter), mid_r2_mma.as_slice::<f32>(n_pairs * m_inter));
+            let e_gu = max_rel(mid_gu_ref.as_slice::<f32>(n_pairs * m_inter), mid_gu_mma.as_slice::<f32>(n_pairs * m_inter));
+            let e_dn = max_rel(dn_ref.as_slice::<f32>(n_pairs * m_h), dn_mma.as_slice::<f32>(n_pairs * m_h));
+            assert!(e_r2 < 5e-3, "Q{} MoE MMA relu2 rel mismatch: {:e}", bits, e_r2);
+            assert!(e_gu < 5e-3, "Q{} MoE MMA gate_up rel mismatch: {:e}", bits, e_gu);
+            assert!(e_dn < 1e-2, "Q{} MoE MMA down rel mismatch: {:e}", bits, e_dn);
         }
     }
 
