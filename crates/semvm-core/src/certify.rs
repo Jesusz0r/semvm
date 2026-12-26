@@ -57,6 +57,11 @@ mod tests {
         fn range(&mut self, lo: f64, hi: f64) -> f64 {
             lo + (hi - lo) * self.next()
         }
+        fn gauss(&mut self) -> f64 {
+            let u1 = self.next().max(1e-12);
+            let u2 = self.next();
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        }
     }
 
     #[test]
@@ -106,4 +111,41 @@ mod tests {
         // k >= n: everything is guaranteed (challengers < k always).
         assert_eq!(certified_topk(&p, &[1.0; 4], 4), vec![0, 1, 2, 3]);
     }
+    /// Measurement (T4.3, synthetic residual model): guaranteed fraction of
+    /// the true Top-K vs residual scale `c`, where the partial router scores
+    /// are the exact scores perturbed by uniform noise in `[-c, c]` and the
+    /// emitted residuals are exactly `c`. 256 experts, k=8, scores ~ N(0, 3)
+    /// (typical router-logit spread). This is the curve a native consumer
+    /// would face IF its kernel emits honest residuals (e.g. low-rank or
+    /// early-exit router partials): it says how much of Top-8 is certifiable
+    /// before touching exact scores. Real-weight residuals are still
+    /// unmeasured (needs the router kernel's partial-score path), so this
+    /// pins the math economics, not a production claim.
+    #[test]
+    fn router_guarantee_vs_residual_scale_sweep() {
+        let (n, k, trials) = (256usize, 8usize, 256usize);
+        let mut rng = Rng(0xABCD_1234_5678_9FED);
+        let mut prev = f64::INFINITY;
+        for &c in &[0.05f64, 0.1, 0.25, 0.5, 1.0, 2.0] {
+            let mut guaranteed_sum = 0usize;
+            for _ in 0..trials {
+                let exact: Vec<f64> = (0..n).map(|_| rng.gauss() * 3.0).collect();
+                let partial: Vec<f64> = exact.iter().map(|x| x + (rng.next() * 2.0 - 1.0) * c).collect();
+                let residuals = vec![c; n];
+                let cert = certified_topk(&partial, &residuals, k);
+                let mut idx: Vec<usize> = (0..n).collect();
+                idx.sort_by(|&a, &b| exact[b].total_cmp(&exact[a]).then(a.cmp(&b)));
+                let true_topk: std::collections::HashSet<usize> = idx[..k].iter().copied().collect();
+                for e in &cert {
+                    assert!(true_topk.contains(e), "false guarantee at c={c}");
+                }
+                guaranteed_sum += cert.len();
+            }
+            let avg = guaranteed_sum as f64 / trials as f64;
+            eprintln!("ROUTER-GUARANTEE c={c} avg_guaranteed={avg:.2}/{k}");
+            assert!(avg <= prev + 1e-9, "guarantee must be non-increasing in residual scale");
+            prev = avg;
+        }
+    }
+
 }
