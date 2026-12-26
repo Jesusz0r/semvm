@@ -834,6 +834,7 @@ fn parse_sampling(body: &Json) -> (SamplingParams, usize, Vec<String>, bool, boo
     let top_k = get_num("top_k", "top_k").unwrap_or(40.0) as usize;
     let min_p = get_num("min_p", "min_p").unwrap_or(0.05) as f32;
     let repeat_penalty = get_num("repeat_penalty", "repetition_penalty").unwrap_or(1.05) as f32;
+    let repeat_last_n = get_num("repeat_last_n", "repeat_last_n").unwrap_or(256.0) as usize;
     let seed = get_num("seed", "seed").unwrap_or(42.0) as u64;
     let max_tokens = body
         .get("max_tokens")
@@ -876,7 +877,7 @@ fn parse_sampling(body: &Json) -> (SamplingParams, usize, Vec<String>, bool, boo
             top_k,
             min_p,
             repeat_penalty,
-            repeat_last_n: 64,
+            repeat_last_n,
             seed,
         },
         max_tokens,
