@@ -1153,6 +1153,10 @@ return concat(user.name, ":" + tag);"#;
             "SELECT country, COUNT(*) FROM users GROUP BY country;",
             "SELECT name FROM users WHERE name LIKE 'A%' OR country != 'FR';",
             "SELECT status, amount FROM orders WHERE amount >= 9.5;",
+            "SELECT name AS n FROM users u WHERE u.active = 1;",
+            "SELECT name FROM users WHERE name LIKE 'A%_';",
+            "SELECT COUNT(*), SUM(amount) FROM orders GROUP BY status;",
+            "SELECT name FROM users WHERE active > -3;",
         ];
         for q in queries {
             let bytes = q.as_bytes();
