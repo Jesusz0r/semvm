@@ -1135,11 +1135,25 @@ fn handle_generate_request(
             .to_string()
     };
 
-    let mut prompt_ids = state.tok.encode(&prompt);
-    // Respect context window cleanly (keep most recent tokens if prompt exceeds ctx_size)
+    let prompt_ids = state.tok.encode(&prompt);
     let avail_ctx = state.ctx_size.saturating_sub(16).max(32);
     if prompt_ids.len() > avail_ctx {
-        prompt_ids = prompt_ids[prompt_ids.len() - avail_ctx..].to_vec();
+        let msg = format!(
+            "Prompt has {} tokens, which exceeds the available context size ({} tokens) and the model's maximum context length ({}).",
+            prompt_ids.len(),
+            avail_ctx,
+            state.ctx_size
+        );
+        let err_json = if is_ollama {
+            format!("{{\"error\":\"{}\"}}", json_escape(&msg))
+        } else {
+            format!(
+                "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}}}",
+                json_escape(&msg)
+            )
+        };
+        write_http_json(stream, "400 Bad Request", &err_json);
+        return;
     }
 
     // Automatic Prefix KV-Cache Reuse (for pure Attention AND Hybrid GatedDeltaNet via EngineStateSnapshot!)
