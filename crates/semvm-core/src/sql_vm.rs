@@ -1416,6 +1416,21 @@ impl SqlVM {
                 let rem = &c[buf.len()..];
                 if !rem.is_empty() {
                     out.push(rem.to_string());
+                    // SqlVM matching is case-insensitive throughout
+                    // (keywords AND identifiers: col_type uses
+                    // eq_ignore_ascii_case), so both case-flipped
+                    // continuations are equally admissible. Emitting them
+                    // keeps Tier2 complete vs the oracle at every prefix
+                    // (relay_t7 sweep). Mixed-case BPE tokens (e.g. "Or")
+                    // remain a documented incompleteness.
+                    let lower = rem.to_ascii_lowercase();
+                    if lower != rem {
+                        out.push(lower.clone());
+                    }
+                    let upper = rem.to_ascii_uppercase();
+                    if upper != rem && upper != lower {
+                        out.push(upper);
+                    }
                 }
             }
         }
@@ -1508,6 +1523,27 @@ impl SemanticVM for SqlVM {
             }
             Clause::SelectStart | Clause::SelectItem => {
                 f.exact_completions = Self::slice_completions(self.select_item_candidates(), &self.buf);
+                // Fully-typed identifier: sliced suffixes are empty, but the
+                // step_byte transitions are already available — offer them
+                // (relay_t7 sweep: "SELECT name" must expose , / space / FROM).
+                if !self.buf.is_empty() {
+                    if self.lookup_unqualified_col_type(&self.buf, false).is_some() {
+                        f.exact_completions.push(",".into());
+                        f.exact_completions.push(" ".into());
+                        f.exact_completions.push(" FROM".into());
+                        f.exact_completions.push(" from".into());
+                    }
+                    let up = self.buf.to_ascii_uppercase();
+                    if matches!(up.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") {
+                        f.exact_completions.push("(".into());
+                    }
+                    if self.schema.table_index(&self.buf).is_some() {
+                        f.exact_completions.push(".".into());
+                    }
+                    if up == "DISTINCT" && !self.has_distinct && self.select_items == 0 {
+                        f.exact_completions.push(" ".into());
+                    }
+                }
             }
             Clause::SelectAggArg { agg, numeric_only } => {
                 let mut cands: Vec<String> = self
@@ -1527,6 +1563,7 @@ impl SemanticVM for SqlVM {
                 table_idx,
                 numeric_only,
             } => {
+                f.allow_leading_ws = false;
                 let cands: Vec<String> = self
                     .columns_of(*table_idx, *numeric_only, None)
                     .into_iter()
@@ -1538,8 +1575,15 @@ impl SemanticVM for SqlVM {
                 f.exact_completions = vec![")".into()];
             }
             Clause::SelectDot { table_idx } => {
+                f.allow_leading_ws = false;
                 f.exact_completions =
                     Self::slice_completions(self.columns_of(*table_idx, false, None), &self.buf);
+                if self.schema.col_type(*table_idx, &self.buf).is_some() {
+                    f.exact_completions.push(",".into());
+                    f.exact_completions.push(" ".into());
+                    f.exact_completions.push(" FROM".into());
+                    f.exact_completions.push(" from".into());
+                }
             }
             Clause::SelectAfterItem => {
                 let mut cands = vec!["FROM ".into(), "AS ".into()];
@@ -1553,10 +1597,20 @@ impl SemanticVM for SqlVM {
             }
             Clause::SelectAliasIdent => {
                 f.open_classes.push(OpenClass::NewIdentCont);
+                f.open_classes.push(OpenClass::NewIdentContTerm);
                 f.exact_completions = vec![" ".into(), ",".into()];
             }
             Clause::FromTable | Clause::JoinTable => {
+                let is_join = matches!(self.state, Clause::JoinTable);
                 f.exact_completions = Self::slice_completions(self.all_table_names(), &self.buf);
+                // Fully-typed table name: ws (and ';' for FROM) transitions
+                // are already available in step_byte (relay_t7 sweep).
+                if self.schema.table_index(&self.buf).is_some() {
+                    f.exact_completions.push(" ".into());
+                    if !is_join {
+                        f.exact_completions.push(";".into());
+                    }
+                }
             }
             Clause::FromAfterTable { last_table } => {
                 let can_alias = !self.select_qualified_tables.contains(last_table);
@@ -1564,12 +1618,30 @@ impl SemanticVM for SqlVM {
                 if can_alias {
                     cands.push("AS".into());
                 }
-                f.exact_completions = Self::slice_completions(cands, &self.buf);
+                f.exact_completions = Self::slice_completions(cands.clone(), &self.buf);
+                // Transition triggers from step_byte: space after a complete
+                // keyword (exact_match branch) or after an in-progress alias
+                // ident; ';' after an in-progress alias (relay_t7 sweep).
+                let kw_complete = cands
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&self.buf));
+                if kw_complete && !self.buf.is_empty() {
+                    f.exact_completions.push(" ".into());
+                }
+                if can_alias
+                    && !self.buf.is_empty()
+                    && self.buf.len() <= 16
+                    && self.buf.bytes().all(is_ident_cont)
+                {
+                    f.exact_completions.push(" ".into());
+                    f.exact_completions.push(";".into());
+                }
                 if can_alias {
                     if self.buf.is_empty() {
                         f.open_classes.push(OpenClass::NewIdentStart);
                     } else {
                         f.open_classes.push(OpenClass::NewIdentCont);
+                        f.open_classes.push(OpenClass::NewIdentContTerm);
                     }
                 }
             }
@@ -1578,6 +1650,7 @@ impl SemanticVM for SqlVM {
                     f.open_classes.push(OpenClass::NewIdentStart);
                 } else {
                     f.open_classes.push(OpenClass::NewIdentCont);
+                    f.open_classes.push(OpenClass::NewIdentContTerm);
                     f.exact_completions.push(" ".into());
                 }
             }
@@ -1594,15 +1667,27 @@ impl SemanticVM for SqlVM {
                     cands.push("AS ".into());
                 }
                 f.exact_completions = Self::slice_completions(cands, &self.buf);
+                // Whitespace transitions: complete ON/AS keywords, or an
+                // in-progress alias ident (relay_t7 sweep, JoinAfterTable).
+                let up = self.buf.to_ascii_uppercase();
+                let ident_completable = !self.buf.is_empty()
+                    && self.buf.len() <= 16
+                    && self.buf.bytes().next().map_or(false, is_ident_start)
+                    && self.buf.bytes().all(is_ident_cont);
+                if up == "ON" || (can_alias && (up == "AS" || ident_completable)) {
+                    f.exact_completions.push(" ".into());
+                }
                 if can_alias {
                     if self.buf.is_empty() {
                         f.open_classes.push(OpenClass::NewIdentStart);
                     } else {
                         f.open_classes.push(OpenClass::NewIdentCont);
+                        f.open_classes.push(OpenClass::NewIdentContTerm);
                     }
                 }
             }
             Clause::OnLhs | Clause::WhereLhs => {
+                let is_on = matches!(self.state, Clause::OnLhs);
                 let mut cands: Vec<String> = self
                     .scoped_table_names()
                     .into_iter()
@@ -1612,10 +1697,41 @@ impl SemanticVM for SqlVM {
                     cands.push(c);
                 }
                 f.exact_completions = Self::slice_completions(cands, &self.buf);
+                // Fully-typed column/table: op/ws/dot transitions (relay_t7).
+                // ON accepts only '=' as operator start; WHERE accepts all.
+                if let Some(ty) = self.lookup_unqualified_col_type(&self.buf, true) {
+                    f.exact_completions.push(" ".into());
+                    f.exact_completions.push("=".into());
+                    if !is_on {
+                        f.exact_completions.push("!".into());
+                        if ty.is_numeric() {
+                            f.exact_completions.push("<".into());
+                            f.exact_completions.push(">".into());
+                        }
+                    }
+                }
+                if let Some(tidx) = self.resolve_table_or_alias(&self.buf) {
+                    if self.active_tables.contains(&tidx) {
+                        f.exact_completions.push(".".into());
+                    }
+                }
             }
             Clause::OnLhsDot { table_idx } | Clause::WhereLhsDot { table_idx } => {
+                f.allow_leading_ws = false;
+                let is_on = matches!(self.state, Clause::OnLhsDot { .. });
                 f.exact_completions =
                     Self::slice_completions(self.columns_of(*table_idx, false, None), &self.buf);
+                if let Some(ty) = self.schema.col_type(*table_idx, &self.buf) {
+                    f.exact_completions.push(" ".into());
+                    f.exact_completions.push("=".into());
+                    if !is_on {
+                        f.exact_completions.push("!".into());
+                        if ty.is_numeric() {
+                            f.exact_completions.push("<".into());
+                            f.exact_completions.push(">".into());
+                        }
+                    }
+                }
             }
             Clause::OnOp { .. } => {
                 f.exact_completions = vec!["= ".into()];
@@ -1632,10 +1748,17 @@ impl SemanticVM for SqlVM {
                 f.exact_completions = Self::slice_completions(cands, &self.buf);
             }
             Clause::OnRhsDot { table_idx, lhs_ty } | Clause::WhereRhsDot { table_idx, lhs_ty } => {
+                f.allow_leading_ws = false;
                 f.exact_completions = Self::slice_completions(
                     self.columns_of(*table_idx, false, Some(*lhs_ty)),
                     &self.buf,
                 );
+                if let Some(ty) = self.schema.col_type(*table_idx, &self.buf) {
+                    if ty.compatible(*lhs_ty) {
+                        f.exact_completions.push(" ".into());
+                        f.exact_completions.push(";".into());
+                    }
+                }
             }
             Clause::OnAfterCond | Clause::WhereAfterCond => {
                 let mut cands = self.post_from_clause_keywords();
@@ -1643,7 +1766,15 @@ impl SemanticVM for SqlVM {
                     cands.push("AND ".into());
                     cands.push("OR ".into());
                 }
+                let kw_complete = cands
+                    .iter()
+                    .any(|c| c.trim_end().eq_ignore_ascii_case(&self.buf));
                 f.exact_completions = Self::slice_completions(cands, &self.buf);
+                // Keyword fully typed (no trailing space in the cand list):
+                // whitespace is the transition trigger (relay_t7 sweep).
+                if kw_complete && !self.buf.is_empty() {
+                    f.exact_completions.push(" ".into());
+                }
             }
             Clause::WhereOp { lhs_ty } => {
                 let ops: Vec<String> = if lhs_ty.is_numeric() {
@@ -1698,7 +1829,11 @@ impl SemanticVM for SqlVM {
                 } else {
                     OpenClass::FloatLiteralCont
                 });
-                f.exact_completions = vec![" ".into(), ";".into()];
+                // step_byte rejects terminators after a trailing '-' or '.'
+                // (incomplete number) — relay_t7 sweep ("9." case).
+                if !self.buf.ends_with('-') && !self.buf.ends_with('.') {
+                    f.exact_completions = vec![" ".into(), ";".into()];
+                }
             }
             Clause::WhereRhsStr => {
                 f.allow_leading_ws = false;
@@ -1721,10 +1856,35 @@ impl SemanticVM for SqlVM {
                     cands.extend(self.select_aliases.iter().cloned());
                 }
                 f.exact_completions = Self::slice_completions(cands, &self.buf);
+                // Fully-typed item: ','/ws/';' transitions (and '.' for a
+                // complete table/alias prefix) — relay_t7 sweep.
+                let is_group = matches!(self.state, Clause::GroupItem);
+                let valid_item = self.lookup_unqualified_col_type(&self.buf, true).is_some()
+                    || (!is_group
+                        && self
+                            .select_aliases
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case(&self.buf)));
+                if valid_item && !self.buf.is_empty() {
+                    f.exact_completions.push(",".into());
+                    f.exact_completions.push(" ".into());
+                    f.exact_completions.push(";".into());
+                }
+                if let Some(tidx) = self.resolve_table_or_alias(&self.buf) {
+                    if self.active_tables.contains(&tidx) {
+                        f.exact_completions.push(".".into());
+                    }
+                }
             }
             Clause::GroupDot { table_idx } | Clause::OrderDot { table_idx } => {
+                f.allow_leading_ws = false;
                 f.exact_completions =
                     Self::slice_completions(self.columns_of(*table_idx, false, None), &self.buf);
+                if self.schema.col_type(*table_idx, &self.buf).is_some() {
+                    f.exact_completions.push(",".into());
+                    f.exact_completions.push(" ".into());
+                    f.exact_completions.push(";".into());
+                }
             }
             Clause::GroupAfterItem => {
                 let mut cands = vec!["ORDER ".into(), "LIMIT ".into(), ";".into()];

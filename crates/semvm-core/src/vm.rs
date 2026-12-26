@@ -9,6 +9,9 @@ pub enum OpenClass {
     NewIdentStart,
     WsIdentStart,
     NewIdentCont,
+    /// Identifier-continuation tokens that also cross a terminator byte
+    /// inside the same token (bucket-verified per token in MaskEngine).
+    NewIdentContTerm,
     IntLiteral,
     FloatLiteralStart,
     FloatLiteralCont,
@@ -341,6 +344,14 @@ impl MaskEngine {
                 ws_buf.clear();
                 ws_buf.push(b' ');
                 ws_buf.extend_from_slice(sym_bytes);
+                // Soundness: walk the space-prefixed variant only when the VM
+                // accepts the whole byte string (then every prefix token on
+                // the path is acceptable too). Without this check, a "="
+                // completion leaked " =" into masks that reject it
+                // (relay_t7 sweep, SqlVM WhereOp after '>').
+                if !vm.can_accept_bytes(&ws_buf) {
+                    continue;
+                }
                 if let Some(term_node) = trie.walk_prefix_tokens(&ws_buf, mask) {
                     if frontier.check_overshoot {
                         self.probe_overshoot(vm, trie, term_node, mask, &mut overshoot_probes);
@@ -377,6 +388,15 @@ impl MaskEngine {
                     for &tok in &trie.buckets.ident_cont {
                         let bytes = trie.token_bytes(tok);
                         if (long_ok && bytes.len() <= 16) || vm.can_accept_bytes(bytes) {
+                            mask.insert(tok);
+                        }
+                    }
+                }
+                OpenClass::NewIdentContTerm => {
+                    // No fast path: the terminator byte's validity is
+                    // state-specific, so every candidate is verified.
+                    for &tok in &trie.buckets.ident_cont_term {
+                        if vm.can_accept_bytes(trie.token_bytes(tok)) {
                             mask.insert(tok);
                         }
                     }
@@ -438,6 +458,15 @@ impl MaskEngine {
                                 .iter()
                                 .all(|&b| (0x20..=0x7E).contains(&b) && !matches!(b, b'\'' | b'"' | b'\\'));
                         if is_plain || vm.can_accept_bytes(bytes) {
+                            mask.insert(tok);
+                        }
+                    }
+                    // Pure-whitespace tokens classify into `pure_ws`, not
+                    // `string_body`, yet inside a string literal they are
+                    // ordinary body bytes (relay_t7 sweep: SqlVM WhereRhsStr
+                    // missed " " / "  "). Verify each against the VM.
+                    for &tok in &trie.buckets.pure_ws {
+                        if vm.can_accept_bytes(trie.token_bytes(tok)) {
                             mask.insert(tok);
                         }
                     }

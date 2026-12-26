@@ -1401,6 +1401,7 @@ impl SemanticVM for TypedPipeVM {
                         f.exact_completions.push(":".to_string());
                         f.exact_completions.push(" :".to_string());
                         f.open_classes.push(OpenClass::Whitespace);
+                        f.open_classes.push(OpenClass::NewIdentContTerm);
                     }
                 }
             }
@@ -1782,6 +1783,10 @@ impl TypedPipeVM {
                 f.exact_completions.push(d);
             }
         }
+        // Post-value states skip whitespace before operators/delimiters:
+        // enable space-prefixed completion variants (MaskEngine verifies
+        // each with can_accept_bytes before walking) — relay_t7 sweep.
+        f.allow_leading_ws = true;
         if !f.open_classes.contains(&OpenClass::Whitespace) {
             f.open_classes.push(OpenClass::Whitespace);
         }

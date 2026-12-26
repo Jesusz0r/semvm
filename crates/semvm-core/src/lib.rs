@@ -1105,8 +1105,12 @@ return concat(user.name, ":" + tag);"#;
             vocab.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
         let trie = TokenTrie::build(vocab.len(), 0, &pairs);
         let schema = parse_schema_spec(sample_schema_spec()).unwrap();
-        let uniform = vec![0.0f32; vocab.len()];
 
+        // Scripted expected continuation: g. (forced) -> name -> ; -> EOS.
+        // Peaked logits point at the expected token each step so the drive is
+        // deterministic regardless of mask-order tie-breaks (uniform logits
+        // can loop on whitespace-skipping states now that Tier2 is complete).
+        let expected: [u32; 3] = [8, 9, 13];
         let drive = |skip: bool| {
             let mut cfg = SearchConfig::default();
             cfg.skip_head_for_forced = skip;
@@ -1116,7 +1120,7 @@ return concat(user.name, ":" + tag);"#;
             vm.advance_bytes(b"return user.or").unwrap();
             let mut ctrl = SearchController::new(vm, vocab.len(), cfg);
             let mut finished = false;
-            for _ in 0..16 {
+            for step in 0..8 {
                 let mut progressed = false;
                 if skip {
                     if let Some(burst) = ctrl.plan_forced_burst(&trie, 8) {
@@ -1134,7 +1138,10 @@ return concat(user.name, ":" + tag);"#;
                     break;
                 }
                 if !progressed {
-                    match ctrl.step_logits(&uniform, &trie) {
+                    let want = if step < expected.len() { expected[step] } else { trie.eos_token_id() };
+                    let mut peaked = vec![-10.0f32; vocab.len()];
+                    peaked[want as usize] = 10.0;
+                    match ctrl.step_logits(&peaked, &trie) {
                         StepDecision::Emit { .. } => {}
                         StepDecision::Finish { .. } => {
                             finished = true;
@@ -1154,6 +1161,7 @@ return concat(user.name, ":" + tag);"#;
         assert_eq!(done_skip, done_logits);
         assert!(done_skip, "program must be complete");
         assert_eq!(toks_skip[0], 8, "first token is the forced overshoot `g.`");
+        assert_eq!(toks_skip, expected.to_vec(), "scripted continuation must be followed exactly");
         assert!(st_skip.forced_accepted_steps >= 1, "at least the `g.` step was skipped: {:?}", st_skip.forced_accepted_steps);
         assert!(st_skip.forced_burst_tokens >= 1 && st_skip.forced_burst_tokens <= toks_skip.len());
         assert!(st_skip.forced_accepted_steps >= st_skip.forced_burst_tokens);
@@ -1261,6 +1269,129 @@ return concat(user.name, ":" + tag);"#;
         // Capability derivation is exactly the VM's exact-slot claim.
         assert_eq!(VmCapabilities::EXACT_FRONTIER.contains(VmCapabilities::EXACT_FRONTIER), true);
         assert_eq!(VmCapabilities::OPAQUE.contains(VmCapabilities::EXACT_FRONTIER), false);
+    }
+
+    #[test]
+    fn relay_t7_sql_frontier_sweep_matches_oracle_at_every_prefix() {
+        // Systematic audit: at EVERY byte prefix of representative queries,
+        // the Tier-2 mask must equal the slow-oracle admissible set exactly.
+        // Catches frontier-completeness bugs per cursor class (the WhereOp
+        // gap fixed in 781b741 was found this way at a single position).
+        use crate::sql_vm::{SqlSchema, SqlVM};
+        use crate::vm::oracle_acceptable_ids_slow;
+
+        let spec = r#"
+            TABLE users id:INT name:TEXT country:TEXT active:INT
+            TABLE orders id:INT user_id:INT amount:REAL status:TEXT
+        "#;
+        let schema = SqlSchema::parse(spec).unwrap();
+
+        let mut vocab: Vec<&[u8]> = vec![b"<eos>"];
+        for b in b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.,;()'*=<>!%- " {
+            vocab.push(std::slice::from_ref(b));
+        }
+        for t in [
+            &b"SELECT"[..], &b" FROM"[..], &b" WHERE"[..], &b"GROUP"[..], &b" BY"[..],
+            &b"ORDER"[..], &b"LIMIT"[..], &b"AND"[..], &b"OR"[..], &b"LIKE"[..],
+            &b"COUNT"[..], &b"JOIN"[..], &b"ON"[..], &b"AS"[..], &b"DESC"[..],
+            &b"name"[..], &b"country"[..], &b"users"[..], &b"orders"[..], &b"amount"[..],
+            &b"active"[..], &b"status"[..], &b"user_id"[..], &b"id"[..], &b"u"[..], &b"o"[..],
+            &b" ="[..], &b" >"[..], &b" !="[..], &b">="[..], &b"'US'"[..], &b"'A%'"[..],
+            &b"10"[..], &b"  "[..], &b" u"[..], &b" o"[..], &b"u."[..], &b"o."[..],
+        ] {
+            if !vocab.contains(&t) {
+                vocab.push(t);
+            }
+        }
+        let pairs: Vec<(&[u8], u32)> =
+            vocab.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+
+        let queries = [
+            "SELECT name, country FROM users WHERE country = 'US' AND active > 3 ORDER BY name LIMIT 10;",
+            "SELECT users.name FROM users JOIN orders ON users.id = orders.user_id;",
+            "SELECT country, COUNT(*) FROM users GROUP BY country;",
+            "SELECT name FROM users WHERE name LIKE 'A%' OR country != 'FR';",
+            "SELECT status, amount FROM orders WHERE amount >= 9.5;",
+        ];
+        for q in queries {
+            let bytes = q.as_bytes();
+            let mut vm = SqlVM::new(schema.clone());
+            for pos in 0..=bytes.len() {
+                let oracle = oracle_acceptable_ids_slow(&vm, &trie);
+                let tier2 = tier2_ids(&vm, &trie);
+                assert_eq!(
+                    tier2, oracle,
+                    "frontier mismatch in {q:?} at prefix {pos} ({:?}):\n  tier2={tier2:?}\n  oracle={oracle:?}\n  tier2-only={:?}\n  oracle-only={:?}",
+                    String::from_utf8_lossy(&bytes[..pos]),
+                    tier2.iter().filter(|i| !oracle.contains(i)).collect::<Vec<_>>(),
+                    oracle.iter().filter(|i| !tier2.contains(i)).collect::<Vec<_>>()
+                );
+                if pos < bytes.len() {
+                    vm.advance_bytes(&bytes[pos..pos + 1]).unwrap_or_else(|e| {
+                        panic!("query {q:?} rejected at byte {} ({:?}): {e}", pos, (bytes[pos] as char))
+                    });
+                }
+            }
+            assert!(vm.is_complete(), "query must complete: {q:?}");
+        }
+    }
+
+    #[test]
+    fn relay_t7_typedpipe_sweep_matches_oracle_at_every_prefix() {
+        use crate::vm::oracle_acceptable_ids_slow;
+
+        let schema = parse_schema_spec(sample_schema_spec()).unwrap();
+        let mut vocab: Vec<&[u8]> = vec![b"<eos>"];
+        for b in b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.,;(){}:=<>!+-\" \n" {
+            vocab.push(std::slice::from_ref(b));
+        }
+        for t in [
+            &b"return"[..], &b"return "[..], &b"let"[..], &b"let "[..], &b"user"[..],
+            &b"user."[..], &b"org."[..], &b"billing."[..], &b"currency"[..], &b"currency;"[..],
+            &b"name"[..], &b"name;"[..], &b"age"[..], &b"age;"[..], &b"active"[..],
+            &b"tag"[..], &b"tag;"[..], &b"if"[..], &b"else"[..], &b"guest"[..],
+            &b"\"guest\""[..], &b"plan"[..], &b"email"[..], &b"seats;"[..], &b"total"[..],
+            &b"paid"[..], &b"Int"[..], &b"Str"[..], &b"Bool"[..], &b"Float"[..],
+            &b" \"guest\""[..], &b" { "[..], &b" } else { "[..],
+        ] {
+            if !vocab.contains(&t) {
+                vocab.push(t);
+            }
+        }
+        let pairs: Vec<(&[u8], u32)> =
+            vocab.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+
+        let programs = [
+            "return user.name;",
+            "return user.org.plan;",
+            "let name: Str = user.name;\nreturn name;",
+            "let tag: Str = if user.active { user.name } else { \"guest\" };\nreturn tag;",
+        ];
+        for prog in programs {
+            let bytes = prog.as_bytes();
+            let mut vm = TypedPipeVM::new(schema.clone());
+            for pos in 0..=bytes.len() {
+                let oracle = oracle_acceptable_ids_slow(&vm, &trie);
+                let tier2 = tier2_ids(&vm, &trie);
+                assert_eq!(
+                    tier2, oracle,
+                    "typedpipe frontier mismatch in {prog:?} at prefix {pos} ({:?}):\n  tier2-only={:?}\n  oracle-only={:?}",
+                    String::from_utf8_lossy(&bytes[..pos]),
+                    tier2.iter().filter(|i| !oracle.contains(i)).collect::<Vec<_>>(),
+                    oracle.iter().filter(|i| !tier2.contains(i)).collect::<Vec<_>>()
+                );
+                if pos < bytes.len() {
+                    // Bytewise advance: every intermediate VM state (including
+                    // mid-token partial buffers) gets oracle-checked.
+                    vm.advance_bytes(&bytes[pos..pos + 1]).unwrap_or_else(|e| {
+                        panic!("program {prog:?} rejected at byte {} ({:?}): {e}", pos, (bytes[pos] as char))
+                    });
+                }
+            }
+            assert!(vm.is_complete(), "program must complete: {prog:?}");
+        }
     }
 
     #[test]

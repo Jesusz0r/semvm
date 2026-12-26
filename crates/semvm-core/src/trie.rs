@@ -105,6 +105,11 @@ pub struct TokenBuckets {
     pub ws_ident_start: Vec<u32>,
     /// Pure identifier continuation: `[A-Za-z0-9_]+`
     pub ident_cont: Vec<u32>,
+    /// Identifier run followed by a terminator byte then anything:
+    /// `[A-Za-z0-9_]+[ :;,.(\t\n)][...]` — tokens that complete an open
+    /// identifier AND cross its terminator inside one token (e.g.
+    /// `"return "`, `"age:"`). Verified per-token by MaskEngine.
+    pub ident_cont_term: Vec<u32>,
     /// Pure digits `[0-9]+`
     pub digits: Vec<u32>,
     /// Leading-space digits `' ' + [0-9]+`
@@ -253,6 +258,15 @@ impl TokenTrie {
             if bytes.iter().all(|&c| is_ident_cont_byte(c)) {
                 b.ident_cont.push(id);
             }
+            {
+                let ident_len = bytes.iter().take_while(|&&c| is_ident_cont_byte(c)).count();
+                if ident_len >= 1
+                    && ident_len < bytes.len()
+                    && matches!(bytes[ident_len], b' ' | b':' | b';' | b',' | b'.' | b')' | b'(' | b'\t' | b'\n')
+                {
+                    b.ident_cont_term.push(id);
+                }
+            }
             if bytes.iter().all(|&c| c.is_ascii_digit()) {
                 b.digits.push(id);
                 b.float_start.push(id);
@@ -271,6 +285,29 @@ impl TokenTrie {
             } else if bytes.len() >= 2 && bytes[0] == b' ' && is_float_fragment(&bytes[1..]) {
                 if bytes[1].is_ascii_digit() {
                     b.ws_float_start.push(id);
+                }
+            }
+            // Negative numeric starts ("-", "-3", "-1.5", " -3", ...): valid
+            // float starts where the VM accepts them (MaskEngine verifies
+            // per token with can_accept_bytes). Without this, "-" fell into
+            // no bucket and Tier2 missed it at numeric RHS (relay_t7 sweep).
+            let neg_core: Option<&[u8]> = if bytes[0] == b'-' {
+                Some(&bytes[1..])
+            } else if bytes.len() >= 2 && bytes[0] == b' ' && bytes[1] == b'-' {
+                Some(&bytes[2..])
+            } else {
+                None
+            };
+            if let Some(core) = neg_core {
+                if core.is_empty()
+                    || core.iter().all(|c| c.is_ascii_digit())
+                    || is_float_fragment(core)
+                {
+                    if bytes[0] == b' ' {
+                        b.ws_float_start.push(id);
+                    } else {
+                        b.float_start.push(id);
+                    }
                 }
             }
 
