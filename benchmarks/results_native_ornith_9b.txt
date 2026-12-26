@@ -1,0 +1,50 @@
+=== semvm-native Ornith-1.5-9B-MLX-4bit Benchmark Suite ===
+Hardware: Apple M4, 24 GB Unified RAM, 17.76 GB Metal Recommended Working Set (~120 GB/s DRAM, ~3.5 GB/s NVMe)
+Runtime : 2.0 MB Pure Rust + Apple Metal Standalone Binary (Zero Python, Zero MLX, Zero External Crates)
+Model   : ornith-ai/Ornith-1.5-9B-MLX-4bit (qwen3_5, dense hybrid: 24 GatedDeltaNet + 8 Gated Attention, 4.7 GiB on disk, 0 B extra cache)
+Tests   : cargo test --workspace --offline -> 43/43 PASS live on Apple M4 Metal GPU (0 warnings)
+
+=== 1. Profile Comparison (Hybrid GatedDeltaNet Batched Prefill B=32, 41-tok prompt -> 64-tok decode) ===
+
+[exact + rht4: Native Q4 + Causal Sink-Anchored Centered-RHT-KV (k_mu = k[0]) — Recommended Default]
+  Cold Load        : 1.79 s
+  KV-Cache         : rht4 (66.5 MB total: ~50 MB fixed GDN recurrent state + ~16.5 MB compressed attention KV)
+  Metal Allocated  : 4.77 GB
+  Peak RSS         : 4.99 GB
+  Prefill          : 41 tok in 0.45 s (90.78 t/s)
+  Decode           : 64 tok in 3.07 s (20.87 t/s)
+  Held-out PPL     : 1.2747
+
+[exact + fp16: Native Q4 + FP16 KV-Cache]
+  Cold Load        : 0.94 s (warm page cache)
+  KV-Cache         : fp16 (114.2 MB total)
+  Metal Allocated  : 4.82 GB
+  Peak RSS         : 5.04 GB
+  Prefill          : 41 tok in 0.44 s (92.81 t/s)
+  Decode           : 64 tok in 3.03 s (21.12 t/s)
+  Held-out PPL     : 1.2793
+
+[quality + rht4: Zero-Disk GPU RHT-Q3 Dense MLPs — 0 bytes extra on disk]
+  Cold Load        : 1.86 s (on-the-fly Metal SIMD repack from original .safetensors)
+  KV-Cache         : rht4 (66.5 MB)
+  Metal Allocated  : 4.21 GB (-560 MB vs Q4)
+  Peak RSS         : 4.49 GB
+  Prefill          : 41 tok in 0.56 s (72.75 t/s)
+  Decode           : 64 tok in 2.84 s (22.52 t/s, +7.9% vs Q4)
+  Held-out PPL     : 1.3620
+
+[fast + rht4: Zero-Disk GPU RHT-Q2 Dense MLPs — Honest Quality Limit on Dense 9B]
+  Cold Load        : 1.85 s (on-the-fly Metal SIMD repack from original .safetensors)
+  KV-Cache         : rht4 (66.5 MB)
+  Metal Allocated  : 3.65 GB (-1.12 GB vs Q4)
+  Peak RSS         : 3.93 GB
+  Prefill          : 41 tok in 0.57 s (71.32 t/s)
+  Decode           : 64 tok in 2.76 s (23.21 t/s)
+  Held-out PPL     : 2.5770 (degraded/repetitive on dense 9B; use exact or quality for dense models, RHT-Q2 for sparse MoE)
+
+=== 2. Long-Context Hybrid KV-Cache & NIAH Benchmark (ctx_size=2048, NIAH=1024 tok, Unseen Rust Code PPL ctx=1024 -> 128 tok) ===
+Mode     |   KV RAM |     Metal |    Prefill | Decode@ctx |      PPL | NIAH (10%/50%/90%)
+--------------------------------------------------------------------------------------------
+fp16     | 114.2 MB | 4932.7 MB |  104.1 t/s |  19.29 t/s |   1.7095 | PASS/PASS/PASS
+q8       |  82.5 MB | 4901.2 MB |   89.8 t/s |  18.64 t/s |   1.7110 | PASS/PASS/PASS
+rht4     |  66.5 MB | 4885.2 MB |   73.7 t/s |  18.36 t/s |   1.6773 | PASS/PASS/PASS

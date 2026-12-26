@@ -27,24 +27,24 @@
       "extra_disk_bytes": 0,
       "kv_cache_mode": "rht4",
       "kv_cache_mb": 73.0,
-      "cold_load_s": 13.07,
+      "cold_load_s": 10.74,
       "metal_allocated_gb": 10.96,
       "peak_rss_gb": 2.18,
-      "prefill_tok_s": 30.09,
-      "decode_tok_s": 27.49,
-      "held_out_ppl": 1.4393
+      "prefill_tok_s": 30.36,
+      "decode_tok_s": 27.83,
+      "held_out_ppl": 1.4205
     },
     "quality_rht_q3_zero_disk_gpu": {
       "slots": "256/256",
       "extra_disk_bytes": 0,
       "kv_cache_mode": "rht4",
       "kv_cache_mb": 73.0,
-      "cold_load_s": 12.96,
+      "cold_load_s": 12.45,
       "metal_allocated_gb": 14.71,
       "peak_rss_gb": 2.18,
-      "prefill_tok_s": 28.79,
-      "decode_tok_s": 25.32,
-      "held_out_ppl": 1.2833
+      "prefill_tok_s": 30.34,
+      "decode_tok_s": 27.16,
+      "held_out_ppl": 1.3051
     },
     "exact_direct_safetensors_nvme": {
       "slots": "60/256",
@@ -52,18 +52,18 @@
       "ram_budget_gb": 6.0,
       "kv_cache_mode": "rht4",
       "kv_cache_mb": 73.0,
-      "cold_load_s": 1.26,
+      "cold_load_s": 1.59,
       "metal_allocated_gb": 5.54,
       "peak_rss_gb": 6.00,
-      "prefill_tok_s": 4.69,
-      "decode_tok_s": 5.59,
-      "arena_cache_hit_pct": 87.8,
-      "arena_hits": 17707,
-      "arena_misses": 2453,
-      "prefetch_ready_hits": 1465,
-      "prefetch_inflight_hits": 182,
-      "effective_resolve_rate_gbs": 2.29,
-      "held_out_ppl": 1.2734
+      "prefill_tok_s": 4.80,
+      "decode_tok_s": 5.24,
+      "arena_cache_hit_pct": 86.9,
+      "arena_hits": 17529,
+      "arena_misses": 2631,
+      "prefetch_ready_hits": 1649,
+      "prefetch_inflight_hits": 157,
+      "effective_resolve_rate_gbs": 2.31,
+      "held_out_ppl": 1.2703
     }
   }
 }

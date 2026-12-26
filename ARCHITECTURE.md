@@ -1,10 +1,10 @@
 # `semvm` — Production Architecture Specification (Apple Silicon Metal + Pure Rust)
 
-`semvm-native` is a **single `1.7 MB` model-agnostic native binary** written in pure Rust + Objective-C++/MSL (zero Python, zero MLX, zero external crates) designed to break three physical ceilings of local AI on unified-memory Apple Silicon:
+`semvm-native` is a **single `2.0 MB` model-agnostic native binary** written in pure Rust + Objective-C++/MSL (zero Python, zero MLX, zero external crates) designed to break three physical ceilings of local AI on unified-memory Apple Silicon:
 
 1. **Beyond-RAM Execution** (relative to host RAM: e.g., `32.18 GB` `Qwen4-35B-A3B-4bit` on a 24 GB Mac, scaling to 200B–670B+ on 128 GB+ Macs).
-2. **Memory-Bandwidth & Prefill Efficiency** (`simdgroup_half8x8` MMA prefill, algebraic Q4/GGUF decode, causal sink-anchored `Centered-RHT-KV`, `SpectralLMHead`, and `Adaptive-RMS` sparse SwiGLU).
-3. **O(1) Persistent Memory & Verified Semantic Execution** (versioned Sherman-Morrison RLS + in-process Rust `TypedPipeVM`, live SQLite `SqlVM`, and OpenAI `ToolCallVM`).
+2. **Memory-Bandwidth & Prefill Efficiency** (`simdgroup_half8x8` MMA prefill, Hybrid `GatedDeltaNet` `B=32` prefill, algebraic Q4/GGUF decode, Zero-Disk GPU `RHT-Q3` dense & MoE MLPs, causal sink-anchored `Centered-RHT-KV`, `SpectralLMHead`, and `Adaptive-RMS` sparse SwiGLU).
+3. **O(1) Persistent Memory & Verified Semantic Execution** (versioned Sherman-Morrison RLS + in-process Rust `TypedPipeVM`, live SQLite `SqlVM`, and OpenAI `ToolCallVM` with algebraic effects, capability policies, byte-level DFA refinements, and `DefCache`).
 
 ---
 
@@ -52,10 +52,10 @@ Instead of per-model code paths, `ModelSpec::detect()` (for Safetensors) and `Gg
 - **Norms & Residuals (`LayerNormKind`):** Standard `RMSNorm`, Gemma `+1` offset `CenteredRMSNorm`, sandwich `post_attention_layernorm` / `post_feedforward_layernorm`, and multi-stream `HyperConnection` (`hc_count > 1` with `hc_mix_streams` / `hc_inject_streams`, used by Qwen4).
 - **Sequence Mixers (`LayerMixer`):**
   - `Attention`: GQA/MHA with optional `q_norm`/`k_norm`, scaleless QK-norm, `partial_rotary_factor` (`rot_dim <= head_dim`), `NoPE` layers, `sliding_window` per layer, `attn_logit_softcapping`, and sigmoid attention output gates (`q_fused_gate` or `attn_gate_proj`).
-  - `GatedDeltaNet`: Causal `conv1d` + `RMSNormGated` + recurrent delta-rule update (with optional sigmoid gate) backed by fixed-size GPU state buffers.
+  - `GatedDeltaNet`: Causal `conv1d` + fused `gdn_conv1d_silu_norm_qk` + `RMSNormGated` + recurrent delta-rule update (with strictly typed `F32`/`BF16`/`F16` parameter loaders, optional sigmoid gate, `B=32` batched projection prefill, and `< 1 ms` `EngineStateSnapshot` save/restore for multi-turn prefix reuse).
 - **Feed-Forward & MoE (`LayerFfn`):**
-  - Dense SwiGLU / GeGLU (with optional `Adaptive-RMS` dynamic neuron compaction + disk-cached `W_down_T`).
-  - Sparse MoE `SwitchGLU` (resident or NVMe-streamed via `MetalSlabArena`, optional `shared_expert` + `shared_expert_gate`).
+  - Dense SwiGLU / GeGLU (native Q4/GGUF, Zero-Disk GPU `RHT-Q3`/`RHT-Q2` via `UniversalLinear::repack_rht_gpu`, or optional `Adaptive-RMS` dynamic neuron compaction + disk-cached `W_down_T`).
+  - Sparse MoE `SwitchGLU` (resident or NVMe-streamed via `MetalSlabArena`, branch-free `switch_down_weighted_add_tmpl`, fused `shared_expert` + `shared_expert_gate`).
 - **Zero-RAM MMAP/NVMe `PLE` N-Gram Store:**
   - Models with hashed per-layer N-gram embedding tables (e.g., `Qwen4-35B-A3B-4bit`'s `~20.5B` PLE parameters = `~11.5 GB`) read only the active hashed rows per token directly from disk via `pread()`, keeping GPU RAM overhead at **`0 MB`**.
 - **Command-Buffer Lifecycle Safety (`metal.rs`, `metal_bridge.mm`):**
@@ -67,9 +67,9 @@ Instead of per-model code paths, `ModelSpec::detect()` (for Safetensors) and `Gg
 
 ### Zero-Disk Hardware-Relative Planner (`plan_direct_moe_profile`)
 Automatically queries macOS RAM and Metal `recommendedMaxWorkingSetSize` (`17.76 GB` on 24 GB M4, scaling identically to 64 GB / 128 GB / 512 GB Macs) and runs **directly from the original `.safetensors` with `0 bytes` duplicated on disk** (no `.semvm_cache/` required):
-- **`fast` (`RHT-Q2` Zero-Disk GPU):** Streams 1 layer at a time from `.safetensors` through the zero-barrier SIMD-warp Metal kernel `repack_expert_to_rht_affine` straight into **`10.96 GB` Metal** (`2.18 GB` RSS, `27.49 t/s`).
-- **`quality` (`RHT-Q3` Zero-Disk GPU):** Same on-the-fly GPU repack into **`14.71 GB` Metal** (`2.18 GB` RSS, `25.32 t/s`, `PPL 1.2833`).
-- **`exact` / `--ram-budget` (Direct Safetensors Q4 NVMe Streaming):** Streams exact Q4 expert slices straight from original `.safetensors` shards into **`5.54 GB` Metal** (`60/256` slots per layer, `1.26 s` cold load, `5.59 t/s`, `87.8%` hit rate, `PPL 1.2734`). Pre-packed `.slab` files remain supported via explicit `--slab-manifest`.
+- **`fast` (`RHT-Q2` Zero-Disk GPU):** Streams 1 layer at a time from `.safetensors` through the zero-barrier SIMD-warp Metal kernel `repack_expert_to_rht_affine` straight into **`10.96 GB` Metal** (`2.18 GB` RSS, `27.83 t/s`, `10.74 s` cold load, `PPL 1.4205`).
+- **`quality` (`RHT-Q3` Zero-Disk GPU):** Same on-the-fly GPU repack into **`14.71 GB` Metal** (`2.18 GB` RSS, `27.16 t/s`, `30.34 t/s` prefill, `PPL 1.3051`); also works on dense MLPs (`Ornith-1.5-9B`: `4.21 GB` Metal, `22.52 t/s`, `PPL 1.3620`).
+- **`exact` / `--ram-budget` (Direct Safetensors Q4 NVMe Streaming):** Streams exact Q4 expert slices straight from original `.safetensors` shards into **`5.54 GB` Metal** (`60/256` slots per layer, `1.59 s` cold load, `5.24 t/s`, `86.9%` hit rate, `PPL 1.2703`). Pre-packed `.slab` files remain supported via explicit `--slab-manifest`.
 
 ### Single-Command-Buffer `MTLSharedEvent` Direct NVMe Arena
 1. Each MoE layer owns one fixed `StorageModeShared` `MTLBuffer` slot arena (`[capacity, record_stride]`).
@@ -101,7 +101,8 @@ Automatically queries macOS RAM and Metal `recommendedMaxWorkingSetSize` (`17.76
 - **Layer 3 (`crates/semvm-core`):**
   - Frozen CSR `TokenTrie` + two-tier `MaskEngine` with length-bounded soundness checks (`mask ⊆ acceptable_tokens` across all open classes).
   - `TypedPipeVM` (Floyd-Warshall type reachability + Nominal Unit Types), `SqlVM` (live SQLite schema introspection, strict alias scoping & SQL clause ordering), and `ToolCallVM` (RFC 8259 JSON + escaped identifiers/enums + strict positive-allowlist JSON-Schema compiler + final post-validation).
+  - `effects.rs`: Algebraic `EffectSet` bitmask + `CapabilityPolicy` (`--capabilities` / `X-SemVM-Capabilities` zero-cost compile-time pruning of forbidden tools), byte-level DFA `ParamRefinement` (`NoPathTraversal` incl. `\u002e\u002e` decode, `RequiredPrefix` zero-draft bursting, `MaxLen`, sound `i128` `IntRange`), `ToolInvariant` friction triggers, and content-addressed `DefCache`.
   - `SearchController` ($R_t$ semantic-friction backtracking, EGTS, `SemVM-Burst`, and `O(1)` `kv_rewind`).
 - **Sampling & Serving (`sampler.rs`, `server.rs`, `jinja.rs`):**
   - Unified deterministic sampling order (`repeat_penalty` bitset → `top_k` → `softmax` → `min_p` + renormalize → `top_p` + renormalize) identical across dense (`K=0`, `K=V`) and sparse paths.
-  - OpenAI `/v1/chat/completions` + Ollama `/api/chat` server with `StreamEmitter` (multibyte UTF-8 & split stop-sequence buffering), multi-turn Prefix KV-Cache reuse (invalidated safely on SSE header/decode errors), strict `tool_choice` validation, and zero-dependency Jinja2 AST engine.
+  - OpenAI `/v1/chat/completions` (incl. XML+JSON tool-call parsing for coding agents like Pi/OpenCode, chunked HTTP, early SSE headers with `: prefill` keepalive & disconnect abort) + Ollama `/api/chat` server with `StreamEmitter`, multi-turn Prefix KV-Cache & `EngineStateSnapshot` recurrent prefix reuse, strict `tool_choice` validation, and zero-dependency full-spec Jinja2 AST engine.
