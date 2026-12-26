@@ -36,6 +36,7 @@ pub struct SlabManifest {
     pub record_bytes: usize,
     pub record_stride: usize,
     pub is_bf16: bool,
+    pub has_gate: bool,
     pub slab_filename: String,
     pub gate_w_off: u32,
     pub gate_s_off: u32,
@@ -116,6 +117,7 @@ impl SlabManifest {
             record_bytes,
             record_stride,
             is_bf16,
+            has_gate: true,
             slab_filename,
             gate_w_off,
             gate_s_off,
@@ -129,7 +131,8 @@ impl SlabManifest {
         })
     }
 
-    /// Build an in-memory manifest with exact 9-slice offsets for zero-disk-duplication execution!
+    /// Build an in-memory manifest with exact 9-slice (SwiGLU/GeGLU) or 6-slice (2-proj ReLU^2) offsets!
+    #[allow(dead_code)]
     pub fn synthetic(
         mode: &str,
         num_layers: usize,
@@ -140,20 +143,63 @@ impl SlabManifest {
         rht_block_size: usize,
         is_bf16: bool,
     ) -> Self {
+        Self::synthetic_with_gate(
+            mode,
+            num_layers,
+            num_experts,
+            hidden_size,
+            moe_intermediate_size,
+            bits,
+            rht_block_size,
+            is_bf16,
+            true,
+        )
+    }
+
+    pub fn synthetic_with_gate(
+        mode: &str,
+        num_layers: usize,
+        num_experts: usize,
+        hidden_size: usize,
+        moe_intermediate_size: usize,
+        bits: u32,
+        rht_block_size: usize,
+        is_bf16: bool,
+        has_gate: bool,
+    ) -> Self {
         let gw_len = moe_intermediate_size * (hidden_size / 64) * (bits as usize * 8);
         let gs_len = moe_intermediate_size * (hidden_size / 64) * 2;
         let dw_len = hidden_size * (moe_intermediate_size / 64) * (bits as usize * 8);
         let ds_len = hidden_size * (moe_intermediate_size / 64) * 2;
-        let gate_w_off = 0u32;
-        let gate_s_off = gw_len as u32;
-        let gate_b_off = (gw_len + gs_len) as u32;
-        let up_w_off = (gw_len + 2 * gs_len) as u32;
-        let up_s_off = (2 * gw_len + 2 * gs_len) as u32;
-        let up_b_off = (2 * gw_len + 3 * gs_len) as u32;
-        let down_w_off = (2 * gw_len + 4 * gs_len) as u32;
-        let down_s_off = (2 * gw_len + 4 * gs_len + dw_len) as u32;
-        let down_b_off = (2 * gw_len + 4 * gs_len + dw_len + ds_len) as u32;
-        let record_bytes = 2 * gw_len + 4 * gs_len + dw_len + 2 * ds_len;
+        let (gate_w_off, gate_s_off, gate_b_off, up_w_off, up_s_off, up_b_off, down_w_off, down_s_off, down_b_off, record_bytes) =
+            if has_gate {
+                (
+                    0u32,
+                    gw_len as u32,
+                    (gw_len + gs_len) as u32,
+                    (gw_len + 2 * gs_len) as u32,
+                    (2 * gw_len + 2 * gs_len) as u32,
+                    (2 * gw_len + 3 * gs_len) as u32,
+                    (2 * gw_len + 4 * gs_len) as u32,
+                    (2 * gw_len + 4 * gs_len + dw_len) as u32,
+                    (2 * gw_len + 4 * gs_len + dw_len + ds_len) as u32,
+                    2 * gw_len + 4 * gs_len + dw_len + 2 * ds_len,
+                )
+            } else {
+                // 2-projection MoE (up/fc1 + down/fc2): 33% smaller expert records!
+                (
+                    0u32,
+                    0u32,
+                    0u32,
+                    0u32,
+                    gw_len as u32,
+                    (gw_len + gs_len) as u32,
+                    (gw_len + 2 * gs_len) as u32,
+                    (gw_len + 2 * gs_len + dw_len) as u32,
+                    (gw_len + 2 * gs_len + dw_len + ds_len) as u32,
+                    gw_len + 2 * gs_len + dw_len + 2 * ds_len,
+                )
+            };
         Self {
             mode: mode.to_string(),
             num_layers,
@@ -165,6 +211,7 @@ impl SlabManifest {
             record_bytes,
             record_stride: record_bytes,
             is_bf16,
+            has_gate,
             slab_filename: String::new(),
             gate_w_off,
             gate_s_off,
@@ -229,13 +276,79 @@ enum DirectProjSource {
 
 #[derive(Debug, Clone)]
 struct DirectExpertMap {
-    /// `layers[l]` = `[gate_proj, up_proj, down_proj]`
-    layers: Vec<[DirectProjSource; 3]>,
+    /// `layers[l]` = `Some([Option<gate_proj>, Some(up_proj/fc1), Some(down_proj/fc2)])`, or `None` for non-MoE layers!
+    layers: Vec<Option<[Option<DirectProjSource>; 3]>>,
     pub source_is_bf16: bool,
     pub all_q4_g64: bool,
+    pub has_gate: bool,
 }
 
 impl DirectExpertMap {
+    fn load_stacked_proj(
+        store: &SafetensorsStore,
+        prefix: &str,
+        num_experts: usize,
+        rows: usize,
+        cols: usize,
+        source_is_bf16: &mut bool,
+        all_q4_g64: &mut bool,
+    ) -> Result<DirectProjSource, String> {
+        let wk = store
+            .resolve_name(&format!("{}.weight", prefix))
+            .ok_or_else(|| format!("missing stacked MoE {}.weight", prefix))?;
+        let (wfd, woff, wlen, wm) = store.tensor_location(&wk)?;
+        let per_e_w = wlen / num_experts;
+        if let (Some(sk), Some(bk)) = (
+            store.resolve_name(&format!("{}.scales", prefix)),
+            store.resolve_name(&format!("{}.biases", prefix)),
+        ) {
+            let (sfd, soff, slen, sm) = store.tensor_location(&sk)?;
+            let (bfd, boff, blen, _bm) = store.tensor_location(&bk)?;
+            let n_groups = *sm.shape.last().unwrap_or(&1);
+            let gs = cols / n_groups.max(1);
+            let in_bits = ((*wm.shape.last().unwrap_or(&0) * 32) / cols.max(1)) as u32;
+            if sm.dtype == DType::BF16 {
+                *source_is_bf16 = true;
+            }
+            if in_bits != 4 || gs != 64 {
+                *all_q4_g64 = false;
+            }
+            Ok(DirectProjSource::Stacked {
+                w: DirectSliceLoc { fd: wfd, file_off: woff, nbytes: wlen },
+                s: Some(DirectSliceLoc { fd: sfd, file_off: soff, nbytes: slen }),
+                b: Some(DirectSliceLoc { fd: bfd, file_off: boff, nbytes: blen }),
+                per_e_w,
+                per_e_s: slen / num_experts,
+                per_e_b: blen / num_experts,
+                w_dtype: wm.dtype,
+                sb_dtype: sm.dtype,
+                in_bits,
+                group_size: gs,
+                rows,
+                cols,
+            })
+        } else {
+            *all_q4_g64 = false;
+            if wm.dtype == DType::BF16 {
+                *source_is_bf16 = true;
+            }
+            Ok(DirectProjSource::Stacked {
+                w: DirectSliceLoc { fd: wfd, file_off: woff, nbytes: wlen },
+                s: None,
+                b: None,
+                per_e_w,
+                per_e_s: 0,
+                per_e_b: 0,
+                w_dtype: wm.dtype,
+                sb_dtype: wm.dtype,
+                in_bits: if wm.dtype == DType::F32 { 32 } else { 16 },
+                group_size: 64,
+                rows,
+                cols,
+            })
+        }
+    }
+
     fn detect(
         store: &SafetensorsStore,
         num_layers: usize,
@@ -246,158 +359,185 @@ impl DirectExpertMap {
         let mut layers = Vec::with_capacity(num_layers);
         let mut source_is_bf16 = false;
         let mut all_q4_g64 = true;
+        let mut has_gate = false;
+        let mut moe_layer_count = 0usize;
 
         for l in 0..num_layers {
-            let switch_prefix = format!("model.layers.{}.mlp.switch_mlp", l);
-            let has_switch = store
-                .resolve_name(&format!("{}.gate_proj.weight", switch_prefix))
-                .is_some();
+            let sw_mlp = format!("model.layers.{}.mlp.switch_mlp", l);
+            let sw_mix = format!("backbone.layers.{}.mixer.switch_mlp", l);
 
-            let mut projs: Vec<DirectProjSource> = Vec::with_capacity(3);
-            for (proj, rows, cols, alt) in [
+            // Case 1: Stacked 3-projection SwiGLU/GeGLU (`switch_mlp.{gate_proj, up_proj, down_proj}`)
+            let sw3_prefix = [&sw_mlp, &sw_mix]
+                .into_iter()
+                .find(|p| store.resolve_name(&format!("{}.gate_proj.weight", p)).is_some());
+            if let Some(sp) = sw3_prefix {
+                has_gate = true;
+                moe_layer_count += 1;
+                let p0 = Self::load_stacked_proj(store, &format!("{}.gate_proj", sp), num_experts, moe_inter, hidden_size, &mut source_is_bf16, &mut all_q4_g64)?;
+                let p1 = Self::load_stacked_proj(store, &format!("{}.up_proj", sp), num_experts, moe_inter, hidden_size, &mut source_is_bf16, &mut all_q4_g64)?;
+                let p2 = Self::load_stacked_proj(store, &format!("{}.down_proj", sp), num_experts, hidden_size, moe_inter, &mut source_is_bf16, &mut all_q4_g64)?;
+                layers.push(Some([Some(p0), Some(p1), Some(p2)]));
+                continue;
+            }
+
+            // Case 2: Stacked 2-projection ReLU^2 (`switch_mlp.{fc1, fc2}` or `{up_proj, down_proj}`)
+            let sw2_fc = [&sw_mix, &sw_mlp]
+                .into_iter()
+                .find(|p| store.resolve_name(&format!("{}.fc1.weight", p)).is_some());
+            if let Some(sp) = sw2_fc {
+                moe_layer_count += 1;
+                let p1 = Self::load_stacked_proj(store, &format!("{}.fc1", sp), num_experts, moe_inter, hidden_size, &mut source_is_bf16, &mut all_q4_g64)?;
+                let p2 = Self::load_stacked_proj(store, &format!("{}.fc2", sp), num_experts, hidden_size, moe_inter, &mut source_is_bf16, &mut all_q4_g64)?;
+                layers.push(Some([None, Some(p1), Some(p2)]));
+                continue;
+            }
+            let sw2_ud = [&sw_mix, &sw_mlp]
+                .into_iter()
+                .find(|p| store.resolve_name(&format!("{}.up_proj.weight", p)).is_some());
+            if let Some(sp) = sw2_ud {
+                moe_layer_count += 1;
+                let p1 = Self::load_stacked_proj(store, &format!("{}.up_proj", sp), num_experts, moe_inter, hidden_size, &mut source_is_bf16, &mut all_q4_g64)?;
+                let p2 = Self::load_stacked_proj(store, &format!("{}.down_proj", sp), num_experts, hidden_size, moe_inter, &mut source_is_bf16, &mut all_q4_g64)?;
+                layers.push(Some([None, Some(p1), Some(p2)]));
+                continue;
+            }
+
+            // Case 3: Per-expert tensors (`experts.0.{gate_proj|w1, up_proj|w3, down_proj|w2}`)
+            let has_per_expert_up = [
+                format!("model.layers.{}.mlp.experts.0.up_proj.weight", l),
+                format!("model.layers.{}.mlp.experts.0.w3.weight", l),
+                format!("model.layers.{}.block_sparse_moe.experts.0.up_proj.weight", l),
+                format!("model.layers.{}.block_sparse_moe.experts.0.w3.weight", l),
+                format!("backbone.layers.{}.mixer.experts.0.up_proj.weight", l),
+            ]
+            .iter()
+            .any(|k| store.resolve_name(k).is_some());
+
+            if !has_per_expert_up {
+                // Non-MoE layer in a hybrid model (e.g., Mamba-2, Attention, or Dense MLP layer)
+                layers.push(None);
+                continue;
+            }
+
+            let layer_has_gate = [
+                format!("model.layers.{}.mlp.experts.0.gate_proj.weight", l),
+                format!("model.layers.{}.mlp.experts.0.w1.weight", l),
+                format!("model.layers.{}.block_sparse_moe.experts.0.gate_proj.weight", l),
+                format!("model.layers.{}.block_sparse_moe.experts.0.w1.weight", l),
+                format!("backbone.layers.{}.mixer.experts.0.gate_proj.weight", l),
+            ]
+            .iter()
+            .any(|k| store.resolve_name(k).is_some());
+            if layer_has_gate {
+                has_gate = true;
+            }
+            moe_layer_count += 1;
+
+            let mut projs: [Option<DirectProjSource>; 3] = [None, None, None];
+            for (pi, (proj, rows, cols, alt)) in [
                 ("gate_proj", moe_inter, hidden_size, "w1"),
                 ("up_proj", moe_inter, hidden_size, "w3"),
                 ("down_proj", hidden_size, moe_inter, "w2"),
-            ] {
-                if has_switch {
-                    let wk = store
-                        .resolve_name(&format!("{}.{}.weight", switch_prefix, proj))
-                        .ok_or_else(|| format!("missing switch_mlp {}.{}.weight", switch_prefix, proj))?;
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if pi == 0 && !layer_has_gate {
+                    continue;
+                }
+                let mut experts = Vec::with_capacity(num_experts);
+                let mut w_dtype = DType::F16;
+                let mut sb_dtype = DType::F16;
+                let mut in_bits = 16u32;
+                let mut group_size = 64usize;
+                for e in 0..num_experts {
+                    let cand_prefixes = [
+                        format!("model.layers.{}.mlp.experts.{}.{}", l, e, proj),
+                        format!("model.layers.{}.mlp.experts.{}.{}", l, e, alt),
+                        format!("model.layers.{}.block_sparse_moe.experts.{}.{}", l, e, proj),
+                        format!("model.layers.{}.block_sparse_moe.experts.{}.{}", l, e, alt),
+                        format!("backbone.layers.{}.mixer.experts.{}.{}", l, e, proj),
+                    ];
+                    let base = cand_prefixes
+                        .iter()
+                        .find(|p| store.resolve_name(&format!("{}.weight", p)).is_some())
+                        .ok_or_else(|| {
+                            format!("Cannot locate expert weights for layer {} expert {} ({})", l, e, proj)
+                        })?;
+                    let wk = store.resolve_name(&format!("{}.weight", base)).unwrap();
                     let (wfd, woff, wlen, wm) = store.tensor_location(&wk)?;
-                    let per_e_w = wlen / num_experts;
+                    w_dtype = wm.dtype;
                     if let (Some(sk), Some(bk)) = (
-                        store.resolve_name(&format!("{}.{}.scales", switch_prefix, proj)),
-                        store.resolve_name(&format!("{}.{}.biases", switch_prefix, proj)),
+                        store.resolve_name(&format!("{}.scales", base)),
+                        store.resolve_name(&format!("{}.biases", base)),
                     ) {
                         let (sfd, soff, slen, sm) = store.tensor_location(&sk)?;
                         let (bfd, boff, blen, _bm) = store.tensor_location(&bk)?;
+                        sb_dtype = sm.dtype;
                         let n_groups = *sm.shape.last().unwrap_or(&1);
-                        let gs = cols / n_groups.max(1);
-                        let in_bits = ((*wm.shape.last().unwrap_or(&0) * 32) / cols.max(1)) as u32;
+                        group_size = cols / n_groups.max(1);
+                        in_bits = ((*wm.shape.last().unwrap_or(&0) * 32) / cols.max(1)) as u32;
                         if sm.dtype == DType::BF16 {
                             source_is_bf16 = true;
                         }
-                        if in_bits != 4 || gs != 64 {
+                        if in_bits != 4 || group_size != 64 {
                             all_q4_g64 = false;
                         }
-                        projs.push(DirectProjSource::Stacked {
-                            w: DirectSliceLoc { fd: wfd, file_off: woff, nbytes: wlen },
-                            s: Some(DirectSliceLoc { fd: sfd, file_off: soff, nbytes: slen }),
-                            b: Some(DirectSliceLoc { fd: bfd, file_off: boff, nbytes: blen }),
-                            per_e_w,
-                            per_e_s: slen / num_experts,
-                            per_e_b: blen / num_experts,
-                            w_dtype: wm.dtype,
-                            sb_dtype: sm.dtype,
-                            in_bits,
-                            group_size: gs,
-                            rows,
-                            cols,
-                        });
+                        experts.push((
+                            DirectSliceLoc { fd: wfd, file_off: woff, nbytes: wlen },
+                            Some(DirectSliceLoc { fd: sfd, file_off: soff, nbytes: slen }),
+                            Some(DirectSliceLoc { fd: bfd, file_off: boff, nbytes: blen }),
+                        ));
                     } else {
                         all_q4_g64 = false;
+                        sb_dtype = wm.dtype;
+                        in_bits = if wm.dtype == DType::F32 { 32 } else { 16 };
                         if wm.dtype == DType::BF16 {
                             source_is_bf16 = true;
                         }
-                        projs.push(DirectProjSource::Stacked {
-                            w: DirectSliceLoc { fd: wfd, file_off: woff, nbytes: wlen },
-                            s: None,
-                            b: None,
-                            per_e_w,
-                            per_e_s: 0,
-                            per_e_b: 0,
-                            w_dtype: wm.dtype,
-                            sb_dtype: wm.dtype,
-                            in_bits: if wm.dtype == DType::F32 { 32 } else { 16 },
-                            group_size: 64,
-                            rows,
-                            cols,
-                        });
+                        experts.push((
+                            DirectSliceLoc { fd: wfd, file_off: woff, nbytes: wlen },
+                            None,
+                            None,
+                        ));
                     }
-                } else {
-                    let mut experts = Vec::with_capacity(num_experts);
-                    let mut w_dtype = DType::F16;
-                    let mut sb_dtype = DType::F16;
-                    let mut in_bits = 16u32;
-                    let mut group_size = 64usize;
-                    for e in 0..num_experts {
-                        let cand_prefixes = [
-                            format!("model.layers.{}.mlp.experts.{}.{}", l, e, proj),
-                            format!("model.layers.{}.mlp.experts.{}.{}", l, e, alt),
-                            format!("model.layers.{}.block_sparse_moe.experts.{}.{}", l, e, proj),
-                            format!("model.layers.{}.block_sparse_moe.experts.{}.{}", l, e, alt),
-                        ];
-                        let base = cand_prefixes
-                            .iter()
-                            .find(|p| store.resolve_name(&format!("{}.weight", p)).is_some())
-                            .ok_or_else(|| {
-                                format!("Cannot locate expert weights for layer {} expert {} ({})", l, e, proj)
-                            })?;
-                        let wk = store.resolve_name(&format!("{}.weight", base)).unwrap();
-                        let (wfd, woff, wlen, wm) = store.tensor_location(&wk)?;
-                        w_dtype = wm.dtype;
-                        if let (Some(sk), Some(bk)) = (
-                            store.resolve_name(&format!("{}.scales", base)),
-                            store.resolve_name(&format!("{}.biases", base)),
-                        ) {
-                            let (sfd, soff, slen, sm) = store.tensor_location(&sk)?;
-                            let (bfd, boff, blen, _bm) = store.tensor_location(&bk)?;
-                            sb_dtype = sm.dtype;
-                            let n_groups = *sm.shape.last().unwrap_or(&1);
-                            group_size = cols / n_groups.max(1);
-                            in_bits = ((*wm.shape.last().unwrap_or(&0) * 32) / cols.max(1)) as u32;
-                            if sm.dtype == DType::BF16 {
-                                source_is_bf16 = true;
-                            }
-                            if in_bits != 4 || group_size != 64 {
-                                all_q4_g64 = false;
-                            }
-                            experts.push((
-                                DirectSliceLoc { fd: wfd, file_off: woff, nbytes: wlen },
-                                Some(DirectSliceLoc { fd: sfd, file_off: soff, nbytes: slen }),
-                                Some(DirectSliceLoc { fd: bfd, file_off: boff, nbytes: blen }),
-                            ));
-                        } else {
-                            all_q4_g64 = false;
-                            sb_dtype = wm.dtype;
-                            in_bits = if wm.dtype == DType::F32 { 32 } else { 16 };
-                            if wm.dtype == DType::BF16 {
-                                source_is_bf16 = true;
-                            }
-                            experts.push((
-                                DirectSliceLoc { fd: wfd, file_off: woff, nbytes: wlen },
-                                None,
-                                None,
-                            ));
-                        }
-                    }
-                    projs.push(DirectProjSource::PerExpert {
-                        experts,
-                        w_dtype,
-                        sb_dtype,
-                        in_bits,
-                        group_size,
-                        rows,
-                        cols,
-                    });
                 }
+                projs[pi] = Some(DirectProjSource::PerExpert {
+                    experts,
+                    w_dtype,
+                    sb_dtype,
+                    in_bits,
+                    group_size,
+                    rows,
+                    cols,
+                });
             }
-            let [p0, p1, p2]: [DirectProjSource; 3] = projs.try_into().unwrap();
-            layers.push([p0, p1, p2]);
+            layers.push(Some(projs));
+        }
+
+        if moe_layer_count == 0 {
+            return Err("No MoE expert layers detected in safetensors checkpoint".into());
         }
 
         Ok(Self {
             layers,
             source_is_bf16,
             all_q4_g64,
+            has_gate,
         })
     }
 
-    /// Zero-copy `pread()` of 1 Q4 g=64 expert's 9 slices straight into an `MTLBuffer` slot!
+    /// Zero-copy `pread()` of 1 Q4 g=64 expert's 9 (or 6 for 2-proj) slices straight into an `MTLBuffer` slot!
     fn read_q4_expert(&self, layer: usize, eid: u32, dst: *mut u8, dst_offs: &[u32; 9]) -> Result<(), String> {
+        let Some(ref layer_projs) = self.layers[layer] else {
+            return Ok(());
+        };
         let e = eid as usize;
         for p in 0..3 {
-            let (w_loc, s_loc, b_loc) = match &self.layers[layer][p] {
+            let Some(ref proj) = layer_projs[p] else {
+                continue;
+            };
+            let (w_loc, s_loc, b_loc) = match proj {
                 DirectProjSource::Stacked { w, s, b, per_e_w, per_e_s, per_e_b, .. } => {
                     let s = s.ok_or("direct Q4 streaming requires quantized scales")?;
                     let b = b.ok_or("direct Q4 streaming requires quantized biases")?;
@@ -952,7 +1092,7 @@ impl MetalSlabArena {
         if !map.all_q4_g64 {
             return Err("direct safetensors NVMe streaming requires Q4 g=64 source experts; use fast/quality on-the-fly GPU repack or compile a .slab".into());
         }
-        let manifest = SlabManifest::synthetic(
+        let manifest = SlabManifest::synthetic_with_gate(
             "q4_direct",
             num_layers,
             num_experts,
@@ -961,6 +1101,7 @@ impl MetalSlabArena {
             4,
             0,
             map.source_is_bf16,
+            map.has_gate,
         );
         let cap = cap_slots.clamp(16.min(num_experts), num_experts);
         let layer_bytes = cap
@@ -968,11 +1109,18 @@ impl MetalSlabArena {
             .ok_or("direct arena layer buffer overflow")?;
         let mut layer_bufs = Vec::with_capacity(num_layers);
         let mut lrus = Vec::with_capacity(num_layers);
-        for _ in 0..num_layers {
-            let buf = ctx.alloc_uninit(layer_bytes)?;
-            let ptr = buf.as_mut_ptr_shared() as usize;
-            lrus.push(LayerLru::new(num_experts, cap, ptr));
-            layer_bufs.push(buf);
+        for l in 0..num_layers {
+            if map.layers[l].is_some() {
+                let buf = ctx.alloc_uninit(layer_bytes)?;
+                let ptr = buf.as_mut_ptr_shared() as usize;
+                lrus.push(LayerLru::new(num_experts, cap, ptr));
+                layer_bufs.push(buf);
+            } else {
+                let buf = ctx.alloc(16)?;
+                let ptr = buf.as_mut_ptr_shared() as usize;
+                lrus.push(LayerLru::new(num_experts, 0, ptr));
+                layer_bufs.push(buf);
+            }
         }
 
         if cap >= num_experts {
@@ -992,6 +1140,9 @@ impl MetalSlabArena {
                         let l = next_layer.fetch_add(1, Ordering::Relaxed) as usize;
                         if l >= num_layers {
                             break;
+                        }
+                        if map.layers[l].is_none() {
+                            continue;
                         }
                         let base_ptr = ptrs[l] as *mut u8;
                         for e in 0..num_experts {
@@ -1068,8 +1219,8 @@ impl MetalSlabArena {
         };
 
         let map = DirectExpertMap::detect(store, num_layers, num_experts, hidden_size, moe_inter)?;
-        // GPU repack always outputs F16 scales/biases matching `switch_gate_up_silu_q2_f16` / `q3_f16` / `q4_f16`!
-        let manifest = SlabManifest::synthetic(
+        // GPU repack always outputs F16 scales/biases matching `switch_*_q2_f16` / `q3_f16` / `q4_f16`!
+        let manifest = SlabManifest::synthetic_with_gate(
             mode,
             num_layers,
             num_experts,
@@ -1078,6 +1229,7 @@ impl MetalSlabArena {
             bits,
             rht_blk,
             false,
+            map.has_gate,
         );
         let dst_offs = manifest.dst_offs();
 
@@ -1086,19 +1238,28 @@ impl MetalSlabArena {
             .ok_or("resident arena layer buffer overflow")?;
         let mut layer_bufs = Vec::with_capacity(num_layers);
         let mut lrus = Vec::with_capacity(num_layers);
-        for _ in 0..num_layers {
-            let buf = ctx.alloc_uninit(layer_bytes)?;
-            let ptr = buf.as_mut_ptr_shared() as usize;
-            lrus.push(LayerLru::new(num_experts, num_experts, ptr));
-            layer_bufs.push(buf);
+        for l in 0..num_layers {
+            if map.layers[l].is_some() {
+                let buf = ctx.alloc_uninit(layer_bytes)?;
+                let ptr = buf.as_mut_ptr_shared() as usize;
+                lrus.push(LayerLru::new(num_experts, num_experts, ptr));
+                layer_bufs.push(buf);
+            } else {
+                let buf = ctx.alloc(16)?;
+                let ptr = buf.as_mut_ptr_shared() as usize;
+                lrus.push(LayerLru::new(num_experts, 0, ptr));
+                layer_bufs.push(buf);
+            }
         }
 
         // Size one reusable scratch buffer triple for the largest projection of 1 layer
         let mut max_w_bytes = 64usize;
         let mut max_sb_bytes = 64usize;
         for l in 0..num_layers {
+            let Some(ref lprojs) = map.layers[l] else { continue; };
             for p in 0..3 {
-                match &map.layers[l][p] {
+                let Some(ref proj) = lprojs[p] else { continue; };
+                match proj {
                     DirectProjSource::Stacked { w, s, .. } => {
                         max_w_bytes = max_w_bytes.max(w.nbytes);
                         if let Some(sl) = s {
@@ -1120,8 +1281,9 @@ impl MetalSlabArena {
         let repack_pipe = ctx.pipeline("repack_expert_to_rht_affine")?;
 
         for l in 0..num_layers {
+            let Some(ref lprojs) = map.layers[l] else { continue; };
             for p in 0..3 {
-                let proj = &map.layers[l][p];
+                let Some(ref proj) = lprojs[p] else { continue; };
                 let (in_bits, group_size, w_dtype, sb_dtype, rows, cols) = match proj {
                     DirectProjSource::Stacked { in_bits, group_size, w_dtype, sb_dtype, rows, cols, .. } => {
                         (*in_bits, *group_size, *w_dtype, *sb_dtype, *rows, *cols)
@@ -1699,6 +1861,21 @@ pub enum DirectMoePlan {
     DirectStreamQ4 { cap_slots: usize, label: String },
 }
 
+/// Inspect a safetensors checkpoint directory to return `(num_moe_layers, has_gate)`.
+pub fn detect_moe_layout(
+    model_dir: &Path,
+    num_layers: usize,
+    num_experts: usize,
+    hidden_size: usize,
+    moe_inter: usize,
+) -> Option<(usize, bool)> {
+    let store = SafetensorsStore::open_dir(model_dir).ok()?;
+    let map = DirectExpertMap::detect(&store, num_layers, num_experts, hidden_size, moe_inter).ok()?;
+    let n_moe = map.layers.iter().filter(|l| l.is_some()).count();
+    Some((n_moe, map.has_gate))
+}
+
+#[allow(dead_code)]
 pub fn plan_direct_moe_profile(
     num_layers: usize,
     num_experts: usize,
@@ -1708,23 +1885,66 @@ pub fn plan_direct_moe_profile(
     profile: &str,
     ram_budget_gb: Option<f64>,
 ) -> DirectMoePlan {
+    plan_direct_moe_profile_ext(
+        num_layers,
+        num_experts,
+        hidden_size,
+        moe_inter,
+        true,
+        working_set_bytes,
+        profile,
+        ram_budget_gb,
+    )
+}
+
+pub fn plan_direct_moe_profile_ext(
+    num_moe_layers: usize,
+    num_experts: usize,
+    hidden_size: usize,
+    moe_inter: usize,
+    has_gate: bool,
+    working_set_bytes: u64,
+    profile: &str,
+    ram_budget_gb: Option<f64>,
+) -> DirectMoePlan {
     let ws_gb = working_set_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let budget_gb = ram_budget_gb.unwrap_or(ws_gb * 0.85);
-    let base_overhead_gb = 2.0;
+    let base_overhead_gb = 2.4;
     let expert_budget_bytes =
         ((budget_gb - base_overhead_gb).max(1.5) * 1024.0 * 1024.0 * 1024.0) as usize;
 
     let total_bytes = |bits: u32| -> usize {
-        let m = SlabManifest::synthetic("m", num_layers, num_experts, hidden_size, moe_inter, bits, 0, false);
-        num_layers * num_experts * m.record_bytes
+        let m = SlabManifest::synthetic_with_gate(
+            "m",
+            num_moe_layers,
+            num_experts,
+            hidden_size,
+            moe_inter,
+            bits,
+            0,
+            false,
+            has_gate,
+        );
+        num_moe_layers * num_experts * m.record_bytes
     };
-    let rec_q4 = SlabManifest::synthetic("q4", num_layers, num_experts, hidden_size, moe_inter, 4, 0, false).record_bytes;
+    let rec_q4 = SlabManifest::synthetic_with_gate(
+        "q4",
+        num_moe_layers,
+        num_experts,
+        hidden_size,
+        moe_inter,
+        4,
+        0,
+        false,
+        has_gate,
+    )
+    .record_bytes;
 
     let stream_slots = |forced: Option<usize>| -> usize {
         if let Some(f) = forced {
             f.min(num_experts)
         } else {
-            let per_layer = expert_budget_bytes / num_layers.max(1);
+            let per_layer = expert_budget_bytes / num_moe_layers.max(1);
             (per_layer / rec_q4.max(1)).clamp(16.min(num_experts), num_experts)
         }
     };

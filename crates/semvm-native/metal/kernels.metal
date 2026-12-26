@@ -6935,3 +6935,334 @@ kernel void qmm_simd_q4_bm8(
         }
     }
 }
+
+// ============================================================================
+// 27. Model-Agnostic Mamba-2 SSM + ReLU^2 2-Projection MoE Kernels
+//     Supports Nemotron-H, Jamba, Granite-4-H, Zamba, and any hybrid Mamba-2 + MoE model!
+// ============================================================================
+
+struct Mamba2ConvArgs {
+    uint d_inner;     // byte/float offset to xBC inside `projected`
+    uint conv_dim;    // d_inner + 2 * n_groups * ssm_state_size
+    uint is_bf16_w;
+    uint has_bias;
+    uint is_bf16_b;
+    uint _p0;
+    uint _p1;
+    uint _p2;
+};
+
+// 4-tap causal depthwise Conv1d + optional bias + SiLU on `projected[d_inner .. d_inner + conv_dim]`
+// Grid: (ceil(conv_dim / 256), 1, 1), TG: (256, 1, 1)
+kernel void mamba2_conv1d_silu(
+    const device float*  projected  [[buffer(0)]],
+    device float*        conv_state [[buffer(1)]], // [3, conv_dim]
+    const device ushort* conv_w     [[buffer(2)]], // [conv_dim, 4]
+    const device ushort* conv_b     [[buffer(3)]], // [conv_dim] (dummy if !has_bias)
+    device float*        xbc_out    [[buffer(4)]], // [conv_dim]
+    constant Mamba2ConvArgs& a      [[buffer(5)]],
+    uint c                          [[thread_position_in_grid]]
+) {
+    uint D = a.conv_dim;
+    if (c >= D) return;
+    float s0 = conv_state[0u * D + c];
+    float s1 = conv_state[1u * D + c];
+    float s2 = conv_state[2u * D + c];
+    float s3 = projected[a.d_inner + c];
+
+    conv_state[0u * D + c] = s1;
+    conv_state[1u * D + c] = s2;
+    conv_state[2u * D + c] = s3;
+
+    uint wb = c * 4u;
+    float w0 = load_sb(conv_w, wb + 0u, a.is_bf16_w);
+    float w1 = load_sb(conv_w, wb + 1u, a.is_bf16_w);
+    float w2 = load_sb(conv_w, wb + 2u, a.is_bf16_w);
+    float w3 = load_sb(conv_w, wb + 3u, a.is_bf16_w);
+    float raw = fma(s0, w0, fma(s1, w1, fma(s2, w2, s3 * w3)));
+    if (a.has_bias != 0u) {
+        raw += load_sb(conv_b, c, a.is_bf16_b);
+    }
+    xbc_out[c] = raw / (1.0f + exp(-raw));
+}
+
+struct Mamba2SsmArgs {
+    uint num_heads;
+    uint head_dim;
+    uint state_size;  // <= 128 (32 lanes x float4)
+    uint n_groups;
+    uint d_inner;     // num_heads * head_dim
+    uint dt_offset;   // offset of dt[num_heads] inside `projected` (= d_inner + conv_dim)
+    float dt_min;     // time_step_limit[0] (0.0 normally)
+    float dt_max;     // time_step_limit[1] (1e30 normally)
+};
+
+// High-occupancy Mamba-2 selective state-space recurrence (4 rows per TG = 1 row/SG = 1,024 TGs for 4096 rows!)
+// Grid: (ceil(num_heads * head_dim / 4), 1, 1), TG: (128, 1, 1)
+kernel void mamba2_ssm_step(
+    const device float* projected [[buffer(0)]], // [proj_dim], dt at `dt_offset`
+    const device float* xbc_act   [[buffer(1)]], // [d_inner + 2 * n_groups * state_size]
+    const device float* a_log     [[buffer(2)]], // [num_heads] F32
+    const device float* dt_bias   [[buffer(3)]], // [num_heads] F32
+    const device float* d_skip    [[buffer(4)]], // [num_heads] F32
+    device float*       ssm_state [[buffer(5)]], // [num_heads, head_dim, state_size] F32
+    device float*       out_y     [[buffer(6)]], // [num_heads * head_dim] F32
+    constant Mamba2SsmArgs& a     [[buffer(7)]],
+    uint tg_pos                   [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_position_in_threadgroup]]
+) {
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint idx   = (tg_pos << 2) + sg_id;
+    uint total_rows = a.num_heads * a.head_dim;
+    if (idx >= total_rows) return;
+
+    uint h = idx / a.head_dim;
+    uint d = idx - h * a.head_dim;
+    uint g = h / (a.num_heads / a.n_groups);
+
+    float dt_raw = projected[a.dt_offset + h] + dt_bias[h];
+    float dt = (dt_raw > 20.0f) ? dt_raw : log(1.0f + exp(dt_raw));
+    dt = clamp(dt, a.dt_min, a.dt_max);
+    float dA = exp(dt * (-exp(a_log[h])));
+    float x_val = xbc_act[idx];
+    float dtx = dt * x_val;
+
+    uint n_off = lane << 2;
+    ulong st_off = ulong(idx) * ulong(a.state_size) + n_off;
+    float y_part = 0.0f;
+    if (n_off + 3u < a.state_size) {
+        ulong b_base = ulong(a.d_inner) + ulong(g) * ulong(a.state_size) + n_off;
+        ulong c_base = ulong(a.d_inner) + ulong(a.n_groups + g) * ulong(a.state_size) + n_off;
+        float4 b_vec = *(const device float4*)(xbc_act + b_base);
+        float4 c_vec = *(const device float4*)(xbc_act + c_base);
+        float4 s = *(device float4*)(ssm_state + st_off);
+        s = fma(b_vec, dtx, s * dA);
+        *(device float4*)(ssm_state + st_off) = s;
+        y_part = dot(s, c_vec);
+    } else if (n_off < a.state_size) {
+        ulong b_base = ulong(a.d_inner) + ulong(g) * ulong(a.state_size);
+        ulong c_base = ulong(a.d_inner) + ulong(a.n_groups + g) * ulong(a.state_size);
+        for (uint n = n_off; n < a.state_size; ++n) {
+            float s = fma(xbc_act[b_base + n], dtx, ssm_state[ulong(idx) * ulong(a.state_size) + n] * dA);
+            ssm_state[ulong(idx) * ulong(a.state_size) + n] = s;
+            y_part += s * xbc_act[c_base + n];
+        }
+    }
+    float y_val = simd_sum(y_part) + d_skip[h] * x_val;
+    if (lane == 0u) {
+        out_y[idx] = y_val;
+    }
+}
+
+struct Mamba2NormArgs {
+    uint d_inner;
+    uint proj_stride; // stride of `projected` per batch token (z is at offset 0..d_inner)
+    uint n_groups;
+    uint group_size;  // d_inner / n_groups
+    float eps;
+    uint is_bf16;
+    uint _p0;
+    uint _p1;
+};
+
+// Mamba-2 Gated Group RMSNorm (`norm_before_gate = False`: yg = y * silu(z), then per-group RMSNorm * w)
+// Works for BOTH single-token (`batch = 1`) and batched (`batch = B`)!
+// Grid: (n_groups, batch, 1), TG: (256, 1, 1)
+kernel void mamba2_rms_norm_gated_group(
+    const device float*  y_in      [[buffer(0)]], // [batch, d_inner]
+    const device float*  projected [[buffer(1)]], // [batch, proj_stride], z at [0..d_inner]
+    const device ushort* norm_w    [[buffer(2)]], // [d_inner]
+    device float*        out       [[buffer(3)]], // [batch, d_inner]
+    constant Mamba2NormArgs& a     [[buffer(4)]],
+    uint2 tg_pos                   [[threadgroup_position_in_grid]],
+    uint2 tid2                     [[thread_position_in_threadgroup]]
+) {
+    uint tid = tid2.x;
+    uint g   = tg_pos.x;
+    uint t   = tg_pos.y;
+    if (g >= a.n_groups) return;
+
+    uint g_start = g * a.group_size;
+    ulong y_base = ulong(t) * ulong(a.d_inner) + g_start;
+    ulong z_base = ulong(t) * ulong(a.proj_stride) + g_start;
+
+    float local_sq = 0.0f;
+    for (uint i = tid; i < a.group_size; i += 256u) {
+        float zv = projected[z_base + i];
+        float yg = y_in[y_base + i] * (zv / (1.0f + exp(-zv)));
+        local_sq += yg * yg;
+    }
+    float sg_s = simd_sum(local_sq);
+    threadgroup float sh[8];
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    if (lane == 0u) sh[sg_id] = sg_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total = sh[0] + sh[1] + sh[2] + sh[3] + sh[4] + sh[5] + sh[6] + sh[7];
+    float inv_rms = rsqrt(total / float(a.group_size) + a.eps);
+
+    for (uint i = tid; i < a.group_size; i += 256u) {
+        float zv = projected[z_base + i];
+        float yg = y_in[y_base + i] * (zv / (1.0f + exp(-zv)));
+        float wi = load_sb(norm_w, g_start + i, a.is_bf16);
+        out[y_base + i] = yg * inv_rms * wi;
+    }
+}
+
+// Elementwise Squared-ReLU (`relu2(x) = max(x, 0)^2`) in-place
+// Grid: (ceil(n / 256), 1, 1), TG: (256, 1, 1)
+kernel void relu2_inplace(
+    device float*      x [[buffer(0)]],
+    constant ElemArgs& a [[buffer(1)]],
+    uint i               [[thread_position_in_grid]]
+) {
+    if (i >= a.n) return;
+    float v = max(x[i], 0.0f);
+    x[i] = v * v;
+}
+
+// Single-token 2-Projection ReLU^2 SwitchMoE Up (`mid = relu2(up(x))`, no gate_proj -> 33% less DRAM!)
+// Grid: (ceil(moe_inter / 4), top_k, 1), TG: (128, 1, 1)
+template <uint BITS, bool IS_BF16>
+kernel void switch_up_relu2_tmpl(
+    const device uchar* slab     [[buffer(0)]],
+    const device float* x_in     [[buffer(1)]],
+    const device uint*  slot_ids [[buffer(2)]],
+    device float*       mid_out  [[buffer(3)]],
+    constant SwitchArgs& a       [[buffer(4)]],
+    uint2 tg_pos                 [[threadgroup_position_in_grid]],
+    uint2 tid2                   [[thread_position_in_threadgroup]]
+) {
+    uint tid   = tid2.x;
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint row   = (tg_pos.x << 2) + sg_id;
+    uint e_idx = tg_pos.y;
+    if (row >= a.moe_inter || e_idx >= a.top_k) return;
+
+    uint slot      = slot_ids[e_idx];
+    uint n_groups  = a.hidden_size >> 6;
+    uint row_bytes = n_groups * (BITS * 8u);
+
+    const device uchar* rec    = slab + ulong(slot) * ulong(a.record_bytes);
+    const device uchar* uw_row = rec + a.up_w_off + ulong(row) * ulong(row_bytes);
+    const device ushort* us    = (const device ushort*)(rec + a.up_s_off) + ulong(row) * ulong(n_groups);
+    const device ushort* ub    = (const device ushort*)(rec + a.up_b_off) + ulong(row) * ulong(n_groups);
+
+    uint g_in_iter = lane >> 2;
+    uint sub       = lane & 3u;
+
+    float acc_u = 0.0f;
+    for (uint g_base = 0u; g_base < n_groups; g_base += 8u) {
+        uint g = g_base + g_in_iter;
+        if (g < n_groups) {
+            uint xb = (g << 6) + (sub << 4);
+            float4 x0 = *(const device float4*)(x_in + xb);
+            float4 x1 = *(const device float4*)(x_in + xb + 4u);
+            float4 x2 = *(const device float4*)(x_in + xb + 8u);
+            float4 x3 = *(const device float4*)(x_in + xb + 12u);
+            float4 xs = (x0 + x1) + (x2 + x3);
+            float sum_x = (xs.x + xs.y) + (xs.z + xs.w);
+
+            acc_u += fma(load_sb_t<IS_BF16>(us, g), dot_16_qbits_t<BITS>(uw_row, g, sub, x0, x1, x2, x3), load_sb_t<IS_BF16>(ub, g) * sum_x);
+        }
+    }
+
+    acc_u = simd_sum(acc_u);
+    if (lane == 0u) {
+        float v = max(acc_u, 0.0f);
+        mid_out[e_idx * a.moe_inter + row] = v * v;
+    }
+}
+
+template [[host_name("switch_up_relu2_q2_f16")]]  kernel void switch_up_relu2_tmpl<2u, false>(const device uchar*, const device float*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);
+template [[host_name("switch_up_relu2_q3_f16")]]  kernel void switch_up_relu2_tmpl<3u, false>(const device uchar*, const device float*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);
+template [[host_name("switch_up_relu2_q4_f16")]]  kernel void switch_up_relu2_tmpl<4u, false>(const device uchar*, const device float*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);
+template [[host_name("switch_up_relu2_q4_bf16")]] kernel void switch_up_relu2_tmpl<4u, true>(const device uchar*, const device float*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);
+
+// Expert-Grouped 4-Token Weight-Reuse 2-Projection ReLU^2 SwitchMoE Up (Batched Prefill!)
+// Grid: (ceil(moe_inter / 4), max_active, 1), TG: (128, 1, 1)
+template <uint BITS, bool IS_BF16>
+kernel void switch_up_relu2_grouped_tmpl(
+    const device uchar* slab           [[buffer(0)]],
+    const device float* x_in           [[buffer(1)]], // [batch, hidden_size]
+    const device uint*  expert_offsets [[buffer(2)]], // [num_experts + 1]
+    const device uint*  active_experts [[buffer(3)]], // [num_experts]
+    const device uint*  active_count   [[buffer(4)]], // [1]
+    const device uint*  grouped_pairs  [[buffer(5)]], // [batch * top_k]
+    device float*       mid_out        [[buffer(6)]], // [batch * top_k, moe_inter]
+    constant SwitchArgs& a             [[buffer(7)]],
+    uint2 tg_pos                       [[threadgroup_position_in_grid]],
+    uint2 tid2                         [[thread_position_in_threadgroup]]
+) {
+    if (tg_pos.y >= active_count[0]) return;
+    uint tid   = tid2.x;
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint row   = (tg_pos.x << 2) + sg_id;
+    if (row >= a.moe_inter) return;
+
+    uint e = active_experts[tg_pos.y];
+    uint p_start = expert_offsets[e];
+    uint p_end   = expert_offsets[e + 1u];
+    if (p_start >= p_end) return;
+
+    uint n_groups  = a.hidden_size >> 6;
+    uint row_bytes = n_groups * (BITS * 8u);
+    const device uchar* rec    = slab + ulong(e) * ulong(a.record_bytes);
+    const device uchar* uw_row = rec + a.up_w_off + ulong(row) * ulong(row_bytes);
+    const device ushort* us    = (const device ushort*)(rec + a.up_s_off) + ulong(row) * ulong(n_groups);
+    const device ushort* ub    = (const device ushort*)(rec + a.up_b_off) + ulong(row) * ulong(n_groups);
+
+    uint g_in_iter = lane >> 2;
+    uint sub       = lane & 3u;
+
+    for (uint pb = p_start; pb < p_end; pb += 4u) {
+        uint n_tok = min(4u, p_end - pb);
+        uint pairs[4];
+        ulong x_bases[4];
+        float acc_u[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint k = 0u; k < n_tok; ++k) {
+            uint p = grouped_pairs[pb + k];
+            pairs[k]   = p;
+            x_bases[k] = ulong(p / a.top_k) * ulong(a.hidden_size);
+        }
+
+        for (uint g_base = 0u; g_base < n_groups; g_base += 8u) {
+            uint g = g_base + g_in_iter;
+            if (g < n_groups) {
+                uint2 uw  = load_packed_q16<BITS>(uw_row, g, sub);
+                float u_s = load_sb_t<IS_BF16>(us, g);
+                float u_b = load_sb_t<IS_BF16>(ub, g);
+                uint xb   = (g << 6) + (sub << 4);
+
+                for (uint k = 0u; k < n_tok; ++k) {
+                    const device float* xp = x_in + x_bases[k] + xb;
+                    float4 x0 = *(const device float4*)(xp);
+                    float4 x1 = *(const device float4*)(xp + 4u);
+                    float4 x2 = *(const device float4*)(xp + 8u);
+                    float4 x3 = *(const device float4*)(xp + 12u);
+                    float4 xs = (x0 + x1) + (x2 + x3);
+                    float sum_x = (xs.x + xs.y) + (xs.z + xs.w);
+
+                    acc_u[k] += fma(u_s, dot_packed_q16<BITS>(uw, x0, x1, x2, x3), u_b * sum_x);
+                }
+            }
+        }
+
+        for (uint k = 0u; k < n_tok; ++k) {
+            float su = simd_sum(acc_u[k]);
+            if (lane == 0u) {
+                float v = max(su, 0.0f);
+                mid_out[ulong(pairs[k]) * ulong(a.moe_inter) + row] = v * v;
+            }
+        }
+    }
+}
+
+template [[host_name("switch_up_relu2_grouped_q2_f16")]]  kernel void switch_up_relu2_grouped_tmpl<2u, false>(const device uchar*, const device float*, const device uint*, const device uint*, const device uint*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);
+template [[host_name("switch_up_relu2_grouped_q3_f16")]]  kernel void switch_up_relu2_grouped_tmpl<3u, false>(const device uchar*, const device float*, const device uint*, const device uint*, const device uint*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);
+template [[host_name("switch_up_relu2_grouped_q4_f16")]]  kernel void switch_up_relu2_grouped_tmpl<4u, false>(const device uchar*, const device float*, const device uint*, const device uint*, const device uint*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);
+template [[host_name("switch_up_relu2_grouped_q4_bf16")]] kernel void switch_up_relu2_grouped_tmpl<4u, true>(const device uchar*, const device float*, const device uint*, const device uint*, const device uint*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);

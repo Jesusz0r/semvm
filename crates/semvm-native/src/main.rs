@@ -26,7 +26,7 @@ use crate::compiler::compile_moe_slab_native;
 use crate::json::Json;
 use crate::memory::PersistentMemoryStore;
 use crate::metal::{host_physical_ram_bytes, process_rss_bytes, MetalCtx};
-use crate::nvme_arena::{plan_direct_moe_profile, DirectMoePlan};
+use crate::nvme_arena::{detect_moe_layout, plan_direct_moe_profile_ext, DirectMoePlan};
 use crate::server::{extract_tool_call_json, parse_tool_specs, run_server, ServeConfig};
 use crate::sqlite::{sqlite_version, SqliteDb};
 use crate::tokenizer::BpeTokenizer;
@@ -136,23 +136,41 @@ fn cmd_inspect(model_dir: Option<&Path>) -> Result<(), String> {
                     DirectMoePlan::ResidentGpu { label, .. } => label,
                     DirectMoePlan::DirectStreamQ4 { label, .. } => label,
                 };
-                let p_cur = plan_direct_moe_profile(
+                let (num_moe_layers, has_gate) = detect_moe_layout(
+                    dir,
                     spec.num_hidden_layers,
                     spec.num_experts,
                     spec.hidden_size,
                     spec.moe_intermediate_size,
+                )
+                .unwrap_or((spec.num_hidden_layers, true));
+                let p_cur = plan_direct_moe_profile_ext(
+                    num_moe_layers.max(1),
+                    spec.num_experts,
+                    spec.hidden_size,
+                    spec.moe_intermediate_size,
+                    has_gate,
                     info.working_set_bytes,
                     "auto",
                     None,
                 );
+                println!(
+                    "  MoE Layout       : {} / {} layers ({}-proj, {} experts, top-{})",
+                    num_moe_layers,
+                    spec.num_hidden_layers,
+                    if has_gate { 3 } else { 2 },
+                    spec.num_experts,
+                    spec.top_k
+                );
                 println!("  Zero-Disk Plan   : {}", fmt_plan(p_cur));
                 for sim_gb in [24u64, 64, 128] {
                     let sim_ws = (sim_gb as f64 * 0.74 * 1024.0 * 1024.0 * 1024.0) as u64;
-                    let ps = plan_direct_moe_profile(
-                        spec.num_hidden_layers,
+                    let ps = plan_direct_moe_profile_ext(
+                        num_moe_layers.max(1),
                         spec.num_experts,
                         spec.hidden_size,
                         spec.moe_intermediate_size,
+                        has_gate,
                         sim_ws,
                         "auto",
                         None,
@@ -1415,6 +1433,7 @@ mod tests {
             vocab_size: 1000,
             tie_word_embeddings: false,
             use_geglu: false,
+            use_relu2: false,
             attn_softcap: 0.0,
             output_multiplier: 1.0,
             final_logit_softcap: 0.0,
@@ -1428,6 +1447,12 @@ mod tests {
             linear_num_value_heads: 0,
             linear_key_head_dim: 0,
             linear_value_head_dim: 0,
+            mamba_num_heads: 0,
+            mamba_head_dim: 0,
+            mamba_state_size: 0,
+            mamba_n_groups: 0,
+            mamba_dt_min: 0.0,
+            mamba_dt_max: 1e30,
             hc_count: 1,
             hc_lowrank: 0,
             gdn_gate_sigmoid: false,

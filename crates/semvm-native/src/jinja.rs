@@ -579,6 +579,34 @@ impl ExprParser {
         Ok(e)
     }
 
+    fn parse_for_iter_and_filter(&mut self) -> Result<(Expr, Option<Expr>), String> {
+        let mut iter = self.parse_or()?;
+        let mut filter = None;
+        if self.eat_kw("if") {
+            let cond = self.parse_or()?;
+            if self.eat_kw("else") {
+                let else_e = self.parse_or()?;
+                iter = Expr::Ternary {
+                    cond: Box::new(cond),
+                    then_e: Box::new(iter),
+                    else_e: Box::new(else_e),
+                };
+                if self.eat_kw("if") {
+                    filter = Some(self.parse_expr()?);
+                }
+            } else {
+                filter = Some(cond);
+            }
+        }
+        if !matches!(self.peek(), Tok::Eof) {
+            return Err(format!(
+                "unexpected trailing token {:?} in Jinja 'for' header",
+                self.peek()
+            ));
+        }
+        Ok((iter, filter))
+    }
+
     fn parse_expr(&mut self) -> Result<Expr, String> {
         let e = self.parse_or()?;
         if self.eat_kw("if") {
@@ -927,6 +955,7 @@ enum Node {
     For {
         vars: Vec<String>,
         iter: Expr,
+        filter: Option<Expr>,
         body: Vec<Node>,
         else_body: Vec<Node>,
     },
@@ -1011,7 +1040,8 @@ fn parse_nodes(chunks: &[Chunk], pos: &mut usize, stop_kws: &[&str]) -> Result<(
                             .split(',')
                             .map(|s| s.trim().to_string())
                             .collect();
-                        let iter = ExprParser::new(rest[in_idx + 4..].trim())?.parse_expr_full()?;
+                        let (iter, filter) =
+                            ExprParser::new(rest[in_idx + 4..].trim())?.parse_for_iter_and_filter()?;
                         let (body, stopper) = parse_nodes(chunks, pos, &["else", "endfor"])?;
                         let mut else_body = Vec::new();
                         match stopper {
@@ -1031,7 +1061,7 @@ fn parse_nodes(chunks: &[Chunk], pos: &mut usize, stop_kws: &[&str]) -> Result<(
                                 return Err("unclosed '{% for %}' block: missing '{% endfor %}'".into());
                             }
                         }
-                        nodes.push(Node::For { vars, iter, body, else_body });
+                        nodes.push(Node::For { vars, iter, filter, body, else_body });
                     }
                     "break" => nodes.push(Node::Break),
                     "continue" => nodes.push(Node::Continue),
@@ -1892,13 +1922,34 @@ fn eval_nodes(nodes: &[Node], env: &mut Env, out: &mut String) -> Result<LoopFlo
                     }
                 }
             }
-            Node::For { vars, iter, body, else_body } => {
+            Node::For { vars, iter, filter, body, else_body } => {
                 let seq = eval_expr(iter, env)?;
-                let items: Vec<Val> = match seq {
+                let raw_items: Vec<Val> = match seq {
                     Val::List(a) => a,
                     Val::Map(m) => m.keys().map(|k| Val::Str(k.clone())).collect(),
                     Val::Str(s) => s.chars().map(|c| Val::Str(c.to_string())).collect(),
                     _ => Vec::new(),
+                };
+                let items: Vec<Val> = if let Some(fexpr) = filter {
+                    let mut kept = Vec::with_capacity(raw_items.len());
+                    for item in raw_items {
+                        env.push_scope();
+                        if vars.len() == 1 {
+                            env.set(vars[0].clone(), item.clone());
+                        } else if let Val::List(ref tuple) = item {
+                            for (vi, vn) in vars.iter().enumerate() {
+                                env.set(vn.clone(), tuple.get(vi).cloned().unwrap_or(Val::Undefined));
+                            }
+                        }
+                        let pass = eval_expr(fexpr, env)?.is_truthy();
+                        env.pop_scope();
+                        if pass {
+                            kept.push(item);
+                        }
+                    }
+                    kept
+                } else {
+                    raw_items
                 };
                 let len = items.len();
                 if len == 0 {
@@ -2018,5 +2069,65 @@ impl JinjaTemplate {
         let mut out = String::new();
         let _ = eval_nodes(&self.ast, &mut env, &mut out)?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jinja_filtered_for_and_macro_render_extra_keys() {
+        let tmpl_src = r#"{% macro render_extra_keys(json_dict, handled_keys) %}
+{%- if json_dict is mapping %}
+{%- for json_key in json_dict if json_key not in handled_keys %}
+{%- if json_dict[json_key] is mapping or (json_dict[json_key] is sequence and json_dict[json_key] is not string) %}
+{{- '<' ~ json_key ~ '>' ~ (json_dict[json_key] | tojson | safe) ~ '</' ~ json_key ~ '>' }}
+{%- else %}
+{{- '<' ~ json_key ~ '>' ~ (json_dict[json_key] | string) ~ '</' ~ json_key ~ '>' }}
+{%- endif %}
+{%- endfor %}
+{%- endif %}
+{% endmacro %}
+{%- set handled = ['name', 'type'] -%}
+{{- render_extra_keys(messages[0], handled) -}}"#;
+        let tmpl = JinjaTemplate::parse(tmpl_src).expect("parse filtered for macro");
+        let msg = Json::parse(r#"{"name":"x","type":"int","min":1,"tags":["a","b"]}"#).unwrap();
+        let out = tmpl
+            .render_chat(&[msg], None, "", "", false, false)
+            .expect("render");
+        assert_eq!(out.trim(), r#"<min>1</min><tags>["a", "b"]</tags>"#);
+    }
+
+    #[test]
+    fn jinja_nemotron_cascade3_full_template_if_present() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/nemotron-cascade-3-30b-a3b-4bit/chat_template.jinja");
+        if !path.exists() {
+            return;
+        }
+        let src = std::fs::read_to_string(path).unwrap();
+        let tmpl = JinjaTemplate::parse(&src).expect("parse Nemotron-Cascade-3 chat_template.jinja");
+        let msgs = vec![
+            Json::parse(r#"{"role":"system","content":"You are helpful."}"#).unwrap(),
+            Json::parse(r#"{"role":"user","content":"Hi"}"#).unwrap(),
+        ];
+        let tools = vec![Json::parse(
+            r#"{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string","description":"City","x-extra":[1,2]}},"required":["city"]}}}"#,
+        )
+        .unwrap()];
+        let rendered_no_tools = tmpl
+            .render_chat(&msgs, None, "<s>", "<|im_end|>", true, false)
+            .expect("render without tools");
+        assert!(rendered_no_tools.contains("<|im_start|>system\nYou are helpful.<|im_end|>"));
+        assert!(rendered_no_tools.contains("<|im_start|>user\nHi<|im_end|>"));
+        assert!(rendered_no_tools.ends_with("<|im_start|>assistant\n<think></think>"));
+
+        let rendered_tools = tmpl
+            .render_chat(&msgs, Some(&tools), "<s>", "<|im_end|>", true, true)
+            .expect("render with tools");
+        assert!(rendered_tools.contains("<name>get_weather</name>"));
+        assert!(rendered_tools.contains("<x-extra>[1, 2]</x-extra>"));
+        assert!(rendered_tools.ends_with("<|im_start|>assistant\n<think>"));
     }
 }

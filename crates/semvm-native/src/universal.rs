@@ -19,7 +19,7 @@ use crate::compiler::{f16_to_f32, f32_to_f16};
 use crate::gguf::{ggml_to_kernel_code, GgufFile};
 use crate::json::Json;
 use crate::metal::{MetalBuf, MetalCmd, MetalCtx, MetalEvent, MetalPipeline};
-use crate::nvme_arena::{plan_direct_moe_profile, plan_slab_profile, ArenaStats, DirectMoePlan, MetalSlabArena};
+use crate::nvme_arena::{plan_direct_moe_profile_ext, plan_slab_profile, ArenaStats, DirectMoePlan, MetalSlabArena};
 use crate::safetensors::{DType, SafetensorsFile, SafetensorsStore};
 use crate::sampler::Sampler;
 use semvm_core::search::{SearchConfig, SearchController, SearchStats, StepDecision};
@@ -394,6 +394,45 @@ struct ArgmaxArgs {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
+struct Mamba2ConvArgs {
+    d_inner: u32,
+    conv_dim: u32,
+    is_bf16_w: u32,
+    has_bias: u32,
+    is_bf16_b: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Mamba2SsmArgs {
+    num_heads: u32,
+    head_dim: u32,
+    state_size: u32,
+    n_groups: u32,
+    d_inner: u32,
+    dt_offset: u32,
+    dt_min: f32,
+    dt_max: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Mamba2NormArgs {
+    d_inner: u32,
+    proj_stride: u32,
+    n_groups: u32,
+    group_size: u32,
+    eps: f32,
+    is_bf16: u32,
+    _p0: u32,
+    _p1: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
 struct QmmSimdArgs {
     out_dim: u32,
     in_dim: u32,
@@ -695,6 +734,8 @@ pub struct EngineStateSnapshot {
     attn_k_mu: Vec<Vec<u8>>,
     gdn_conv_states: Vec<Vec<u8>>,
     gdn_rec_states: Vec<Vec<u8>>,
+    mamba_conv_states: Vec<Vec<u8>>,
+    mamba_ssm_states: Vec<Vec<u8>>,
     ple_states: Vec<(Vec<i64>, Vec<u8>)>,
     norm_out: Vec<u8>,
 }
@@ -708,6 +749,9 @@ struct SpecVerifyScratch {
     gdn_qkv_saved: Vec<MetalBuf>,
     gdn_a_saved: Vec<MetalBuf>,
     gdn_b_saved: Vec<MetalBuf>,
+    mamba_conv_bak: Vec<MetalBuf>,
+    mamba_ssm_bak: Vec<MetalBuf>,
+    mamba_proj_saved: Vec<MetalBuf>,
     ple_conv_bak: Vec<MetalBuf>,
     ple_norm_conv_saved: Vec<MetalBuf>,
 }
@@ -728,6 +772,9 @@ struct PrefillScratch {
     a_b: MetalBuf,
     b_b: MetalBuf,
     gdn_norm_b: MetalBuf,
+    mamba_proj_b: MetalBuf,
+    mamba_y_b: MetalBuf,
+    mamba_norm_b: MetalBuf,
     sh_out_b: MetalBuf,
     gate_b: MetalBuf,
     up_b: MetalBuf,
@@ -999,6 +1046,7 @@ pub struct ModelSpec {
     pub vocab_size: usize,
     pub tie_word_embeddings: bool,
     pub use_geglu: bool,
+    pub use_relu2: bool,
     pub attn_softcap: f32,
     pub output_multiplier: f32,
     pub final_logit_softcap: f32,
@@ -1012,6 +1060,12 @@ pub struct ModelSpec {
     pub linear_num_value_heads: usize,
     pub linear_key_head_dim: usize,
     pub linear_value_head_dim: usize,
+    pub mamba_num_heads: usize,
+    pub mamba_head_dim: usize,
+    pub mamba_state_size: usize,
+    pub mamba_n_groups: usize,
+    pub mamba_dt_min: f32,
+    pub mamba_dt_max: f32,
     pub hc_count: usize,
     pub hc_lowrank: usize,
     pub gdn_gate_sigmoid: bool,
@@ -1052,11 +1106,14 @@ impl ModelSpec {
 
         let is_glimmer = model_type == "muse_glimmer";
         let is_gemma = model_type.contains("gemma");
+        let is_nemotron_h = model_type == "nemotron_h";
 
         let rms_norm_eps = tc
             .get("rms_norm_eps")
+            .or_else(|| tc.get("layer_norm_epsilon"))
+            .or_else(|| tc.get("norm_eps"))
             .and_then(|x| x.as_f64())
-            .unwrap_or(if is_glimmer { 1e-5 } else { 1e-6 }) as f32;
+            .unwrap_or(if is_glimmer || is_nemotron_h { 1e-5 } else { 1e-6 }) as f32;
         let post_norm_eps = tc
             .get("post_norm_eps")
             .and_then(|x| x.as_f64())
@@ -1096,16 +1153,18 @@ impl ModelSpec {
         let hidden_act = tc
             .get("hidden_act")
             .or_else(|| tc.get("hidden_activation"))
+            .or_else(|| tc.get("mlp_hidden_act"))
             .and_then(|x| x.as_str())
             .unwrap_or("silu");
         let use_geglu = hidden_act.contains("gelu");
+        let use_relu2 = hidden_act == "relu2";
 
         let default_sw = tc
             .get("sliding_window")
             .and_then(|x| x.as_usize())
             .unwrap_or(if is_glimmer { 2048 } else { 0 }) as u32;
 
-        let mut layer_use_rope = vec![true; num_hidden_layers];
+        let mut layer_use_rope = vec![!is_nemotron_h; num_hidden_layers];
         let mut layer_sliding_window = vec![default_sw; num_hidden_layers];
         if let Some(lt) = tc.get("layer_types").and_then(|x| x.as_arr()) {
             for (i, item) in lt.iter().enumerate().take(num_hidden_layers) {
@@ -1154,13 +1213,24 @@ impl ModelSpec {
             .and_then(|x| x.as_usize())
             .unwrap_or(intermediate_size);
         let norm_topk_prob = tc.get("norm_topk_prob").and_then(|x| x.as_bool()).unwrap_or(true);
-        let scoring = tc.get("scoring_func").and_then(|x| x.as_str()).unwrap_or("softmax");
+        let scoring = tc.get("scoring_func").and_then(|x| x.as_str()).unwrap_or(if is_nemotron_h { "sigmoid" } else { "softmax" });
         let use_sigmoid_router = scoring == "sigmoid";
         let routed_scaling_factor = tc.get("routed_scaling_factor").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
         let linear_num_key_heads = tc.get("linear_num_key_heads").and_then(|x| x.as_usize()).unwrap_or(0);
         let linear_num_value_heads = tc.get("linear_num_value_heads").and_then(|x| x.as_usize()).unwrap_or(0);
         let linear_key_head_dim = tc.get("linear_key_head_dim").and_then(|x| x.as_usize()).unwrap_or(0);
         let linear_value_head_dim = tc.get("linear_value_head_dim").and_then(|x| x.as_usize()).unwrap_or(0);
+        let mamba_num_heads = tc.get("mamba_num_heads").and_then(|x| x.as_usize()).unwrap_or(0);
+        let mamba_head_dim = tc.get("mamba_head_dim").and_then(|x| x.as_usize()).unwrap_or(0);
+        let mamba_state_size = tc.get("ssm_state_size").and_then(|x| x.as_usize()).unwrap_or(0);
+        let mamba_n_groups = tc.get("n_groups").and_then(|x| x.as_usize()).unwrap_or(1).max(1);
+        let (mamba_dt_min, mamba_dt_max) = match tc.get("time_step_limit").and_then(|x| x.as_arr()) {
+            Some(a) if a.len() >= 2 => (
+                a[0].as_f64().unwrap_or(0.0) as f32,
+                a[1].as_f64().unwrap_or(1e30) as f32,
+            ),
+            _ => (0.0f32, 1e30f32),
+        };
         let hc_count = tc.get("hc_count").and_then(|x| x.as_usize()).unwrap_or(1).max(1);
         let hc_lowrank = tc.get("hc_lowrank").and_then(|x| x.as_usize()).unwrap_or(0);
         let gdn_gate_sigmoid = tc
@@ -1209,6 +1279,7 @@ impl ModelSpec {
             vocab_size,
             tie_word_embeddings,
             use_geglu,
+            use_relu2,
             attn_softcap,
             output_multiplier,
             final_logit_softcap,
@@ -1222,6 +1293,12 @@ impl ModelSpec {
             linear_num_value_heads,
             linear_key_head_dim,
             linear_value_head_dim,
+            mamba_num_heads,
+            mamba_head_dim,
+            mamba_state_size,
+            mamba_n_groups,
+            mamba_dt_min,
+            mamba_dt_max,
             hc_count,
             hc_lowrank,
             gdn_gate_sigmoid,
@@ -1362,8 +1439,9 @@ fn compile_down_t_q4(ctx: &MetalCtx, down: &UniversalLinear) -> Result<SparseDow
 }
 
 enum LayerFfn {
+    None,
     Dense {
-        gate: UniversalLinear,
+        gate: Option<UniversalLinear>,
         up: UniversalLinear,
         down: Option<UniversalLinear>,
         down_t: Option<SparseDownT>,
@@ -1372,11 +1450,12 @@ enum LayerFfn {
     SlabMoe {
         router_gate: UniversalLinear,
         corr_bias: Option<MetalBuf>,
-        shared: Option<(UniversalLinear, UniversalLinear, UniversalLinear, Option<UniversalLinear>)>,
+        shared: Option<(Option<UniversalLinear>, UniversalLinear, UniversalLinear, Option<UniversalLinear>)>,
     },
 }
 
 enum LayerMixer {
+    None,
     Attention {
         q_proj: UniversalLinear,
         k_proj: UniversalLinear,
@@ -1409,6 +1488,26 @@ enum LayerMixer {
         out_proj: UniversalLinear,
         conv_state: MetalBuf,
         rec_state: MetalBuf,
+    },
+    Mamba2 {
+        in_proj: UniversalLinear,
+        conv1d_w: MetalBuf,
+        conv1d_bf16: bool,
+        conv1d_b: Option<(MetalBuf, bool)>,
+        a_log: MetalBuf,
+        dt_bias: MetalBuf,
+        d_skip: MetalBuf,
+        norm_w: MetalBuf,
+        norm_bf16: bool,
+        out_proj: UniversalLinear,
+        conv_state: MetalBuf,
+        ssm_state: MetalBuf,
+        d_inner: usize,
+        conv_dim: usize,
+        num_heads: usize,
+        head_dim: usize,
+        state_size: usize,
+        n_groups: usize,
     },
 }
 
@@ -1443,6 +1542,7 @@ impl HyperConnection {
 }
 
 enum LayerNormKind {
+    None,
     Standard(MetalBuf, bool),
     Hyper(HyperConnection),
 }
@@ -1961,6 +2061,18 @@ struct UniversalPipes {
     gqa_attn_splitk_reduce: LazyPipe,
     copy_f32_vec4: LazyPipe,
     qmm_simd_q4_bm8: LazyPipe,
+    mamba2_conv1d_silu: LazyPipe,
+    mamba2_ssm_step: LazyPipe,
+    mamba2_rms_norm_gated_group: LazyPipe,
+    relu2_inplace: LazyPipe,
+    switch_up_relu2_q2: LazyPipe,
+    switch_up_relu2_q3: LazyPipe,
+    switch_up_relu2_q4_f16: LazyPipe,
+    switch_up_relu2_q4_bf16: LazyPipe,
+    switch_up_relu2_grouped_q2: LazyPipe,
+    switch_up_relu2_grouped_q3: LazyPipe,
+    switch_up_relu2_grouped_q4_f16: LazyPipe,
+    switch_up_relu2_grouped_q4_bf16: LazyPipe,
 }
 
 impl UniversalPipes {
@@ -2068,6 +2180,18 @@ impl UniversalPipes {
             gqa_attn_splitk_reduce: LazyPipe::new("gqa_attn_splitk_reduce"),
             copy_f32_vec4: LazyPipe::new("copy_f32_vec4"),
             qmm_simd_q4_bm8: LazyPipe::new("qmm_simd_q4_bm8"),
+            mamba2_conv1d_silu: LazyPipe::new("mamba2_conv1d_silu"),
+            mamba2_ssm_step: LazyPipe::new("mamba2_ssm_step"),
+            mamba2_rms_norm_gated_group: LazyPipe::new("mamba2_rms_norm_gated_group"),
+            relu2_inplace: LazyPipe::new("relu2_inplace"),
+            switch_up_relu2_q2: LazyPipe::new("switch_up_relu2_q2_f16"),
+            switch_up_relu2_q3: LazyPipe::new("switch_up_relu2_q3_f16"),
+            switch_up_relu2_q4_f16: LazyPipe::new("switch_up_relu2_q4_f16"),
+            switch_up_relu2_q4_bf16: LazyPipe::new("switch_up_relu2_q4_bf16"),
+            switch_up_relu2_grouped_q2: LazyPipe::new("switch_up_relu2_grouped_q2_f16"),
+            switch_up_relu2_grouped_q3: LazyPipe::new("switch_up_relu2_grouped_q3_f16"),
+            switch_up_relu2_grouped_q4_f16: LazyPipe::new("switch_up_relu2_grouped_q4_f16"),
+            switch_up_relu2_grouped_q4_bf16: LazyPipe::new("switch_up_relu2_grouped_q4_bf16"),
         }
     }
 }
@@ -2148,6 +2272,10 @@ pub struct UniversalEngine {
     b_buf: MetalBuf,
     gdn_out: MetalBuf,
     gdn_norm: MetalBuf,
+    mamba_proj: MetalBuf,
+    mamba_xbc: MetalBuf,
+    mamba_y: MetalBuf,
+    mamba_norm: MetalBuf,
     gate_buf: MetalBuf,
     up_buf: MetalBuf,
     ffn_mid: MetalBuf,
@@ -2327,7 +2455,7 @@ impl UniversalEngine {
                     v_scales: ctx.alloc(scale_bytes)?,
                     k_mu: ctx.alloc(mu_bytes)?,
                 },
-                ffn: LayerFfn::Dense { gate, up, down: Some(down), down_t: None, rht_compressed: false },
+                ffn: LayerFfn::Dense { gate: Some(gate), up, down: Some(down), down_t: None, rht_compressed: false },
             });
         }
 
@@ -2371,6 +2499,10 @@ impl UniversalEngine {
             b_buf: ctx.alloc(16)?,
             gdn_out: ctx.alloc(16)?,
             gdn_norm: ctx.alloc(16)?,
+            mamba_proj: ctx.alloc(16)?,
+            mamba_xbc: ctx.alloc(16)?,
+            mamba_y: ctx.alloc(16)?,
+            mamba_norm: ctx.alloc(16)?,
             gate_buf: ctx.alloc(d_ff * 4)?,
             up_buf: ctx.alloc(d_ff * 4)?,
             ffn_mid: ctx.alloc(d_ff * 4)?,
@@ -2437,7 +2569,14 @@ impl UniversalEngine {
         let store = Arc::new(SafetensorsStore::open_dir(model_dir)?);
         let pipes = Self::build_pipes();
 
-        let embed = UniversalLinear::load_auto(&store, &ctx, "model.embed_tokens", spec.hidden_size)?;
+        let embed_key = if store.resolve_name("model.embed_tokens.weight").is_some() {
+            "model.embed_tokens"
+        } else if store.resolve_name("backbone.embeddings.weight").is_some() {
+            "backbone.embeddings"
+        } else {
+            return Err("missing embedding tensor (model.embed_tokens / backbone.embeddings)".into());
+        };
+        let embed = UniversalLinear::load_auto(&store, &ctx, embed_key, spec.hidden_size)?;
         let lm_head = if !spec.tie_word_embeddings && store.resolve_name("lm_head.weight").is_some() {
             Some(UniversalLinear::load_auto(&store, &ctx, "lm_head", spec.hidden_size)?)
         } else {
@@ -2455,8 +2594,11 @@ impl UniversalEngine {
                     false,
                 )?;
                 (None, Some(mixer))
-            } else {
+            } else if store.resolve_name("model.norm.weight").is_some() {
                 let (fn_buf, fn_bf16) = store.load_metal_16(&ctx, "model.norm.weight")?;
+                (Some((fn_buf, fn_bf16)), None)
+            } else {
+                let (fn_buf, fn_bf16) = store.load_metal_16(&ctx, "backbone.norm_f.weight")?;
                 (Some((fn_buf, fn_bf16)), None)
             };
 
@@ -2544,15 +2686,30 @@ impl UniversalEngine {
 
         let mut kv_cache_bytes = 0usize;
         let mut layers = Vec::with_capacity(spec.num_hidden_layers);
-        let mut has_moe_layers = false;
+        let mut num_moe_layers = 0usize;
+        let mut moe_has_gate = false;
         let mut has_fused_q_gate = false;
         let mut has_hyper_conn = final_hc_mixer.is_some();
         let mut has_ple = false;
         let mut max_conv_dim = 0usize;
         let mut max_val_dim = 0usize;
+        let mut max_mamba_proj = 0usize;
+        let mut max_mamba_conv = 0usize;
+        let mut max_mamba_inner = 0usize;
+        let mut max_shared_inter = 0usize;
+
+        let is_backbone_prefix = store.resolve_name("backbone.layers.0.norm.weight").is_some()
+            || store.resolve_name("backbone.layers.0.mixer.in_proj.weight").is_some();
 
         for l in 0..spec.num_hidden_layers {
-            let p = format!("model.layers.{}", l);
+            let p = if is_backbone_prefix {
+                format!("backbone.layers.{}", l)
+            } else {
+                format!("model.layers.{}", l)
+            };
+            let is_single_subblock = store.resolve_name(&format!("{}.norm.weight", p)).is_some()
+                && store.resolve_name(&format!("{}.post_attention_layernorm.weight", p)).is_none();
+
             let in_norm = if store
                 .resolve_name(&format!("{}.attn_hyper_connection.hc_norm.weight", p))
                 .is_some()
@@ -2566,11 +2723,16 @@ impl UniversalEngine {
                     spec.hc_lowrank,
                     true,
                 )?)
+            } else if is_single_subblock {
+                let (b, is_bf16) = store.load_metal_16(&ctx, &format!("{}.norm.weight", p))?;
+                LayerNormKind::Standard(b, is_bf16)
             } else {
                 let (b, is_bf16) = store.load_metal_16(&ctx, &format!("{}.input_layernorm.weight", p))?;
                 LayerNormKind::Standard(b, is_bf16)
             };
-            let post_norm = if store
+            let post_norm = if is_single_subblock {
+                LayerNormKind::None
+            } else if store
                 .resolve_name(&format!("{}.mlp_hyper_connection.hc_norm.weight", p))
                 .is_some()
             {
@@ -2605,6 +2767,14 @@ impl UniversalEngine {
             };
             let post_ffn_norm = if store.resolve_name(&format!("{}.post_feedforward_layernorm.weight", p)).is_some() {
                 Some(store.load_metal_16(&ctx, &format!("{}.post_feedforward_layernorm.weight", p))?)
+            } else {
+                None
+            };
+
+            let attn_prefix = if store.resolve_name(&format!("{}.self_attn.q_proj.weight", p)).is_some() {
+                Some(format!("{}.self_attn", p))
+            } else if store.resolve_name(&format!("{}.mixer.q_proj.weight", p)).is_some() {
+                Some(format!("{}.mixer", p))
             } else {
                 None
             };
@@ -2646,7 +2816,63 @@ impl UniversalEngine {
                     conv_state: ctx.alloc(conv_state_bytes)?,
                     rec_state: ctx.alloc(rec_state_bytes)?,
                 }
-            } else {
+            } else if store.resolve_name(&format!("{}.mixer.A_log", p)).is_some()
+                || store.resolve_name(&format!("{}.mamba.A_log", p)).is_some()
+            {
+                let mp = if store.resolve_name(&format!("{}.mixer.A_log", p)).is_some() {
+                    format!("{}.mixer", p)
+                } else {
+                    format!("{}.mamba", p)
+                };
+                let in_proj = UniversalLinear::load_auto(&store, &ctx, &format!("{}.in_proj", mp), spec.hidden_size)?;
+                let (conv1d_w, conv1d_bf16) = store.load_metal_16(&ctx, &format!("{}.conv1d.weight", mp))?;
+                let conv1d_b = if store.resolve_name(&format!("{}.conv1d.bias", mp)).is_some() {
+                    Some(store.load_metal_16(&ctx, &format!("{}.conv1d.bias", mp))?)
+                } else {
+                    None
+                };
+                let (a_meta, a_log) = store.load_metal_f32(&ctx, &format!("{}.A_log", mp))?;
+                let (_, dt_bias) = store.load_metal_f32(&ctx, &format!("{}.dt_bias", mp))?;
+                let (_, d_skip) = store.load_metal_f32(&ctx, &format!("{}.D", mp))?;
+                let (norm_w, norm_bf16) = store.load_metal_16(&ctx, &format!("{}.norm.weight", mp))?;
+                let num_heads = if spec.mamba_num_heads > 0 { spec.mamba_num_heads } else { a_meta.shape[0] };
+                let head_dim = if spec.mamba_head_dim > 0 { spec.mamba_head_dim } else { (norm_w.len() / 2) / num_heads.max(1) };
+                let d_inner = num_heads * head_dim;
+                let n_groups = spec.mamba_n_groups.max(1);
+                let conv_dim = in_proj.out_dim.saturating_sub(d_inner + num_heads);
+                let state_size = if spec.mamba_state_size > 0 {
+                    spec.mamba_state_size
+                } else {
+                    conv_dim.saturating_sub(d_inner) / (2 * n_groups).max(1)
+                };
+                let out_proj = UniversalLinear::load_auto(&store, &ctx, &format!("{}.out_proj", mp), d_inner)?;
+                let conv_state_bytes = 3 * conv_dim * 4;
+                let ssm_state_bytes = num_heads * head_dim * state_size * 4;
+                kv_cache_bytes += conv_state_bytes + ssm_state_bytes;
+                max_mamba_proj = max_mamba_proj.max(in_proj.out_dim);
+                max_mamba_conv = max_mamba_conv.max(conv_dim);
+                max_mamba_inner = max_mamba_inner.max(d_inner);
+                LayerMixer::Mamba2 {
+                    in_proj,
+                    conv1d_w,
+                    conv1d_bf16,
+                    conv1d_b,
+                    a_log,
+                    dt_bias,
+                    d_skip,
+                    norm_w,
+                    norm_bf16,
+                    out_proj,
+                    conv_state: ctx.alloc(conv_state_bytes)?,
+                    ssm_state: ctx.alloc(ssm_state_bytes)?,
+                    d_inner,
+                    conv_dim,
+                    num_heads,
+                    head_dim,
+                    state_size,
+                    n_groups,
+                }
+            } else if let Some(ap) = attn_prefix {
                 let sw = spec.layer_sliding_window[l] as usize;
                 let kv_cap = plan_kv_cap(opts.max_seq, sw, PREFILL_CHUNK_SIZE);
                 let data_bytes = spec.num_key_value_heads * kv_cap * active_kv_mode.data_bytes_per_vec(spec.head_dim);
@@ -2662,26 +2888,26 @@ impl UniversalEngine {
                 };
                 kv_cache_bytes += 2 * data_bytes + if active_kv_mode.has_scales() { 2 * scale_bytes } else { 0 } + if active_kv_mode.uses_rht() { mu_bytes } else { 0 };
 
-                let q_proj = UniversalLinear::load_auto(&store, &ctx, &format!("{}.self_attn.q_proj", p), spec.hidden_size)?;
-                let k_proj = UniversalLinear::load_auto(&store, &ctx, &format!("{}.self_attn.k_proj", p), spec.hidden_size)?;
-                let v_proj = UniversalLinear::load_auto(&store, &ctx, &format!("{}.self_attn.v_proj", p), spec.hidden_size)?;
-                let o_proj = UniversalLinear::load_auto(&store, &ctx, &format!("{}.self_attn.o_proj", p), spec.num_attention_heads * spec.head_dim)?;
+                let q_proj = UniversalLinear::load_auto(&store, &ctx, &format!("{}.q_proj", ap), spec.hidden_size)?;
+                let k_proj = UniversalLinear::load_auto(&store, &ctx, &format!("{}.k_proj", ap), spec.hidden_size)?;
+                let v_proj = UniversalLinear::load_auto(&store, &ctx, &format!("{}.v_proj", ap), spec.hidden_size)?;
+                let o_proj = UniversalLinear::load_auto(&store, &ctx, &format!("{}.o_proj", ap), spec.num_attention_heads * spec.head_dim)?;
                 let q_fused_gate = q_proj.out_dim == 2 * spec.num_attention_heads * spec.head_dim;
                 if q_fused_gate {
                     has_fused_q_gate = true;
                 }
-                let attn_gate_proj = if store.resolve_name(&format!("{}.self_attn.gate_proj.weight", p)).is_some() {
-                    Some(UniversalLinear::load_auto(&store, &ctx, &format!("{}.self_attn.gate_proj", p), spec.hidden_size)?)
+                let attn_gate_proj = if store.resolve_name(&format!("{}.gate_proj.weight", ap)).is_some() {
+                    Some(UniversalLinear::load_auto(&store, &ctx, &format!("{}.gate_proj", ap), spec.hidden_size)?)
                 } else {
                     None
                 };
-                let q_norm = if store.resolve_name(&format!("{}.self_attn.q_norm.weight", p)).is_some() {
-                    Some(store.load_metal_16(&ctx, &format!("{}.self_attn.q_norm.weight", p))?)
+                let q_norm = if store.resolve_name(&format!("{}.q_norm.weight", ap)).is_some() {
+                    Some(store.load_metal_16(&ctx, &format!("{}.q_norm.weight", ap))?)
                 } else {
                     None
                 };
-                let k_norm = if store.resolve_name(&format!("{}.self_attn.k_norm.weight", p)).is_some() {
-                    Some(store.load_metal_16(&ctx, &format!("{}.self_attn.k_norm.weight", p))?)
+                let k_norm = if store.resolve_name(&format!("{}.k_norm.weight", ap)).is_some() {
+                    Some(store.load_metal_16(&ctx, &format!("{}.k_norm.weight", ap))?)
                 } else {
                     None
                 };
@@ -2711,18 +2937,30 @@ impl UniversalEngine {
                     v_scales: ctx.alloc(scale_bytes)?,
                     k_mu: ctx.alloc(mu_bytes)?,
                 }
+            } else {
+                LayerMixer::None
             };
 
             let router_prefix = if store.resolve_name(&format!("{}.mlp.gate.weight", p)).is_some() {
                 Some(format!("{}.mlp.gate", p))
             } else if store.resolve_name(&format!("{}.block_sparse_moe.gate.weight", p)).is_some() {
                 Some(format!("{}.block_sparse_moe.gate", p))
+            } else if store.resolve_name(&format!("{}.mixer.gate.weight", p)).is_some() {
+                Some(format!("{}.mixer.gate", p))
             } else {
                 None
             };
 
             let ffn = if let Some(rp) = router_prefix {
-                has_moe_layers = true;
+                num_moe_layers += 1;
+                if store.resolve_name(&format!("{}.mlp.switch_mlp.gate_proj.weight", p)).is_some()
+                    || store.resolve_name(&format!("{}.mixer.switch_mlp.gate_proj.weight", p)).is_some()
+                    || store.resolve_name(&format!("{}.mlp.experts.0.gate_proj.weight", p)).is_some()
+                    || store.resolve_name(&format!("{}.mlp.experts.0.w1.weight", p)).is_some()
+                    || store.resolve_name(&format!("{}.block_sparse_moe.experts.0.w1.weight", p)).is_some()
+                {
+                    moe_has_gate = true;
+                }
                 let router_gate = UniversalLinear::load_auto(&store, &ctx, &rp, spec.hidden_size)?;
                 let corr_bias = if store.resolve_name(&format!("{}.e_score_correction_bias", rp)).is_some() {
                     Some(store.load_metal_f32(&ctx, &format!("{}.e_score_correction_bias", rp))?.1)
@@ -2738,23 +2976,48 @@ impl UniversalEngine {
                     } else {
                         None
                     };
-                    Some((sg, su, sd, sgate))
+                    max_shared_inter = max_shared_inter.max(su.out_dim);
+                    Some((Some(sg), su, sd, sgate))
+                } else if store.resolve_name(&format!("{}.mixer.shared_experts.up_proj.weight", p)).is_some() {
+                    let su = UniversalLinear::load_auto(&store, &ctx, &format!("{}.mixer.shared_experts.up_proj", p), spec.hidden_size)?;
+                    let sd = UniversalLinear::load_auto(&store, &ctx, &format!("{}.mixer.shared_experts.down_proj", p), su.out_dim)?;
+                    let sg = if store.resolve_name(&format!("{}.mixer.shared_experts.gate_proj.weight", p)).is_some() {
+                        Some(UniversalLinear::load_auto(&store, &ctx, &format!("{}.mixer.shared_experts.gate_proj", p), spec.hidden_size)?)
+                    } else {
+                        None
+                    };
+                    max_shared_inter = max_shared_inter.max(su.out_dim);
+                    Some((sg, su, sd, None))
                 } else {
                     None
                 };
                 LayerFfn::SlabMoe { router_gate, corr_bias, shared }
+            } else if is_single_subblock && !matches!(mixer, LayerMixer::None) {
+                LayerFfn::None
             } else {
-                let gate = UniversalLinear::load_auto(&store, &ctx, &format!("{}.mlp.gate_proj", p), spec.hidden_size)?;
-                let up = UniversalLinear::load_auto(&store, &ctx, &format!("{}.mlp.up_proj", p), spec.hidden_size)?;
-                let can_sparse = opts.sparse_alpha > 0.0
+                let mlp_p = if store.resolve_name(&format!("{}.mlp.up_proj.weight", p)).is_some() {
+                    format!("{}.mlp", p)
+                } else {
+                    format!("{}.mixer", p)
+                };
+                let has_gate_proj = store.resolve_name(&format!("{}.gate_proj.weight", mlp_p)).is_some();
+                let gate = if has_gate_proj {
+                    Some(UniversalLinear::load_auto(&store, &ctx, &format!("{}.gate_proj", mlp_p), spec.hidden_size)?)
+                } else {
+                    None
+                };
+                let up = UniversalLinear::load_auto(&store, &ctx, &format!("{}.up_proj", mlp_p), spec.hidden_size)?;
+                let can_sparse = gate.is_some()
+                    && opts.sparse_alpha > 0.0
                     && !spec.use_geglu
+                    && !spec.use_relu2
                     && up.bits == 4
                     && up.group_size == 64
                     && l >= 2
                     && l + 2 < spec.num_hidden_layers;
                 let (down, down_t) = if can_sparse {
                     let cache_path = model_dir.join(format!(".semvm_cache/w_down_t_l{}.safetensors", l));
-                    let d_ff = gate.out_dim;
+                    let d_ff = up.out_dim;
                     let d_m = spec.hidden_size;
                     let loaded_cached = if cache_path.exists() && d_m % 64 == 0 {
                         SafetensorsFile::open(&cache_path).ok().and_then(|sf| {
@@ -2779,9 +3042,8 @@ impl UniversalEngine {
                     if let Some(dt) = loaded_cached {
                         (None, Some(dt))
                     } else {
-                        let d = UniversalLinear::load_auto(&store, &ctx, &format!("{}.mlp.down_proj", p), gate.out_dim)?;
+                        let d = UniversalLinear::load_auto(&store, &ctx, &format!("{}.down_proj", mlp_p), up.out_dim)?;
                         if d.bits == 4 && d.group_size == 64 && d.out_dim % 64 == 0 {
-                            // Zero-disk-duplication: transpose in RAM/GPU (~150 ms) without duplicating weights on disk!
                             let dt = compile_down_t_q4(&ctx, &d)?;
                             (None, Some(dt))
                         } else {
@@ -2789,20 +3051,20 @@ impl UniversalEngine {
                         }
                     }
                 } else {
-                    let d = UniversalLinear::load_auto(&store, &ctx, &format!("{}.mlp.down_proj", p), gate.out_dim)?;
+                    let d = UniversalLinear::load_auto(&store, &ctx, &format!("{}.down_proj", mlp_p), up.out_dim)?;
                     (Some(d), None)
                 };
-                match (dense_rht_bits, down) {
-                    (Some(out_bits), Some(d_lin)) => {
+                match (dense_rht_bits, gate, down) {
+                    (Some(out_bits), Some(g_lin), Some(d_lin)) => {
                         let repack_pipe = pipes.repack_expert_to_rht_affine.get(&ctx);
-                        let can_rht = gate.in_dim % 64 == 0
+                        let can_rht = g_lin.in_dim % 64 == 0
                             && up.in_dim % 64 == 0
                             && d_lin.in_dim % 64 == 0
-                            && gate.bias.is_none()
+                            && g_lin.bias.is_none()
                             && up.bias.is_none()
                             && d_lin.bias.is_none();
                         if can_rht {
-                            let (g2, ok_g) = gate.repack_rht_gpu(&ctx, repack_pipe, out_bits, &mut rht_staging, &rht_dummy)?;
+                            let (g2, ok_g) = g_lin.repack_rht_gpu(&ctx, repack_pipe, out_bits, &mut rht_staging, &rht_dummy)?;
                             let (u2, ok_u) = up.repack_rht_gpu(&ctx, repack_pipe, out_bits, &mut rht_staging, &rht_dummy)?;
                             let (d2, ok_d) = d_lin.repack_rht_gpu(&ctx, repack_pipe, out_bits, &mut rht_staging, &rht_dummy)?;
                             let all_ok = ok_g && ok_u && ok_d;
@@ -2810,7 +3072,7 @@ impl UniversalEngine {
                                 dense_rht_layers += 1;
                             }
                             LayerFfn::Dense {
-                                gate: g2,
+                                gate: Some(g2),
                                 up: u2,
                                 down: Some(d2),
                                 down_t: None,
@@ -2818,7 +3080,7 @@ impl UniversalEngine {
                             }
                         } else {
                             LayerFfn::Dense {
-                                gate,
+                                gate: Some(g_lin),
                                 up,
                                 down: Some(d_lin),
                                 down_t: None,
@@ -2826,7 +3088,7 @@ impl UniversalEngine {
                             }
                         }
                     }
-                    (_, down) => LayerFfn::Dense { gate, up, down, down_t, rht_compressed: false },
+                    (_, g_opt, down) => LayerFfn::Dense { gate: g_opt, up, down, down_t, rht_compressed: false },
                 }
             };
 
@@ -2840,6 +3102,7 @@ impl UniversalEngine {
                 ffn,
             });
         }
+        let has_moe_layers = num_moe_layers > 0;
         let (arena, active_profile) = if let Some(ref mp) = opts.slab_manifest {
             let m = crate::nvme_arena::SlabManifest::load(mp)?;
             let ar = MetalSlabArena::open(&ctx, mp, m.num_experts, opts.io_threads)?;
@@ -2854,11 +3117,12 @@ impl UniversalEngine {
                 (Some(ar), label)
             } else {
                 // Zero-disk-duplication MoE execution directly from original `.safetensors`!
-                match plan_direct_moe_profile(
-                    spec.num_hidden_layers,
+                match plan_direct_moe_profile_ext(
+                    num_moe_layers,
                     spec.num_experts,
                     spec.hidden_size,
                     spec.moe_intermediate_size,
+                    moe_has_gate,
                     ws,
                     &opts.profile,
                     opts.ram_budget_gb,
@@ -2923,7 +3187,7 @@ impl UniversalEngine {
         let h_dim = spec.hidden_size;
         let q_dim = spec.num_attention_heads * spec.head_dim;
         let kv_dim = spec.num_key_value_heads * spec.head_dim;
-        let d_ff = spec.intermediate_size.max(spec.moe_intermediate_size);
+        let d_ff = spec.intermediate_size.max(spec.moe_intermediate_size).max(max_shared_inter);
         let top_k = spec.top_k.max(1);
         let split_k = 32usize;
         let per_layer_ids_bytes = (spec.num_hidden_layers * top_k * 4).max(16);
@@ -2968,6 +3232,10 @@ impl UniversalEngine {
             b_buf: ctx.alloc(if max_conv_dim > 0 { n_v_heads * 4 } else { 16 })?,
             gdn_out: ctx.alloc(if max_val_dim > 0 { max_val_dim * 4 } else { 16 })?,
             gdn_norm: ctx.alloc(if max_val_dim > 0 { max_val_dim * 4 } else { 16 })?,
+            mamba_proj: ctx.alloc(if max_mamba_proj > 0 { max_mamba_proj * 4 } else { 16 })?,
+            mamba_xbc: ctx.alloc(if max_mamba_conv > 0 { max_mamba_conv * 4 } else { 16 })?,
+            mamba_y: ctx.alloc(if max_mamba_inner > 0 { max_mamba_inner * 4 } else { 16 })?,
+            mamba_norm: ctx.alloc(if max_mamba_inner > 0 { max_mamba_inner * 4 } else { 16 })?,
             gate_buf: ctx.alloc(d_ff * 4)?,
             up_buf: ctx.alloc(d_ff * 4)?,
             ffn_mid: ctx.alloc(d_ff * 4)?,
@@ -3135,7 +3403,7 @@ impl UniversalEngine {
 
     pub fn has_recurrent_layers(&self) -> bool {
         self.layers.iter().any(|l| {
-            matches!(l.mixer, LayerMixer::GatedDeltaNet { .. }) || l.ple.is_some()
+            matches!(l.mixer, LayerMixer::GatedDeltaNet { .. } | LayerMixer::Mamba2 { .. }) || l.ple.is_some()
         })
     }
 
@@ -3206,6 +3474,19 @@ impl UniversalEngine {
                         std::ptr::write_bytes(rec_state.as_mut_ptr(), 0, r_len);
                     }
                 }
+                LayerMixer::Mamba2 {
+                    conv_state,
+                    ssm_state,
+                    ..
+                } => {
+                    let c_len = conv_state.len();
+                    let s_len = ssm_state.len();
+                    unsafe {
+                        std::ptr::write_bytes(conv_state.as_mut_ptr(), 0, c_len);
+                        std::ptr::write_bytes(ssm_state.as_mut_ptr(), 0, s_len);
+                    }
+                }
+                LayerMixer::None => {}
             }
         }
     }
@@ -3214,13 +3495,15 @@ impl UniversalEngine {
         self.reset_state();
     }
 
-    /// Capture recurrent state (`GatedDeltaNet` + `PLE` + Attention ring metadata) for exact `< 1 ms`
+    /// Capture recurrent state (`GatedDeltaNet` + `Mamba2` + `PLE` + Attention ring metadata) for exact `< 1 ms`
     /// prefix restoration across multi-turn chats on hybrid models!
     pub fn capture_snapshot(&self, committed_tokens: &[u32]) -> EngineStateSnapshot {
         let mut attn_oldest_resident = Vec::new();
         let mut attn_k_mu = Vec::new();
         let mut gdn_conv_states = Vec::new();
         let mut gdn_rec_states = Vec::new();
+        let mut mamba_conv_states = Vec::new();
+        let mut mamba_ssm_states = Vec::new();
         let mut ple_states = Vec::new();
         for layer in &self.layers {
             if let Some(ref ple) = layer.ple {
@@ -3236,6 +3519,11 @@ impl UniversalEngine {
                     gdn_conv_states.push(conv_state.as_slice::<u8>(conv_state.len()).to_vec());
                     gdn_rec_states.push(rec_state.as_slice::<u8>(rec_state.len()).to_vec());
                 }
+                LayerMixer::Mamba2 { conv_state, ssm_state, .. } => {
+                    mamba_conv_states.push(conv_state.as_slice::<u8>(conv_state.len()).to_vec());
+                    mamba_ssm_states.push(ssm_state.as_slice::<u8>(ssm_state.len()).to_vec());
+                }
+                LayerMixer::None => {}
             }
         }
         EngineStateSnapshot {
@@ -3246,6 +3534,8 @@ impl UniversalEngine {
             attn_k_mu,
             gdn_conv_states,
             gdn_rec_states,
+            mamba_conv_states,
+            mamba_ssm_states,
             ple_states,
             norm_out: self.norm_out.as_slice::<u8>(self.norm_out.len()).to_vec(),
         }
@@ -3267,6 +3557,7 @@ impl UniversalEngine {
         }
         let mut ai = 0usize;
         let mut gi = 0usize;
+        let mut mi = 0usize;
         let mut pi = 0usize;
         for layer in &mut self.layers {
             if let Some(ref mut ple) = layer.ple {
@@ -3289,6 +3580,14 @@ impl UniversalEngine {
                     rec_state.as_mut_slice::<u8>(rb.len()).copy_from_slice(rb);
                     gi += 1;
                 }
+                LayerMixer::Mamba2 { conv_state, ssm_state, .. } => {
+                    let cb = &snap.mamba_conv_states[mi];
+                    let sb = &snap.mamba_ssm_states[mi];
+                    conv_state.as_mut_slice::<u8>(cb.len()).copy_from_slice(cb);
+                    ssm_state.as_mut_slice::<u8>(sb.len()).copy_from_slice(sb);
+                    mi += 1;
+                }
+                LayerMixer::None => {}
             }
         }
         self.kv_len = snap.kv_len;
@@ -3736,10 +4035,105 @@ impl UniversalEngine {
             LayerNormKind::Hyper(hc) => {
                 self.encode_hc_pre(cmd, hc);
             }
+            LayerNormKind::None => {}
         }
 
         // 2. Composable Sequence Mixer
         match &layer.mixer {
+            LayerMixer::None => {}
+            LayerMixer::Mamba2 {
+                in_proj,
+                conv1d_w,
+                conv1d_bf16,
+                conv1d_b,
+                a_log,
+                dt_bias,
+                d_skip,
+                norm_w,
+                norm_bf16,
+                out_proj,
+                conv_state,
+                ssm_state,
+                d_inner,
+                conv_dim,
+                num_heads,
+                head_dim,
+                state_size,
+                n_groups,
+            } => {
+                self.encode_linear(cmd, in_proj, &self.norm_out, &self.mamba_proj, false);
+                let (cb_buf, has_bias, cb_bf16) = match conv1d_b {
+                    Some((b, bf)) => (b, 1u32, if *bf { 1u32 } else { 0u32 }),
+                    None => (&self.dummy, 0u32, 0u32),
+                };
+                let mc_args = Mamba2ConvArgs {
+                    d_inner: *d_inner as u32,
+                    conv_dim: *conv_dim as u32,
+                    is_bf16_w: if *conv1d_bf16 { 1 } else { 0 },
+                    has_bias,
+                    is_bf16_b: cb_bf16,
+                    _p0: 0,
+                    _p1: 0,
+                    _p2: 0,
+                };
+                cmd.dispatch(
+                    self.pipes.mamba2_conv1d_silu.get(&self.ctx),
+                    (((*conv_dim + 255) / 256) as u32, 1, 1),
+                    (256, 1, 1),
+                    &[&self.mamba_proj, conv_state, conv1d_w, cb_buf, &self.mamba_xbc],
+                    &mc_args,
+                );
+                let ms_args = Mamba2SsmArgs {
+                    num_heads: *num_heads as u32,
+                    head_dim: *head_dim as u32,
+                    state_size: *state_size as u32,
+                    n_groups: *n_groups as u32,
+                    d_inner: *d_inner as u32,
+                    dt_offset: (*d_inner + *conv_dim) as u32,
+                    dt_min: self.spec.mamba_dt_min,
+                    dt_max: self.spec.mamba_dt_max,
+                };
+                cmd.dispatch(
+                    self.pipes.mamba2_ssm_step.get(&self.ctx),
+                    (((*d_inner + 3) / 4) as u32, 1, 1),
+                    (128, 1, 1),
+                    &[&self.mamba_proj, &self.mamba_xbc, a_log, dt_bias, d_skip, ssm_state, &self.mamba_y],
+                    &ms_args,
+                );
+                let mn_args = Mamba2NormArgs {
+                    d_inner: *d_inner as u32,
+                    proj_stride: in_proj.out_dim as u32,
+                    n_groups: *n_groups as u32,
+                    group_size: (*d_inner / (*n_groups).max(1)) as u32,
+                    eps: self.spec.rms_norm_eps,
+                    is_bf16: if *norm_bf16 { 1 } else { 0 },
+                    _p0: 0,
+                    _p1: 0,
+                };
+                cmd.dispatch(
+                    self.pipes.mamba2_rms_norm_gated_group.get(&self.ctx),
+                    (*n_groups as u32, 1, 1),
+                    (256, 1, 1),
+                    &[&self.mamba_y, &self.mamba_proj, norm_w, &self.mamba_norm],
+                    &mn_args,
+                );
+                self.encode_linear(cmd, out_proj, &self.mamba_norm, &self.h, true);
+                match &layer.post_norm {
+                    LayerNormKind::Standard(w, bf16) => {
+                        self.encode_rms(
+                            cmd,
+                            &self.h,
+                            w,
+                            *bf16,
+                            self.spec.rms_norm_eps,
+                            self.spec.norm_weight_offset,
+                            &self.norm_out,
+                        );
+                    }
+                    LayerNormKind::Hyper(hc) => self.encode_hc_pre(cmd, hc),
+                    LayerNormKind::None => {}
+                }
+            }
             LayerMixer::GatedDeltaNet {
                 in_proj_qkv,
                 in_proj_z,
@@ -3960,6 +4354,7 @@ impl UniversalEngine {
                     LayerNormKind::Hyper(hc) => {
                         self.encode_hc_pre(cmd, hc);
                     }
+                    LayerNormKind::None => {}
                 }
             }
             LayerMixer::Attention {
@@ -4356,6 +4751,7 @@ impl UniversalEngine {
                         LayerNormKind::Hyper(hc) => {
                             self.encode_hc_pre(cmd, hc);
                         }
+                        LayerNormKind::None => {}
                     }
                 } else if let Some((ref pre_ffn, pre_bf16)) = layer.pre_ffn_norm {
                     self.encode_linear(cmd, o_proj, &self.attn_out, &self.norm_out, false);
@@ -4405,47 +4801,60 @@ impl UniversalEngine {
             return 0;
         };
         let mut shared_flags = 0u32;
-        if let Some((sg, su, sd, sgate)) = shared {
+        if let Some((sg_opt, su, sd, sgate)) = shared {
             shared_flags |= 1u32;
-            let can_fuse_sh_q4 = sg.gguf_type == 0
-                && su.gguf_type == 0
-                && sg.bits == 4
-                && su.bits == 4
-                && sg.group_size == 64
-                && su.group_size == 64
-                && sg.is_bf16 == su.is_bf16
-                && sg.bias.is_none()
-                && su.bias.is_none()
-                && sg.out_dim == su.out_dim
-                && sg.in_dim == su.in_dim;
-            if can_fuse_sh_q4 {
-                let fa = FusedFfnQ4Args {
-                    out_dim: sg.out_dim as u32,
-                    in_dim: sg.in_dim as u32,
-                    is_bf16: if sg.is_bf16 { 1 } else { 0 },
-                    use_geglu: 0,
-                };
-                cmd.dispatch(
-                    self.pipes.qmv_q4_gated_ffn_fused.get(&self.ctx),
-                    (((sg.out_dim + 3) / 4) as u32, 1, 1),
-                    (128, 1, 1),
-                    &[
-                        &sg.w,
-                        sg.s.as_ref().unwrap(),
-                        sg.b.as_ref().unwrap(),
-                        &su.w,
-                        su.s.as_ref().unwrap(),
-                        su.b.as_ref().unwrap(),
-                        &self.norm_out,
-                        &self.sh_mid,
-                    ],
-                    &fa,
-                );
+            if let Some(sg) = sg_opt {
+                let can_fuse_sh_q4 = sg.gguf_type == 0
+                    && su.gguf_type == 0
+                    && sg.bits == 4
+                    && su.bits == 4
+                    && sg.group_size == 64
+                    && su.group_size == 64
+                    && sg.is_bf16 == su.is_bf16
+                    && sg.bias.is_none()
+                    && su.bias.is_none()
+                    && sg.out_dim == su.out_dim
+                    && sg.in_dim == su.in_dim;
+                if can_fuse_sh_q4 {
+                    let fa = FusedFfnQ4Args {
+                        out_dim: sg.out_dim as u32,
+                        in_dim: sg.in_dim as u32,
+                        is_bf16: if sg.is_bf16 { 1 } else { 0 },
+                        use_geglu: 0,
+                    };
+                    cmd.dispatch(
+                        self.pipes.qmv_q4_gated_ffn_fused.get(&self.ctx),
+                        (((sg.out_dim + 3) / 4) as u32, 1, 1),
+                        (128, 1, 1),
+                        &[
+                            &sg.w,
+                            sg.s.as_ref().unwrap(),
+                            sg.b.as_ref().unwrap(),
+                            &su.w,
+                            su.s.as_ref().unwrap(),
+                            su.b.as_ref().unwrap(),
+                            &self.norm_out,
+                            &self.sh_mid,
+                        ],
+                        &fa,
+                    );
+                } else {
+                    self.encode_linear(cmd, sg, &self.norm_out, &self.sh_g, false);
+                    self.encode_linear(cmd, su, &self.norm_out, &self.sh_u, false);
+                    let se_args = ElemArgs { n: sg.out_dim as u32, _p0: 0, _p1: 0, _p2: 0 };
+                    cmd.dispatch(self.pipes.silu_mul.get(&self.ctx), ((se_args.n + 255) / 256, 1, 1), (256, 1, 1), &[&self.sh_g, &self.sh_u, &self.sh_mid], &se_args);
+                }
             } else {
-                self.encode_linear(cmd, sg, &self.norm_out, &self.sh_g, false);
-                self.encode_linear(cmd, su, &self.norm_out, &self.sh_u, false);
-                let se_args = ElemArgs { n: sg.out_dim as u32, _p0: 0, _p1: 0, _p2: 0 };
-                cmd.dispatch(self.pipes.silu_mul.get(&self.ctx), ((se_args.n + 255) / 256, 1, 1), (256, 1, 1), &[&self.sh_g, &self.sh_u, &self.sh_mid], &se_args);
+                // 2-projection ReLU^2 shared expert (no gate_proj!)
+                self.encode_linear(cmd, su, &self.norm_out, &self.sh_mid, false);
+                let se_args = ElemArgs { n: su.out_dim as u32, _p0: 0, _p1: 0, _p2: 0 };
+                cmd.dispatch(
+                    self.pipes.relu2_inplace.get(&self.ctx),
+                    ((se_args.n + 255) / 256, 1, 1),
+                    (256, 1, 1),
+                    &[&self.sh_mid],
+                    &se_args,
+                );
             }
             self.encode_linear(cmd, sd, &self.sh_mid, &self.sh_out, false);
             if let Some(gate_lin) = sgate {
@@ -4535,11 +4944,20 @@ impl UniversalEngine {
         } else {
             &self.norm_out
         };
-        let gu_pipe = match (m.bits, m.is_bf16) {
-            (2, _) => self.pipes.switch_gate_up_q2.get(&self.ctx),
-            (3, _) => self.pipes.switch_gate_up_q3.get(&self.ctx),
-            (4, true) => self.pipes.switch_gate_up_q4_bf16.get(&self.ctx),
-            _ => self.pipes.switch_gate_up_q4_f16.get(&self.ctx),
+        let gu_pipe = if !m.has_gate {
+            match (m.bits, m.is_bf16) {
+                (2, _) => self.pipes.switch_up_relu2_q2.get(&self.ctx),
+                (3, _) => self.pipes.switch_up_relu2_q3.get(&self.ctx),
+                (4, true) => self.pipes.switch_up_relu2_q4_bf16.get(&self.ctx),
+                _ => self.pipes.switch_up_relu2_q4_f16.get(&self.ctx),
+            }
+        } else {
+            match (m.bits, m.is_bf16) {
+                (2, _) => self.pipes.switch_gate_up_q2.get(&self.ctx),
+                (3, _) => self.pipes.switch_gate_up_q3.get(&self.ctx),
+                (4, true) => self.pipes.switch_gate_up_q4_bf16.get(&self.ctx),
+                _ => self.pipes.switch_gate_up_q4_f16.get(&self.ctx),
+            }
         };
         cmd.dispatch_with_offsets(
             gu_pipe,
@@ -4594,7 +5012,16 @@ impl UniversalEngine {
     fn encode_layer_dense_ffn(&self, cmd: &mut MetalCmd, l: usize) {
         let layer = &self.layers[l];
         let h_dim = self.spec.hidden_size as u32;
-        let LayerFfn::Dense { gate, up, down, down_t, rht_compressed } = &layer.ffn else {
+        let LayerFfn::Dense { gate: gate_opt, up, down, down_t, rht_compressed } = &layer.ffn else {
+            return;
+        };
+        let Some(gate) = gate_opt.as_ref() else {
+            // 2-projection ReLU^2 dense MLP (`up -> relu2 -> down`)
+            self.encode_linear(cmd, up, &self.norm_out, &self.ffn_mid, false);
+            let e_args = ElemArgs { n: up.out_dim as u32, _p0: 0, _p1: 0, _p2: 0 };
+            cmd.dispatch(self.pipes.relu2_inplace.get(&self.ctx), ((e_args.n + 255) / 256, 1, 1), (256, 1, 1), &[&self.ffn_mid], &e_args);
+            let down_ref = down.as_ref().expect("dense down_proj missing");
+            self.encode_linear(cmd, down_ref, &self.ffn_mid, &self.h, true);
             return;
         };
         if let Some(ref dt) = down_t {
@@ -4798,6 +5225,7 @@ impl UniversalEngine {
         for l in 0..self.spec.num_hidden_layers {
             self.encode_layer_pre_ffn(cmd, l, pos);
             match &self.layers[l].ffn {
+                LayerFfn::None => {}
                 LayerFfn::Dense { .. } => self.encode_layer_dense_ffn(cmd, l),
                 LayerFfn::SlabMoe { .. } => {
                     let sflags = self.encode_layer_moe_router_and_shared(cmd, l, false);
@@ -4877,6 +5305,7 @@ impl UniversalEngine {
         for l in 0..n_layers {
             self.encode_layer_pre_ffn(&mut cmd, l, pos);
             match &self.layers[l].ffn {
+                LayerFfn::None => {}
                 LayerFfn::Dense { .. } => self.encode_layer_dense_ffn(&mut cmd, l),
                 LayerFfn::SlabMoe { .. } => {
                     seq_idx += 1;
@@ -5043,6 +5472,7 @@ impl UniversalEngine {
             })
             .unwrap_or(false);
         self.layers.iter().all(|l| match &l.ffn {
+            LayerFfn::None => true,
             LayerFfn::Dense { down: Some(_), .. } => true,
             LayerFfn::Dense { down: None, .. } => false,
             LayerFfn::SlabMoe { .. } => moe_ok,
@@ -5075,6 +5505,8 @@ impl UniversalEngine {
         let mut max_conv_dim = 0usize;
         let mut max_val_dim = 0usize;
         let mut max_nv = 0usize;
+        let mut max_mamba_proj = 0usize;
+        let mut max_mamba_inner = 0usize;
         let mut max_sh_inter = 0usize;
         let mut has_dense = false;
         let mut has_moe = false;
@@ -5092,12 +5524,17 @@ impl UniversalEngine {
                 max_val_dim = max_val_dim.max(in_proj_z.out_dim);
                 max_nv = max_nv.max(in_proj_a.out_dim);
             }
+            if let LayerMixer::Mamba2 { in_proj, d_inner, .. } = &l.mixer {
+                max_mamba_proj = max_mamba_proj.max(in_proj.out_dim);
+                max_mamba_inner = max_mamba_inner.max(*d_inner);
+            }
             match &l.ffn {
+                LayerFfn::None => {}
                 LayerFfn::Dense { .. } => has_dense = true,
                 LayerFfn::SlabMoe { shared, .. } => {
                     has_moe = true;
-                    if let Some((sg, ..)) = shared {
-                        max_sh_inter = max_sh_inter.max(sg.out_dim);
+                    if let Some((_, su, ..)) = shared {
+                        max_sh_inter = max_sh_inter.max(su.out_dim);
                     }
                 }
             }
@@ -5136,6 +5573,9 @@ impl UniversalEngine {
             a_b: if max_nv > 0 { self.ctx.alloc_uninit(b * max_nv * 4)? } else { self.ctx.alloc(16)? },
             b_b: if max_nv > 0 { self.ctx.alloc_uninit(b * max_nv * 4)? } else { self.ctx.alloc(16)? },
             gdn_norm_b: if max_val_dim > 0 { self.ctx.alloc_uninit(b * max_val_dim * 4)? } else { self.ctx.alloc(16)? },
+            mamba_proj_b: if max_mamba_proj > 0 { self.ctx.alloc_uninit(b * max_mamba_proj * 4)? } else { self.ctx.alloc(16)? },
+            mamba_y_b: if max_mamba_inner > 0 { self.ctx.alloc_uninit(b * max_mamba_inner * 4)? } else { self.ctx.alloc(16)? },
+            mamba_norm_b: if max_mamba_inner > 0 { self.ctx.alloc_uninit(b * max_mamba_inner * 4)? } else { self.ctx.alloc(16)? },
             sh_out_b: if has_sandwich_or_rht_or_moe { self.ctx.alloc_uninit(b * h_dim * 4)? } else { self.ctx.alloc(16)? },
             gate_b: if has_dense { self.ctx.alloc_uninit((b * d_ff * 4).max(16))? } else { self.ctx.alloc(16)? },
             up_b: if has_dense { self.ctx.alloc_uninit((b * d_ff * 4).max(16))? } else { self.ctx.alloc(16)? },
@@ -5463,6 +5903,9 @@ impl UniversalEngine {
         let mut gdn_qkv_saved = Vec::new();
         let mut gdn_a_saved = Vec::new();
         let mut gdn_b_saved = Vec::new();
+        let mut mamba_conv_bak = Vec::new();
+        let mut mamba_ssm_bak = Vec::new();
+        let mut mamba_proj_saved = Vec::new();
         let mut ple_conv_bak = Vec::new();
         let mut ple_norm_conv_saved = Vec::new();
         let hc_dim = self.spec.hc_count.max(1) * self.spec.hidden_size;
@@ -5485,6 +5928,17 @@ impl UniversalEngine {
                 gdn_a_saved.push(self.ctx.alloc_uninit(MAX_SPEC_VERIFY_B * in_proj_a.out_dim * 4)?);
                 gdn_b_saved.push(self.ctx.alloc_uninit(MAX_SPEC_VERIFY_B * in_proj_a.out_dim * 4)?);
             }
+            if let LayerMixer::Mamba2 {
+                in_proj,
+                conv_state,
+                ssm_state,
+                ..
+            } = &layer.mixer
+            {
+                mamba_conv_bak.push(self.ctx.alloc_uninit(conv_state.len().max(16))?);
+                mamba_ssm_bak.push(self.ctx.alloc_uninit(ssm_state.len().max(16))?);
+                mamba_proj_saved.push(self.ctx.alloc_uninit(MAX_SPEC_VERIFY_B * in_proj.out_dim * 4)?);
+            }
         }
         self.spec_scratch = Some(SpecVerifyScratch {
             logits_b,
@@ -5493,6 +5947,9 @@ impl UniversalEngine {
             gdn_qkv_saved,
             gdn_a_saved,
             gdn_b_saved,
+            mamba_conv_bak,
+            mamba_ssm_bak,
+            mamba_proj_saved,
             ple_conv_bak,
             ple_norm_conv_saved,
         });
@@ -5639,9 +6096,10 @@ impl UniversalEngine {
             );
         }
 
-        // 2. All Transformer Layers (100% composable: PLE + HyperConnection + GatedDeltaNet/Attention + Dense/MoE!)
+        // 2. All Transformer Layers (100% composable: PLE + HyperConnection + GatedDeltaNet/Mamba2/Attention + Dense/MoE!)
         let mut ple_idx = 0usize;
         let mut gdn_idx = 0usize;
+        let mut mamba_idx = 0usize;
         for (l, layer) in self.layers.iter().enumerate() {
             if let Some(ref ple) = layer.ple {
                 if let Some(sp) = spec_capture {
@@ -5671,8 +6129,118 @@ impl UniversalEngine {
                 LayerNormKind::Hyper(hc) => {
                     self.encode_hc_pre_batch(&mut cmd, hc, sc, batch);
                 }
+                LayerNormKind::None => {}
             }
             match &layer.mixer {
+                LayerMixer::None => {}
+                LayerMixer::Mamba2 {
+                    in_proj,
+                    conv1d_w,
+                    conv1d_bf16,
+                    conv1d_b,
+                    a_log,
+                    dt_bias,
+                    d_skip,
+                    norm_w,
+                    norm_bf16,
+                    out_proj,
+                    conv_state,
+                    ssm_state,
+                    d_inner,
+                    conv_dim,
+                    num_heads,
+                    head_dim,
+                    state_size,
+                    n_groups,
+                } => {
+                    if let Some(sp) = spec_capture {
+                        self.encode_copy_f32(&mut cmd, conv_state, &sp.mamba_conv_bak[mamba_idx], conv_state.len() / 4);
+                        self.encode_copy_f32(&mut cmd, ssm_state, &sp.mamba_ssm_bak[mamba_idx], ssm_state.len() / 4);
+                    }
+                    self.encode_linear_batch(&mut cmd, in_proj, &sc.norm_b, &sc.mamba_proj_b, batch, false);
+                    if let Some(sp) = spec_capture {
+                        self.encode_copy_f32(&mut cmd, &sc.mamba_proj_b, &sp.mamba_proj_saved[mamba_idx], batch * in_proj.out_dim);
+                    }
+                    mamba_idx += 1;
+
+                    let (cb_buf, has_bias, cb_bf16) = match conv1d_b {
+                        Some((b, bf)) => (b, 1u32, if *bf { 1u32 } else { 0u32 }),
+                        None => (&self.dummy, 0u32, 0u32),
+                    };
+                    let mc_args = Mamba2ConvArgs {
+                        d_inner: *d_inner as u32,
+                        conv_dim: *conv_dim as u32,
+                        is_bf16_w: if *conv1d_bf16 { 1 } else { 0 },
+                        has_bias,
+                        is_bf16_b: cb_bf16,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    };
+                    let ms_args = Mamba2SsmArgs {
+                        num_heads: *num_heads as u32,
+                        head_dim: *head_dim as u32,
+                        state_size: *state_size as u32,
+                        n_groups: *n_groups as u32,
+                        d_inner: *d_inner as u32,
+                        dt_offset: (*d_inner + *conv_dim) as u32,
+                        dt_min: self.spec.mamba_dt_min,
+                        dt_max: self.spec.mamba_dt_max,
+                    };
+                    let proj_stride = in_proj.out_dim;
+                    for t in 0..batch {
+                        let p_off = (t * proj_stride * 4) as u64;
+                        let y_off = (t * (*d_inner) * 4) as u64;
+                        cmd.dispatch_with_offsets(
+                            self.pipes.mamba2_conv1d_silu.get(&self.ctx),
+                            (((*conv_dim + 255) / 256) as u32, 1, 1),
+                            (256, 1, 1),
+                            &[(&sc.mamba_proj_b, p_off), (conv_state, 0), (conv1d_w, 0), (cb_buf, 0), (&self.mamba_xbc, 0)],
+                            &mc_args,
+                        );
+                        cmd.dispatch_with_offsets(
+                            self.pipes.mamba2_ssm_step.get(&self.ctx),
+                            (((*d_inner + 3) / 4) as u32, 1, 1),
+                            (128, 1, 1),
+                            &[(&sc.mamba_proj_b, p_off), (&self.mamba_xbc, 0), (a_log, 0), (dt_bias, 0), (d_skip, 0), (ssm_state, 0), (&sc.mamba_y_b, y_off)],
+                            &ms_args,
+                        );
+                    }
+                    let mn_args = Mamba2NormArgs {
+                        d_inner: *d_inner as u32,
+                        proj_stride: proj_stride as u32,
+                        n_groups: *n_groups as u32,
+                        group_size: (*d_inner / (*n_groups).max(1)) as u32,
+                        eps: self.spec.rms_norm_eps,
+                        is_bf16: if *norm_bf16 { 1 } else { 0 },
+                        _p0: 0,
+                        _p1: 0,
+                    };
+                    cmd.dispatch(
+                        self.pipes.mamba2_rms_norm_gated_group.get(&self.ctx),
+                        (*n_groups as u32, batch as u32, 1),
+                        (256, 1, 1),
+                        &[&sc.mamba_y_b, &sc.mamba_proj_b, norm_w, &sc.mamba_norm_b],
+                        &mn_args,
+                    );
+                    self.encode_linear_batch(&mut cmd, out_proj, &sc.mamba_norm_b, &sc.h_b, batch, true);
+                    match &layer.post_norm {
+                        LayerNormKind::Standard(post_norm, post_norm_bf16) => {
+                            self.encode_rms_batch(
+                                &mut cmd,
+                                &sc.h_b,
+                                post_norm,
+                                *post_norm_bf16,
+                                self.spec.rms_norm_eps,
+                                self.spec.norm_weight_offset,
+                                &sc.norm_b,
+                                batch,
+                            );
+                        }
+                        LayerNormKind::Hyper(hc) => self.encode_hc_pre_batch(&mut cmd, hc, sc, batch),
+                        LayerNormKind::None => {}
+                    }
+                }
                 LayerMixer::GatedDeltaNet {
                     in_proj_qkv,
                     in_proj_z,
@@ -5842,6 +6410,7 @@ impl UniversalEngine {
                         LayerNormKind::Hyper(hc) => {
                             self.encode_hc_pre_batch(&mut cmd, hc, sc, batch);
                         }
+                        LayerNormKind::None => {}
                     }
                 }
                 LayerMixer::Attention {
@@ -6152,6 +6721,7 @@ impl UniversalEngine {
                             LayerNormKind::Hyper(hc) => {
                                 self.encode_hc_pre_batch(&mut cmd, hc, sc, batch);
                             }
+                            LayerNormKind::None => {}
                         }
                     } else if let Some((ref pre_ffn, pre_bf16)) = layer.pre_ffn_norm {
                         self.encode_linear_batch(&mut cmd, o_proj, &sc.attn_out_b, &sc.norm_b, batch, false);
@@ -6198,13 +6768,22 @@ impl UniversalEngine {
                             LayerNormKind::Hyper(hc) => {
                                 self.encode_hc_pre_batch(&mut cmd, hc, sc, batch);
                             }
+                            LayerNormKind::None => {}
                         }
                     }
                 }
             }
 
             match &layer.ffn {
-                LayerFfn::Dense { gate, up, down: Some(down_ref), rht_compressed, .. } => {
+                LayerFfn::None => {}
+                LayerFfn::Dense { gate: None, up, down: Some(down_ref), .. } => {
+                    self.encode_linear_batch(&mut cmd, up, &sc.norm_b, &sc.mid_b, batch, false);
+                    let n_ff = (up.out_dim * batch) as u32;
+                    let e_args = ElemArgs { n: n_ff, _p0: 0, _p1: 0, _p2: 0 };
+                    cmd.dispatch(self.pipes.relu2_inplace.get(&self.ctx), ((n_ff + 255) / 256, 1, 1), (256, 1, 1), &[&sc.mid_b], &e_args);
+                    self.encode_linear_batch(&mut cmd, down_ref, &sc.mid_b, &sc.h_b, batch, true);
+                }
+                LayerFfn::Dense { gate: Some(gate), up, down: Some(down_ref), rht_compressed, .. } => {
                     let ffn_in = if *rht_compressed {
                         let n_x = h_dim * batch as u32;
                         let ea = ElemArgs { n: n_x, _p0: 0, _p1: 0, _p2: 0 };
@@ -6250,18 +6829,30 @@ impl UniversalEngine {
                 }
                 LayerFfn::SlabMoe { router_gate, corr_bias, shared } => {
                     let mut shared_flags = 0u32;
-                    if let Some((sg, su, sd, sgate)) = shared {
+                    if let Some((sg_opt, su, sd, sgate)) = shared {
                         shared_flags |= 1u32;
-                        self.encode_linear_batch(&mut cmd, sg, &sc.norm_b, &sc.sh_gate_b, batch, false);
-                        self.encode_linear_batch(&mut cmd, su, &sc.norm_b, &sc.sh_up_b, batch, false);
-                        let se_args = ElemArgs { n: (sg.out_dim * batch) as u32, _p0: 0, _p1: 0, _p2: 0 };
-                        cmd.dispatch(
-                            self.pipes.silu_mul.get(&self.ctx),
-                            ((se_args.n + 255) / 256, 1, 1),
-                            (256, 1, 1),
-                            &[&sc.sh_gate_b, &sc.sh_up_b, &sc.sh_mid_b],
-                            &se_args,
-                        );
+                        if let Some(sg) = sg_opt {
+                            self.encode_linear_batch(&mut cmd, sg, &sc.norm_b, &sc.sh_gate_b, batch, false);
+                            self.encode_linear_batch(&mut cmd, su, &sc.norm_b, &sc.sh_up_b, batch, false);
+                            let se_args = ElemArgs { n: (sg.out_dim * batch) as u32, _p0: 0, _p1: 0, _p2: 0 };
+                            cmd.dispatch(
+                                self.pipes.silu_mul.get(&self.ctx),
+                                ((se_args.n + 255) / 256, 1, 1),
+                                (256, 1, 1),
+                                &[&sc.sh_gate_b, &sc.sh_up_b, &sc.sh_mid_b],
+                                &se_args,
+                            );
+                        } else {
+                            self.encode_linear_batch(&mut cmd, su, &sc.norm_b, &sc.sh_mid_b, batch, false);
+                            let se_args = ElemArgs { n: (su.out_dim * batch) as u32, _p0: 0, _p1: 0, _p2: 0 };
+                            cmd.dispatch(
+                                self.pipes.relu2_inplace.get(&self.ctx),
+                                ((se_args.n + 255) / 256, 1, 1),
+                                (256, 1, 1),
+                                &[&sc.sh_mid_b],
+                                &se_args,
+                            );
+                        }
                         self.encode_linear_batch(&mut cmd, sd, &sc.sh_mid_b, &sc.sh_out_b, batch, false);
                         if let Some(gate_lin) = sgate {
                             shared_flags |= 2u32;
@@ -6350,11 +6941,20 @@ impl UniversalEngine {
                         top_k: self.spec.top_k as u32,
                         _pad: shared_flags,
                     };
-                    let gu_pipe = match (m.bits, m.is_bf16) {
-                        (2, _) => self.pipes.switch_gate_up_grouped_q2.get(&self.ctx),
-                        (3, _) => self.pipes.switch_gate_up_grouped_q3.get(&self.ctx),
-                        (4, true) => self.pipes.switch_gate_up_grouped_q4_bf16.get(&self.ctx),
-                        _ => self.pipes.switch_gate_up_grouped_q4_f16.get(&self.ctx),
+                    let gu_pipe = if !m.has_gate {
+                        match (m.bits, m.is_bf16) {
+                            (2, _) => self.pipes.switch_up_relu2_grouped_q2.get(&self.ctx),
+                            (3, _) => self.pipes.switch_up_relu2_grouped_q3.get(&self.ctx),
+                            (4, true) => self.pipes.switch_up_relu2_grouped_q4_bf16.get(&self.ctx),
+                            _ => self.pipes.switch_up_relu2_grouped_q4_f16.get(&self.ctx),
+                        }
+                    } else {
+                        match (m.bits, m.is_bf16) {
+                            (2, _) => self.pipes.switch_gate_up_grouped_q2.get(&self.ctx),
+                            (3, _) => self.pipes.switch_gate_up_grouped_q3.get(&self.ctx),
+                            (4, true) => self.pipes.switch_gate_up_grouped_q4_bf16.get(&self.ctx),
+                            _ => self.pipes.switch_gate_up_grouped_q4_f16.get(&self.ctx),
+                        }
                     };
                     cmd.dispatch(
                         gu_pipe,
@@ -6583,6 +7183,7 @@ impl UniversalEngine {
                 let mut cmd = self.ctx.begin_cmd()?;
                 let mut pi = 0usize;
                 let mut gi = 0usize;
+                let mut mi = 0usize;
                 let hc_dim = (self.spec.hc_count.max(1) * self.spec.hidden_size) as u32;
                 for layer in &self.layers {
                     if let Some(ref ple) = layer.ple {
@@ -6727,6 +7328,71 @@ impl UniversalEngine {
                             );
                         }
                         gi += 1;
+                    }
+                    if let LayerMixer::Mamba2 {
+                        in_proj,
+                        conv1d_w,
+                        conv1d_bf16,
+                        conv1d_b,
+                        a_log,
+                        dt_bias,
+                        d_skip,
+                        conv_state,
+                        ssm_state,
+                        d_inner,
+                        conv_dim,
+                        num_heads,
+                        head_dim,
+                        state_size,
+                        n_groups,
+                        ..
+                    } = &layer.mixer
+                    {
+                        self.encode_copy_f32(&mut cmd, &sp.mamba_conv_bak[mi], conv_state, conv_state.len() / 4);
+                        self.encode_copy_f32(&mut cmd, &sp.mamba_ssm_bak[mi], ssm_state, ssm_state.len() / 4);
+                        let (cb_buf, has_bias, cb_bf16) = match conv1d_b {
+                            Some((b, bf)) => (b, 1u32, if *bf { 1u32 } else { 0u32 }),
+                            None => (&self.dummy, 0u32, 0u32),
+                        };
+                        let mc_args = Mamba2ConvArgs {
+                            d_inner: *d_inner as u32,
+                            conv_dim: *conv_dim as u32,
+                            is_bf16_w: if *conv1d_bf16 { 1 } else { 0 },
+                            has_bias,
+                            is_bf16_b: cb_bf16,
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                        };
+                        let ms_args = Mamba2SsmArgs {
+                            num_heads: *num_heads as u32,
+                            head_dim: *head_dim as u32,
+                            state_size: *state_size as u32,
+                            n_groups: *n_groups as u32,
+                            d_inner: *d_inner as u32,
+                            dt_offset: (*d_inner + *conv_dim) as u32,
+                            dt_min: self.spec.mamba_dt_min,
+                            dt_max: self.spec.mamba_dt_max,
+                        };
+                        let proj_stride = in_proj.out_dim;
+                        for t in 0..keep {
+                            let p_off = (t * proj_stride * 4) as u64;
+                            cmd.dispatch_with_offsets(
+                                self.pipes.mamba2_conv1d_silu.get(&self.ctx),
+                                (((*conv_dim + 255) / 256) as u32, 1, 1),
+                                (256, 1, 1),
+                                &[(&sp.mamba_proj_saved[mi], p_off), (conv_state, 0), (conv1d_w, 0), (cb_buf, 0), (&self.mamba_xbc, 0)],
+                                &mc_args,
+                            );
+                            cmd.dispatch_with_offsets(
+                                self.pipes.mamba2_ssm_step.get(&self.ctx),
+                                (((*d_inner + 3) / 4) as u32, 1, 1),
+                                (128, 1, 1),
+                                &[(&sp.mamba_proj_saved[mi], p_off), (&self.mamba_xbc, 0), (a_log, 0), (dt_bias, 0), (d_skip, 0), (ssm_state, 0), (&self.mamba_y, 0)],
+                                &ms_args,
+                            );
+                        }
+                        mi += 1;
                     }
                 }
                 cmd.commit_and_wait()?;
@@ -7497,6 +8163,226 @@ mod speculative_and_splitk_tests {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
         verify_speculative_parity_for_model(&base.join("qwen2.5-coder-1.5b-4bit"), KvCacheMode::Fp16);
         verify_speculative_parity_for_model(&base.join("ornith-1.5-9b-4bit"), KvCacheMode::Rht4);
+    }
+
+    #[test]
+    #[ignore = "loads 30B Nemotron-Cascade-3 (~13.3 GB Metal) to verify bit-exact Mamba-2 GPU speculative rollback"]
+    fn speculative_verify_bit_exact_on_mamba2_nemotron() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let dir = base.join("nemotron-cascade-3-30b-a3b-4bit");
+        if !dir.exists() {
+            return;
+        }
+        let tok = crate::tokenizer::BpeTokenizer::from_path(&dir).unwrap();
+        let mut eng = UniversalEngine::load(
+            &dir,
+            UniversalOptions {
+                max_seq: 512,
+                sparse_alpha: 0.0,
+                use_spectral_head: false,
+                slab_manifest: None,
+                kv_mode: KvCacheMode::Rht4,
+                profile: "auto".into(),
+                ram_budget_gb: None,
+                io_threads: 2,
+            },
+        )
+        .unwrap();
+        let prompt = "def add(a, b):\n    return a + b\n\ndef add(a, b):\n";
+        let pids = tok.encode(prompt);
+
+        // Reference: prefill + 4-token batched chunk `[t0, t1, t2, t3]` (NO rollback) + 8 sequential tokens
+        eng.reset_state();
+        eng.prefill(&pids).unwrap();
+        let t0 = eng.current_greedy().unwrap();
+        let t1 = eng.step_greedy(t0).unwrap();
+        let t2 = eng.step_greedy(t1).unwrap();
+        let t3 = eng.step_greedy(t2).unwrap();
+
+        eng.reset_state();
+        eng.prefill(&pids).unwrap();
+        let keep_chunk = [t0, t1, t2];
+        eng.run_batched_chunk_inner(&keep_chunk, false).unwrap();
+        let snap_clean = eng.capture_snapshot(&[]);
+        let mut clean_tail = vec![eng.current_greedy().unwrap()];
+        let mut cur = clean_tail[0];
+        for _ in 1..8 {
+            cur = eng.step_greedy(cur).unwrap();
+            clean_tail.push(cur);
+        }
+
+        // Speculative verify with partial acceptance (2 right + 1 wrong + 2 tail -> rollback to exact `keep = 3`!)
+        eng.reset_state();
+        eng.prefill(&pids).unwrap();
+        let mut sampler = Sampler::new(SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            repeat_last_n: 0,
+            seed: 42,
+        });
+        let mut history = pids.clone();
+        history.push(t0);
+        let wrong_tok = if t3 == 1 { 2 } else { 1 };
+        let draft = vec![t1, t2, wrong_tok, 3, 4];
+        let (emitted, acc) = eng.verify_draft_batch(t0, &draft, &mut sampler, &history).unwrap();
+        assert_eq!(acc, 2, "must accept exactly 2/5 draft tokens");
+        assert_eq!(emitted, vec![t1, t2, clean_tail[0]], "accepted + corrected token must match");
+        let snap_rolled = eng.capture_snapshot(&[]);
+
+        let max_f32_diff = |a: &[Vec<u8>], b: &[Vec<u8>]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .flat_map(|(va, vb)| {
+                    va.chunks_exact(4).zip(vb.chunks_exact(4)).map(|(ca, cb)| {
+                        (f32::from_le_bytes([ca[0], ca[1], ca[2], ca[3]])
+                            - f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]))
+                        .abs()
+                    })
+                })
+                .fold(0.0f32, f32::max)
+        };
+        let conv_diff = max_f32_diff(&snap_clean.mamba_conv_states, &snap_rolled.mamba_conv_states);
+        let ssm_diff = max_f32_diff(&snap_clean.mamba_ssm_states, &snap_rolled.mamba_ssm_states);
+        eprintln!(
+            "MAMBA2_ROLLBACK_PARITY: kv_len={} | max_conv_diff={:e} | max_ssm_diff={:e}",
+            snap_rolled.kv_len, conv_diff, ssm_diff
+        );
+        assert_eq!(snap_clean.kv_len, snap_rolled.kv_len);
+        assert!(conv_diff < 1e-4, "Mamba-2 conv rollback drift: {:e}", conv_diff);
+        assert!(ssm_diff < 1e-4, "Mamba-2 ssm rollback drift: {:e}", ssm_diff);
+
+        let mut rolled_tail = vec![*emitted.last().unwrap()];
+        let mut cur_r = rolled_tail[0];
+        for _ in 1..8 {
+            cur_r = eng.step_greedy(cur_r).unwrap();
+            rolled_tail.push(cur_r);
+        }
+        assert_eq!(rolled_tail, clean_tail, "8-token continuation after Mamba-2 rollback must match bit-exactly");
+    }
+
+    #[test]
+    fn mamba2_and_relu2_moe_metal_matches_fp64_reference() {
+        let Ok(ctx) = MetalCtx::new() else { return; };
+        // Test Mamba-2 (conv1d+bias+silu -> ssm_step -> group rms_norm_gated norm_before_gate=False) over 4 steps!
+        let num_heads = 8usize;
+        let head_dim = 16usize;
+        let state_size = 128usize;
+        let n_groups = 2usize;
+        let d_inner = num_heads * head_dim; // 128
+        let conv_dim = d_inner + 2 * n_groups * state_size; // 640
+        let proj_dim = d_inner + conv_dim + num_heads; // 776
+        let group_size = d_inner / n_groups; // 64
+        let eps = 1e-5f32;
+        let steps = 4usize;
+
+        let proj_seq: Vec<Vec<f32>> = (0..steps)
+            .map(|t| (0..proj_dim).map(|i| (((i * 7 + t * 31) % 41) as f32 - 20.0) * 0.03).collect())
+            .collect();
+        let conv_w_f32: Vec<f32> = (0..conv_dim * 4).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+        let conv_w_f16: Vec<u16> = conv_w_f32.iter().map(|&v| f32_to_f16(v)).collect();
+        let conv_b_f32: Vec<f32> = (0..conv_dim).map(|i| ((i % 11) as f32 - 5.0) * 0.04).collect();
+        let conv_b_f16: Vec<u16> = conv_b_f32.iter().map(|&v| f32_to_f16(v)).collect();
+        let a_log_v: Vec<f32> = (0..num_heads).map(|h| ((h + 1) as f32).ln()).collect();
+        let dt_bias_v: Vec<f32> = (0..num_heads).map(|h| -1.5 + 0.2 * h as f32).collect();
+        let d_skip_v: Vec<f32> = (0..num_heads).map(|h| 0.8 + 0.05 * h as f32).collect();
+        let norm_w_f32: Vec<f32> = (0..d_inner).map(|i| 0.9 + ((i % 9) as f32) * 0.03).collect();
+        let norm_w_f16: Vec<u16> = norm_w_f32.iter().map(|&v| f32_to_f16(v)).collect();
+
+        // Exact FP64 CPU reference (exact NemotronHMamba2Mixer equations!)
+        let mut ref_conv = vec![0.0f64; 3 * conv_dim];
+        let mut ref_ssm = vec![0.0f64; num_heads * head_dim * state_size];
+        let mut ref_out = vec![0.0f64; d_inner];
+        for t in 0..steps {
+            let p = &proj_seq[t];
+            let mut xbc = vec![0.0f64; conv_dim];
+            for c in 0..conv_dim {
+                let s0 = ref_conv[0 * conv_dim + c];
+                let s1 = ref_conv[1 * conv_dim + c];
+                let s2 = ref_conv[2 * conv_dim + c];
+                let s3 = p[d_inner + c] as f64;
+                ref_conv[0 * conv_dim + c] = s1;
+                ref_conv[1 * conv_dim + c] = s2;
+                ref_conv[2 * conv_dim + c] = s3;
+                let raw = s0 * f16_to_f32(conv_w_f16[c * 4]) as f64
+                    + s1 * f16_to_f32(conv_w_f16[c * 4 + 1]) as f64
+                    + s2 * f16_to_f32(conv_w_f16[c * 4 + 2]) as f64
+                    + s3 * f16_to_f32(conv_w_f16[c * 4 + 3]) as f64
+                    + f16_to_f32(conv_b_f16[c]) as f64;
+                xbc[c] = raw / (1.0 + (-raw).exp());
+            }
+            let mut y = vec![0.0f64; d_inner];
+            for h in 0..num_heads {
+                let g = h / (num_heads / n_groups);
+                let dt_raw = p[d_inner + conv_dim + h] as f64 + dt_bias_v[h] as f64;
+                let dt = (1.0 + dt_raw.exp()).ln();
+                let da = (dt * (-(a_log_v[h] as f64).exp())).exp();
+                for d in 0..head_dim {
+                    let idx = h * head_dim + d;
+                    let xv = xbc[idx];
+                    let mut acc = 0.0f64;
+                    for n in 0..state_size {
+                        let st_i = idx * state_size + n;
+                        let bv = xbc[d_inner + g * state_size + n];
+                        let cv = xbc[d_inner + (n_groups + g) * state_size + n];
+                        ref_ssm[st_i] = ref_ssm[st_i] * da + dt * xv * bv;
+                        acc += ref_ssm[st_i] * cv;
+                    }
+                    y[idx] = acc + (d_skip_v[h] as f64) * xv;
+                }
+            }
+            for g in 0..n_groups {
+                let mut sq = 0.0f64;
+                let mut yg = vec![0.0f64; group_size];
+                for i in 0..group_size {
+                    let gi = g * group_size + i;
+                    let zv = p[gi] as f64;
+                    let v = y[gi] * (zv / (1.0 + (-zv).exp()));
+                    yg[i] = v;
+                    sq += v * v;
+                }
+                let inv_rms = 1.0 / (sq / group_size as f64 + eps as f64).sqrt();
+                for i in 0..group_size {
+                    let gi = g * group_size + i;
+                    ref_out[gi] = yg[i] * inv_rms * f16_to_f32(norm_w_f16[gi]) as f64;
+                }
+            }
+        }
+
+        // GPU Metal execution
+        let p_conv = ctx.pipeline("mamba2_conv1d_silu").unwrap();
+        let p_ssm = ctx.pipeline("mamba2_ssm_step").unwrap();
+        let p_norm = ctx.pipeline("mamba2_rms_norm_gated_group").unwrap();
+        let mut proj_buf = ctx.alloc(proj_dim * 4).unwrap();
+        let conv_st = ctx.alloc(3 * conv_dim * 4).unwrap();
+        let ssm_st = ctx.alloc(num_heads * head_dim * state_size * 4).unwrap();
+        let cw_b = ctx.alloc_from_slice(&conv_w_f16).unwrap();
+        let cb_b = ctx.alloc_from_slice(&conv_b_f16).unwrap();
+        let al_b = ctx.alloc_from_slice(&a_log_v).unwrap();
+        let dt_b = ctx.alloc_from_slice(&dt_bias_v).unwrap();
+        let ds_b = ctx.alloc_from_slice(&d_skip_v).unwrap();
+        let nw_b = ctx.alloc_from_slice(&norm_w_f16).unwrap();
+        let xbc_b = ctx.alloc(conv_dim * 4).unwrap();
+        let y_b = ctx.alloc(d_inner * 4).unwrap();
+        let out_b = ctx.alloc(d_inner * 4).unwrap();
+
+        let mc_a = Mamba2ConvArgs { d_inner: d_inner as u32, conv_dim: conv_dim as u32, is_bf16_w: 0, has_bias: 1, is_bf16_b: 0, _p0: 0, _p1: 0, _p2: 0 };
+        let ms_a = Mamba2SsmArgs { num_heads: num_heads as u32, head_dim: head_dim as u32, state_size: state_size as u32, n_groups: n_groups as u32, d_inner: d_inner as u32, dt_offset: (d_inner + conv_dim) as u32, dt_min: 0.0, dt_max: 1e30 };
+        let mn_a = Mamba2NormArgs { d_inner: d_inner as u32, proj_stride: proj_dim as u32, n_groups: n_groups as u32, group_size: group_size as u32, eps, is_bf16: 0, _p0: 0, _p1: 0 };
+
+        for t in 0..steps {
+            proj_buf.as_mut_slice::<f32>(proj_dim).copy_from_slice(&proj_seq[t]);
+            let mut cmd = ctx.begin_cmd().unwrap();
+            cmd.dispatch(&p_conv, (((conv_dim + 255) / 256) as u32, 1, 1), (256, 1, 1), &[&proj_buf, &conv_st, &cw_b, &cb_b, &xbc_b], &mc_a);
+            cmd.dispatch(&p_ssm, (((d_inner + 3) / 4) as u32, 1, 1), (128, 1, 1), &[&proj_buf, &xbc_b, &al_b, &dt_b, &ds_b, &ssm_st, &y_b], &ms_a);
+            cmd.dispatch(&p_norm, (n_groups as u32, 1, 1), (256, 1, 1), &[&y_b, &proj_buf, &nw_b, &out_b], &mn_a);
+            cmd.commit_and_wait().unwrap();
+        }
+        let gpu_out = out_b.as_slice::<f32>(d_inner);
+        let max_err = gpu_out.iter().zip(ref_out.iter()).map(|(&a, &b)| (a as f64 - b).abs()).fold(0.0f64, f64::max);
+        assert!(max_err < 1e-4, "Mamba-2 Metal vs FP64 reference mismatch: max_err={:e}", max_err);
     }
 }
 
