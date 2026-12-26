@@ -1,0 +1,276 @@
+{
+  "n": 12,
+  "details": [
+    {
+      "id": "S01_active_us_users",
+      "unconstrained": {
+        "sql": "SELECT users.name FROM users WHERE users.country = 'US' AND users.active = 1 ORDER BY users.name ASC;",
+        "exec_ok": true,
+        "exact": true,
+        "ms": 653.3228750049602,
+        "err": ""
+      },
+      "semvm_sql": {
+        "sql": "SELECT  users.name FROM users WHERE users.country = 'US' AND users.active = 1 ORDER BY  users.name ASC;",
+        "static_valid": true,
+        "exec_ok": true,
+        "exact": true,
+        "ms": 585.7968750060536,
+        "err": ""
+      }
+    },
+    {
+      "id": "S02_count_enterprise",
+      "unconstrained": {
+        "sql": "SELECT COUNT(*) FROM users WHERE tier = 'enterprise';",
+        "exec_ok": true,
+        "exact": true,
+        "ms": 526.3368330197409,
+        "err": ""
+      },
+      "semvm_sql": {
+        "sql": "SELECT  COUNT(*) FROM users WHERE tier = 'enterprise'",
+        "static_valid": true,
+        "exec_ok": true,
+        "exact": true,
+        "ms": 477.4102499941364,
+        "err": ""
+      }
+    },
+    {
+      "id": "S03_total_paid_revenue",
+      "unconstrained": {
+        "sql": "SELECT SUM(amount) FROM orders WHERE status = 'paid';",
+        "exec_ok": true,
+        "exact": true,
+        "ms": 536.9736250140704,
+        "err": ""
+      },
+      "semvm_sql": {
+        "sql": "SELECT  SUM(amount) FROM orders WHERE status = 'paid'",
+        "static_valid": true,
+        "exec_ok": true,
+        "exact": true,
+        "ms": 405.7662090053782,
+        "err": ""
+      }
+    },
+    {
+      "id": "S04_expensive_products",
+      "unconstrained": {
+        "sql": "SELECT products.name, products.price FROM products WHERE products.price >= 400 ORDER BY products.price DESC;",
+        "exec_ok": true,
+        "exact": true,
+        "ms": 664.8246670083608,
+        "err": ""
+      },
+      "semvm_sql": {
+        "sql": "SELECT  products.name ,  products.price FROM products WHERE products.price >= 400 ORDER BY  products.price DESC;",
+        "static_valid": true,
+        "exec_ok": true,
+        "exact": true,
+        "ms": 544.9862079985905,
+        "err": ""
+      }
+    },
+    {
+      "id": "S05_avg_hardware_price",
+      "unconstrained": {
+        "sql": "SELECT AVG(price) FROM products WHERE category = 'hardware';",
+        "exec_ok": true,
+        "exact": true,
+        "ms": 468.956791999517,
+        "err": ""
+      },
+      "semvm_sql": {
+        "sql": "SELECT  AVG(price) FROM products WHERE category = 'hardware'",
+        "static_valid": true,
+        "exec_ok": true,
+        "exact": true,
+        "ms": 389.39558301353827,
+        "err": ""
+      }
+    },
+    {
+      "id": "S06_orders_per_status",
+      "unconstrained": {
+        "sql": "SELECT status, COUNT(*) FROM orders GROUP BY status ORDER BY status ASC;",
+        "exec_ok": true,
+        "exact": true,
+        "ms": 519.7284999885596,
+        "err": ""
+      },
+      "semvm_sql": {
+        "sql": "SELECT  status ,  COUNT(*) FROM orders GROUP BY  status ORDER BY  status ASC;",
+        "static_valid": true,
+        "exec_ok": true,
+        "exact": true,
+        "ms": 453.0319170153234,
+        "err": ""
+      }
+    },
+    {
+      "id": "S07_join_user_paid_orders",
+      "unconstrained": {
+        "sql": "SELECT users.name, orders.amount FROM users JOIN orders ON orders.user_id = users.id WHERE orders.status = 'paid' AND orders.amount >= 1000 ORDER BY orders.amount DESC;",
+        "exec_ok": true,
+        "exact": true,
+        "ms": 825.6770829902962,
+        "err": ""
+      },
+      "semvm_sql": {
+        "sql": "SELECT  users.name ,  orders.amount FROM users JOIN orders ON orders.user_id = users.id WHERE orders.status = 'paid' AND orders.amount >= 1000 ORDER BY  orders.amount DESC;",
+        "static_valid": true,
+        "exec_ok": true,
+        "exact": true,
+        "ms": 713.5877500113565,
+        "err": ""
+      }
+    },
+    {
+      "id": "S08_top3_spenders",
+      "unconstrained": {
+        "sql": "SELECT users.name, SUM(orders.amount) AS total FROM users JOIN orders ON orders.user_id = users.id WHERE orders.status = 'paid' GROUP BY users.name ORDER BY total DESC LIMIT 3;",
+        "exec_ok": true,
+        "exact": true,
+        "ms": 858.626291010296,
+        "err": ""
+      },
+      "semvm_sql": {
+        "sql": "SELECT  users.name ,  SUM(orders.amount) AS total FROM users JOIN orders ON orders.user_id = users.id WHERE orders.status = 'paid' GROUP BY  users.name ORDER BY  total DESC LIMIT 3;",
+        "static_valid": true,
+        "exec_ok": true,
+        "exact": true,
+        "ms": 769.4104160182178,
+        "err": ""
+      }
+    },
+    {
+      "id": "S09_category_revenue",
+      "unconstrained": {
+        "sql": "SELECT products.category, SUM(orders.amount) AS rev FROM products JOIN orders ON orders.product_id = products.id WHERE orders.status = 'paid' GROUP BY products.category ORDER BY rev DESC;",
+        "exec_ok": true,
+        "exact": true,
+        "ms": 800.3446669899859,
+        "err": ""
+      },
+      "semvm_sql": {
+        "sql": "SELECT  products.category ,  SUM(orders.amount) AS rev FROM products JOIN orders ON orders.product_id = products.id WHERE orders.status = 'paid' GROUP BY  products.category ORDER BY  rev DESC;",
+        "static_valid": true,
+        "exec_ok": true,
+        "exact": true,
+        "ms": 712.6130829856265,
+        "err": ""
+      }
+    },
+    {
+      "id": "S10_uk_orders",
+      "unconstrained": {
+        "sql": "SELECT orders.id, orders.amount FROM users JOIN orders ON orders.user_id = users.id WHERE users.country = 'UK' ORDER BY orders.id ASC;",
+        "exec_ok": true,
+        "exact": true,
+        "ms": 764.7551659902092,
+        "err": ""
+      },
+      "semvm_sql": {
+        "sql": "SELECT  orders.id ,  orders.amount FROM users JOIN orders ON orders.user_id = users.id WHERE users.country = 'UK' ORDER BY  orders.id ASC;",
+        "static_valid": true,
+        "exec_ok": true,
+        "exact": true,
+        "ms": 676.8553339934442,
+        "err": ""
+      }
+    },
+    {
+      "id": "S11_max_order_amount",
+      "unconstrained": {
+        "sql": "SELECT MAX(amount) FROM orders;",
+        "exec_ok": true,
+        "exact": true,
+        "ms": 431.3879580004141,
+        "err": ""
+      },
+      "semvm_sql": {
+        "sql": "SELECT  MAX(amount) FROM orders;",
+        "static_valid": true,
+        "exec_ok": true,
+        "exact": true,
+        "ms": 322.14733300497755,
+        "err": ""
+      }
+    },
+    {
+      "id": "S12_distinct_categories",
+      "unconstrained": {
+        "sql": "SELECT DISTINCT category FROM products ORDER BY category ASC;",
+        "exec_ok": true,
+        "exact": true,
+        "ms": 445.0441660010256,
+        "err": ""
+      },
+      "semvm_sql": {
+        "sql": "SELECT  DISTINCT category FROM products ORDER BY  category ASC;",
+        "static_valid": true,
+        "exec_ok": true,
+        "exact": true,
+        "ms": 377.0534160139505,
+        "err": ""
+      }
+    }
+  ],
+  "drift_n": 4,
+  "drift_details": [
+    {
+      "id": "D01_drift_us_active",
+      "unconstrained": {
+        "sql": "SELECT full_legal_nm FROM acct_holders WHERE iso_ctry_cd = 'US' AND is_delinquent_flg = 0 ORDER BY full_legal_nm;",
+        "exec_ok": true,
+        "exact": true
+      },
+      "semvm_sql": {
+        "sql": "SELECT  full_legal_nm FROM acct_holders WHERE iso_ctry_cd = 'US' AND is_delinquent_flg = 0 ORDER BY  full_legal_nm;",
+        "exec_ok": true,
+        "exact": true
+      }
+    },
+    {
+      "id": "D02_drift_settled_sum",
+      "unconstrained": {
+        "sql": "SELECT SUM(gross_amt_usd) FROM ledger_txns",
+        "exec_ok": true,
+        "exact": false
+      },
+      "semvm_sql": {
+        "sql": "SELECT  SUM(gross_amt_usd) FROM ledger_txns;",
+        "exec_ok": true,
+        "exact": false
+      }
+    },
+    {
+      "id": "D03_drift_join_spend",
+      "unconstrained": {
+        "sql": "SELECT acct_holders.full_legal_nm, SUM(ledger_txns.gross_amt_usd) AS total_settled_usd\nFROM acct_holders\nJOIN ledger_txns ON acct_holders.acct_pk = ledger_txns.holder_fk\nWHERE acct_holders.is_delinquent_flg = 0\nGROUP BY acct_holders.full_legal_nm\nORDER BY total_settled_usd DESC;",
+        "exec_ok": true,
+        "exact": true
+      },
+      "semvm_sql": {
+        "sql": "SELECT  acct_holders.full_legal_nm ,  SUM(ledger_txns.gross_amt_usd) AS total_settled_usd FROM acct_holders JOIN ledger_txns ON acct_holders.acct_pk = ledger_txns.holder_fk GROUP BY  acct_holders.full_legal_nm ORDER BY  total_settled_usd DESC;",
+        "exec_ok": true,
+        "exact": false
+      }
+    },
+    {
+      "id": "D04_drift_delinquent_count",
+      "unconstrained": {
+        "sql": "SELECT COUNT(*) FROM acct_holders WHERE is_delinquent_flg = 1;",
+        "exec_ok": true,
+        "exact": true
+      },
+      "semvm_sql": {
+        "sql": "SELECT  COUNT(*) FROM acct_holders WHERE is_delinquent_flg = 1;",
+        "exec_ok": true,
+        "exact": true
+      }
+    }
+  ]
+}

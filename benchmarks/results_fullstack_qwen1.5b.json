@@ -1,0 +1,856 @@
+{
+  "summaries": [
+    {
+      "label": "0) Dense Unconstrained",
+      "static": 2,
+      "hidden": 2,
+      "n": 20,
+      "avg_wall_ms": 2126.893968702643,
+      "avg_semvm_ms": 0.0,
+      "eff_tps": 30.090827724260528,
+      "avg_cands": 1.0,
+      "total_bt": 0,
+      "per_task": [
+        {
+          "task_id": "A1_deep_currency",
+          "static": false,
+          "exec": false,
+          "ms": 994.8605830140878,
+          "steps": 35,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Expected ';', got 'let'"
+        },
+        {
+          "task_id": "A2_deep_tax_amount",
+          "static": false,
+          "exec": false,
+          "ms": 1009.9287910270505,
+          "steps": 37,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Expected ';', got 'let'"
+        },
+        {
+          "task_id": "A3_org_autopay_guard",
+          "static": false,
+          "exec": false,
+          "ms": 1339.175166998757,
+          "steps": 52,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Expected ':', got '='"
+        },
+        {
+          "task_id": "A4_user_org_label",
+          "static": false,
+          "exec": false,
+          "ms": 2133.5802499961574,
+          "steps": 34,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Expected ';', got 'let'"
+        },
+        {
+          "task_id": "A5_credit_headroom",
+          "static": false,
+          "exec": false,
+          "ms": 1632.3509159847163,
+          "steps": 56,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Expected ';', got 'let'"
+        },
+        {
+          "task_id": "B1_adult_active_tag",
+          "static": false,
+          "exec": false,
+          "ms": 1628.8402079953812,
+          "steps": 51,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Expected ';', got 'let'"
+        },
+        {
+          "task_id": "B2_int_float_conversion",
+          "static": false,
+          "exec": false,
+          "ms": 3079.7606660053134,
+          "steps": 128,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Lex error at pos 0: '```typedpipe'"
+        },
+        {
+          "task_id": "B3_seat_price_tier",
+          "static": false,
+          "exec": false,
+          "ms": 2423.2102500100154,
+          "steps": 43,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Expected ';', got 'let'"
+        },
+        {
+          "task_id": "B4_discount_or_full",
+          "static": false,
+          "exec": false,
+          "ms": 1824.9411249998957,
+          "steps": 37,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Unexpected token ('IDENT', 'if') at statement level"
+        },
+        {
+          "task_id": "B5_rounded_discounted_int",
+          "static": false,
+          "exec": false,
+          "ms": 3283.7924170016777,
+          "steps": 128,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Lex error at pos 0: '```typedpipe'"
+        },
+        {
+          "task_id": "C1_discounted_plus_tax",
+          "static": true,
+          "exec": true,
+          "ms": 2114.603832975263,
+          "steps": 41,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "C2_formatted_final_price",
+          "static": false,
+          "exec": false,
+          "ms": 2247.6255420187954,
+          "steps": 72,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Expected ';', got 'let'"
+        },
+        {
+          "task_id": "C3_clamped_bonus_score",
+          "static": true,
+          "exec": true,
+          "ms": 1650.429790985072,
+          "steps": 36,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "C4_user_badge_with_age",
+          "static": false,
+          "exec": false,
+          "ms": 1692.9052920022514,
+          "steps": 39,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Expected ';', got 'let'"
+        },
+        {
+          "task_id": "C5_min_payable_floor",
+          "static": false,
+          "exec": false,
+          "ms": 2433.7506250012666,
+          "steps": 65,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Expected '=', got 'Rate'"
+        },
+        {
+          "task_id": "D1_cents_vs_float_fee",
+          "static": false,
+          "exec": false,
+          "ms": 1820.627750013955,
+          "steps": 37,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Expected '=', got '-'"
+        },
+        {
+          "task_id": "D2_float_fee_formatted",
+          "static": false,
+          "exec": false,
+          "ms": 3240.5577920144424,
+          "steps": 128,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Lex error at pos 0: '```typedpipe'"
+        },
+        {
+          "task_id": "D3_tier_str_vs_int_check",
+          "static": false,
+          "exec": false,
+          "ms": 2889.7856670082547,
+          "steps": 84,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Expected ';', got 'let'"
+        },
+        {
+          "task_id": "D4_name_len_plus_seats",
+          "static": false,
+          "exec": false,
+          "ms": 2140.5663340119645,
+          "steps": 49,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Expected ';', got 'let'"
+        },
+        {
+          "task_id": "D5_conditional_formatted_invoice",
+          "static": false,
+          "exec": false,
+          "ms": 2956.5863749885466,
+          "steps": 128,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Lex error at pos 0: '```typedpipe'"
+        }
+      ]
+    },
+    {
+      "label": "1) Dense + L3 SemVM",
+      "static": 19,
+      "hidden": 17,
+      "n": 20,
+      "avg_wall_ms": 4305.245264603582,
+      "avg_semvm_ms": 192.993872,
+      "eff_tps": 32.89011224614592,
+      "avg_cands": 1.75,
+      "total_bt": 24,
+      "per_task": [
+        {
+          "task_id": "A1_deep_currency",
+          "static": true,
+          "exec": true,
+          "ms": 3326.537457993254,
+          "steps": 136,
+          "cands": 2,
+          "bt": 1,
+          "err": ""
+        },
+        {
+          "task_id": "A2_deep_tax_amount",
+          "static": true,
+          "exec": true,
+          "ms": 2374.75237500621,
+          "steps": 48,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "A3_org_autopay_guard",
+          "static": true,
+          "exec": true,
+          "ms": 2826.0767080064397,
+          "steps": 145,
+          "cands": 2,
+          "bt": 1,
+          "err": ""
+        },
+        {
+          "task_id": "A4_user_org_label",
+          "static": true,
+          "exec": true,
+          "ms": 2972.742500016466,
+          "steps": 76,
+          "cands": 2,
+          "bt": 2,
+          "err": ""
+        },
+        {
+          "task_id": "A5_credit_headroom",
+          "static": true,
+          "exec": true,
+          "ms": 1962.7386670035776,
+          "steps": 58,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "B1_adult_active_tag",
+          "static": true,
+          "exec": true,
+          "ms": 1819.2591659899335,
+          "steps": 61,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "B2_int_float_conversion",
+          "static": true,
+          "exec": false,
+          "ms": 3219.2066670104396,
+          "steps": 144,
+          "cands": 2,
+          "bt": 2,
+          "err": "got 0.0, expected 18.0"
+        },
+        {
+          "task_id": "B3_seat_price_tier",
+          "static": true,
+          "exec": true,
+          "ms": 4226.82079198421,
+          "steps": 162,
+          "cands": 2,
+          "bt": 1,
+          "err": ""
+        },
+        {
+          "task_id": "B4_discount_or_full",
+          "static": true,
+          "exec": false,
+          "ms": 9468.939459009562,
+          "steps": 444,
+          "cands": 4,
+          "bt": 5,
+          "err": "got 25.0, expected 75.0"
+        },
+        {
+          "task_id": "B5_rounded_discounted_int",
+          "static": true,
+          "exec": true,
+          "ms": 7283.1808750052005,
+          "steps": 302,
+          "cands": 3,
+          "bt": 3,
+          "err": ""
+        },
+        {
+          "task_id": "C1_discounted_plus_tax",
+          "static": true,
+          "exec": true,
+          "ms": 1969.802499981597,
+          "steps": 37,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "C2_formatted_final_price",
+          "static": true,
+          "exec": true,
+          "ms": 1617.514540994307,
+          "steps": 56,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "C3_clamped_bonus_score",
+          "static": true,
+          "exec": true,
+          "ms": 1813.9435840130318,
+          "steps": 32,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "C4_user_badge_with_age",
+          "static": true,
+          "exec": true,
+          "ms": 1977.5988750043325,
+          "steps": 50,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "C5_min_payable_floor",
+          "static": true,
+          "exec": true,
+          "ms": 3159.668582986342,
+          "steps": 44,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "D1_cents_vs_float_fee",
+          "static": true,
+          "exec": true,
+          "ms": 2292.134083021665,
+          "steps": 39,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "D2_float_fee_formatted",
+          "static": true,
+          "exec": true,
+          "ms": 6809.62854201789,
+          "steps": 276,
+          "cands": 3,
+          "bt": 3,
+          "err": ""
+        },
+        {
+          "task_id": "D3_tier_str_vs_int_check",
+          "static": true,
+          "exec": true,
+          "ms": 6478.674624988344,
+          "steps": 158,
+          "cands": 2,
+          "bt": 1,
+          "err": ""
+        },
+        {
+          "task_id": "D4_name_len_plus_seats",
+          "static": true,
+          "exec": true,
+          "ms": 3204.3466250179335,
+          "steps": 52,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "D5_conditional_formatted_invoice",
+          "static": false,
+          "exec": false,
+          "ms": 17301.3386670209,
+          "steps": 512,
+          "cands": 3,
+          "bt": 5,
+          "err": "eval err: Undefined var format_money"
+        }
+      ]
+    },
+    {
+      "label": "2) L1(a=0.60) + L3",
+      "static": 19,
+      "hidden": 16,
+      "n": 20,
+      "avg_wall_ms": 5320.777902052214,
+      "avg_semvm_ms": 229.56870269999996,
+      "eff_tps": 25.456803966156375,
+      "avg_cands": 1.65,
+      "total_bt": 26,
+      "per_task": [
+        {
+          "task_id": "A1_deep_currency",
+          "static": true,
+          "exec": true,
+          "ms": 3058.4525000012945,
+          "steps": 29,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "A2_deep_tax_amount",
+          "static": true,
+          "exec": true,
+          "ms": 3235.2560000144877,
+          "steps": 41,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "A3_org_autopay_guard",
+          "static": true,
+          "exec": true,
+          "ms": 3512.808583007427,
+          "steps": 58,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "A4_user_org_label",
+          "static": true,
+          "exec": false,
+          "ms": 7010.104249988217,
+          "steps": 179,
+          "cands": 3,
+          "bt": 5,
+          "err": "got 'Ada@@org_name', expected 'Ada@Acme'"
+        },
+        {
+          "task_id": "A5_credit_headroom",
+          "static": true,
+          "exec": true,
+          "ms": 3209.9550000275485,
+          "steps": 52,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "B1_adult_active_tag",
+          "static": true,
+          "exec": true,
+          "ms": 5009.42262497847,
+          "steps": 162,
+          "cands": 2,
+          "bt": 1,
+          "err": ""
+        },
+        {
+          "task_id": "B2_int_float_conversion",
+          "static": true,
+          "exec": true,
+          "ms": 4586.364541988587,
+          "steps": 143,
+          "cands": 2,
+          "bt": 1,
+          "err": ""
+        },
+        {
+          "task_id": "B3_seat_price_tier",
+          "static": true,
+          "exec": true,
+          "ms": 4633.0354580131825,
+          "steps": 65,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "B4_discount_or_full",
+          "static": true,
+          "exec": false,
+          "ms": 13438.876625004923,
+          "steps": 442,
+          "cands": 3,
+          "bt": 6,
+          "err": "got 729.0485, expected 75.0"
+        },
+        {
+          "task_id": "B5_rounded_discounted_int",
+          "static": true,
+          "exec": true,
+          "ms": 4173.417874990264,
+          "steps": 88,
+          "cands": 2,
+          "bt": 1,
+          "err": ""
+        },
+        {
+          "task_id": "C1_discounted_plus_tax",
+          "static": true,
+          "exec": true,
+          "ms": 3252.002833003644,
+          "steps": 37,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "C2_formatted_final_price",
+          "static": true,
+          "exec": true,
+          "ms": 2773.9628329873085,
+          "steps": 29,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "C3_clamped_bonus_score",
+          "static": true,
+          "exec": true,
+          "ms": 3220.5721659993287,
+          "steps": 66,
+          "cands": 2,
+          "bt": 1,
+          "err": ""
+        },
+        {
+          "task_id": "C4_user_badge_with_age",
+          "static": true,
+          "exec": true,
+          "ms": 2803.8746250094846,
+          "steps": 35,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "C5_min_payable_floor",
+          "static": true,
+          "exec": true,
+          "ms": 6011.5063339762855,
+          "steps": 169,
+          "cands": 2,
+          "bt": 1,
+          "err": ""
+        },
+        {
+          "task_id": "D1_cents_vs_float_fee",
+          "static": true,
+          "exec": true,
+          "ms": 3055.872167024063,
+          "steps": 31,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "D2_float_fee_formatted",
+          "static": true,
+          "exec": false,
+          "ms": 12538.574875012273,
+          "steps": 454,
+          "cands": 3,
+          "bt": 5,
+          "err": "got '$23.60', expected '$24.50'"
+        },
+        {
+          "task_id": "D3_tier_str_vs_int_check",
+          "static": true,
+          "exec": true,
+          "ms": 3458.5263329790905,
+          "steps": 85,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "D4_name_len_plus_seats",
+          "static": true,
+          "exec": true,
+          "ms": 3364.863167022122,
+          "steps": 54,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "D5_conditional_formatted_invoice",
+          "static": false,
+          "exec": false,
+          "ms": 14068.109250016278,
+          "steps": 490,
+          "cands": 3,
+          "bt": 5,
+          "err": "eval err: Undefined var format_money"
+        }
+      ]
+    },
+    {
+      "label": "3) L1(a=0.72) + L3",
+      "static": 15,
+      "hidden": 9,
+      "n": 20,
+      "avg_wall_ms": 7341.203072998906,
+      "avg_semvm_ms": 394.00422104999996,
+      "eff_tps": 34.87166850642958,
+      "avg_cands": 2.15,
+      "total_bt": 53,
+      "per_task": [
+        {
+          "task_id": "A1_deep_currency",
+          "static": true,
+          "exec": true,
+          "ms": 2834.2717079794966,
+          "steps": 44,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "A2_deep_tax_amount",
+          "static": true,
+          "exec": true,
+          "ms": 2769.7110419976525,
+          "steps": 47,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "A3_org_autopay_guard",
+          "static": true,
+          "exec": true,
+          "ms": 6094.838124990929,
+          "steps": 154,
+          "cands": 2,
+          "bt": 1,
+          "err": ""
+        },
+        {
+          "task_id": "A4_user_org_label",
+          "static": true,
+          "exec": false,
+          "ms": 12756.035375001375,
+          "steps": 408,
+          "cands": 3,
+          "bt": 6,
+          "err": "got 'AdaAcme', expected 'Ada@Acme'"
+        },
+        {
+          "task_id": "A5_credit_headroom",
+          "static": true,
+          "exec": true,
+          "ms": 2493.292749975808,
+          "steps": 33,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "B1_adult_active_tag",
+          "static": true,
+          "exec": true,
+          "ms": 6317.405249981675,
+          "steps": 172,
+          "cands": 2,
+          "bt": 1,
+          "err": ""
+        },
+        {
+          "task_id": "B2_int_float_conversion",
+          "static": true,
+          "exec": false,
+          "ms": 17406.58241699566,
+          "steps": 507,
+          "cands": 3,
+          "bt": 6,
+          "err": "got 738.1125000000001, expected 18.0"
+        },
+        {
+          "task_id": "B3_seat_price_tier",
+          "static": false,
+          "exec": false,
+          "ms": 2106.080083991401,
+          "steps": 13,
+          "cands": 1,
+          "bt": 0,
+          "err": "eval err: Unexpected EOF"
+        },
+        {
+          "task_id": "B4_discount_or_full",
+          "static": false,
+          "exec": false,
+          "ms": 15563.88249999145,
+          "steps": 449,
+          "cands": 3,
+          "bt": 6,
+          "err": "eval err: Unexpected EOF"
+        },
+        {
+          "task_id": "B5_rounded_discounted_int",
+          "static": true,
+          "exec": false,
+          "ms": 11452.461584005505,
+          "steps": 397,
+          "cands": 3,
+          "bt": 4,
+          "err": "got -765, expected 85"
+        },
+        {
+          "task_id": "C1_discounted_plus_tax",
+          "static": true,
+          "exec": true,
+          "ms": 2913.9875000109896,
+          "steps": 45,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "C2_formatted_final_price",
+          "static": true,
+          "exec": true,
+          "ms": 2685.5437500053085,
+          "steps": 49,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "C3_clamped_bonus_score",
+          "static": false,
+          "exec": false,
+          "ms": 11233.860000007553,
+          "steps": 497,
+          "cands": 3,
+          "bt": 5,
+          "err": "eval err: Unexpected EOF"
+        },
+        {
+          "task_id": "C4_user_badge_with_age",
+          "static": true,
+          "exec": false,
+          "ms": 6652.548375015613,
+          "steps": 272,
+          "cands": 4,
+          "bt": 3,
+          "err": "got 'Ada (42)', expected 'Ada (29)'"
+        },
+        {
+          "task_id": "C5_min_payable_floor",
+          "static": true,
+          "exec": true,
+          "ms": 2191.9064590183552,
+          "steps": 53,
+          "cands": 1,
+          "bt": 0,
+          "err": ""
+        },
+        {
+          "task_id": "D1_cents_vs_float_fee",
+          "static": true,
+          "exec": true,
+          "ms": 3747.1434579929337,
+          "steps": 170,
+          "cands": 2,
+          "bt": 1,
+          "err": ""
+        },
+        {
+          "task_id": "D2_float_fee_formatted",
+          "static": false,
+          "exec": false,
+          "ms": 10940.329083998222,
+          "steps": 512,
+          "cands": 2,
+          "bt": 4,
+          "err": "eval err: +/- type mismatch: <class 'float'> vs <class 'int'>"
+        },
+        {
+          "task_id": "D3_tier_str_vs_int_check",
+          "static": true,
+          "exec": false,
+          "ms": 8380.090332997497,
+          "steps": 423,
+          "cands": 3,
+          "bt": 6,
+          "err": "got False, expected True"
+        },
+        {
+          "task_id": "D4_name_len_plus_seats",
+          "static": true,
+          "exec": false,
+          "ms": 8755.203041015193,
+          "steps": 387,
+          "cands": 3,
+          "bt": 5,
+          "err": "got 120, expected 17"
+        },
+        {
+          "task_id": "D5_conditional_formatted_invoice",
+          "static": false,
+          "exec": false,
+          "ms": 9528.888625005493,
+          "steps": 488,
+          "cands": 3,
+          "bt": 5,
+          "err": "eval err: Unexpected EOF"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,584 @@
+{
+  "results": [
+    {
+      "task_id": "A1_deep_currency",
+      "tier": "A:Struct",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet user: User = { id: 1, name: \"John Doe\", email: \"john@example.com\", age: 30, active: true, score: 85, rating: 4.5, org: { id: 1, name: \"TechCorp\", plan: \"Premium\", seats: 10, tier_level: 2, billing: { currency: \"USD\", tax_rate: 0.",
+        "err": "eval err: Lex error at pos 0: '```typedpipe'",
+        "ms": 5417.764084006194
+      },
+      "B": {
+        "static": true,
+        "exec": true,
+        "code": "let user_org_billing:Org = user.org\n  ; let billing_currency:Str = user_org_billing.billing.currency\n  ; return billing_currency;",
+        "err": "",
+        "ms": 2863.316874980228,
+        "semvm_ms": 45.263164
+      },
+      "C": {
+        "static": true,
+        "exec": true,
+        "code": "let user_org_billing: Billing = user.org.billing;\nlet currency: Str = user_org_billing.currency;\nreturn currency;",
+        "err": "",
+        "ms": 2517.5215419731103,
+        "semvm_ms": 34.020501,
+        "bt": 3,
+        "R": 0.16489926991729595
+      }
+    },
+    {
+      "task_id": "A2_deep_tax_amount",
+      "tier": "A:Struct",
+      "A": {
+        "static": true,
+        "exec": true,
+        "code": "```typedpipe\nlet tax_rate:Float = user.org.billing.tax_rate;\nlet tax_amount:Float = calc_tax(order.subtotal, tax_rate);\nreturn tax_amount;\n```",
+        "err": "",
+        "ms": 3094.150874996558
+      },
+      "B": {
+        "static": true,
+        "exec": true,
+        "code": "let tax_rate:Float = user.org.billing.tax_rate;\nlet tax_amount:Float = calc_tax(order.subtotal, tax_rate);\nreturn tax_amount;",
+        "err": "",
+        "ms": 2701.3902910111938,
+        "semvm_ms": 28.121954
+      },
+      "C": {
+        "static": true,
+        "exec": true,
+        "code": "let tax_rate:Float = user.org.billing.tax_rate;\nlet tax_amount:Float = calc_tax(order.subtotal, tax_rate);\nreturn tax_amount;",
+        "err": "",
+        "ms": 3025.8380839950405,
+        "semvm_ms": 46.812662,
+        "bt": 0,
+        "R": 0.034310291247177646
+      }
+    },
+    {
+      "task_id": "A3_org_autopay_guard",
+      "tier": "A:Struct",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet user: User = User(id: 1, name: \"John Doe\", email: \"john.doe@example.com\", age: 30, active: true, score: 85, rating: 4.5, org: Org(id: 1, name: \"Acme Corp\", plan: \"Premium\", seats: 10, tier_level: 2, billing: Billing(currency: \"USD\", tax_rate:",
+        "err": "eval err: Lex error at pos 0: '```typedpipe'",
+        "ms": 4930.422417004593
+      },
+      "B": {
+        "static": false,
+        "exec": false,
+        "code": "let user_active: Bool = user.active\n  && user.org.billing.autopay\n  && order.paid\n\n  && user\n  .org\n  .billing\n  .currency\n  == \"USD\"\n\n  && user\n  .org\n  .billing\n  .tax_rate\n  == 0.05\n\n  && user\n  .org\n  .billing\n  .credit_limit\n  == 10",
+        "err": "eval err: Comparison type mismatch: <class 'float'> vs <class 'int'>",
+        "ms": 4731.138917006319,
+        "semvm_ms": 157.370709
+      },
+      "C": {
+        "static": true,
+        "exec": true,
+        "code": "let is_active: Bool = user.active == true;\nlet has_autopay: Bool = user.org.billing.autopay == true;\nlet paid: Bool = order.paid == true;\nreturn is_active && has_autopay && paid;",
+        "err": "",
+        "ms": 3991.108791989973,
+        "semvm_ms": 79.1745,
+        "bt": 1,
+        "R": 0.04610119487390909
+      }
+    },
+    {
+      "task_id": "A4_user_org_label",
+      "tier": "A:Struct",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet user: User = { id: 1, name: \"John Doe\", email: \"john.doe@example.com\", age: 30, active: true, score: 85, rating: 4.5, org: { id: 1, name: \"TechCorp\", plan: \"Premium\", seats: 10, tier_level: 2, billing: { currency: \"USD\", tax_rate: ",
+        "err": "eval err: Lex error at pos 0: '```typedpipe'",
+        "ms": 4686.550582991913
+      },
+      "B": {
+        "static": true,
+        "exec": false,
+        "code": "let user_name: Str = user.name;\nlet org_name: Str = user.org.name;\nlet result: Str = concat(user_name, \"@@org_name\");\nreturn result;",
+        "err": "wrong value: got 'Ada@@org_name', expected 'Ada@Acme'",
+        "ms": 3257.4716249946505,
+        "semvm_ms": 71.848081
+      },
+      "C": {
+        "static": true,
+        "exec": false,
+        "code": "let user_org:Org = user.org;\nlet user_name:Str = user.name;\nlet user_org_name:Str = user_org.name;\nlet result:Str = concat(user_name, \"@@user_org_name\");\nreturn result;",
+        "err": "wrong value: got 'Ada@@user_org_name', expected 'Ada@Acme'",
+        "ms": 3414.506959001301,
+        "semvm_ms": 111.568916,
+        "bt": 6,
+        "R": 0.15417840400923896
+      }
+    },
+    {
+      "task_id": "A5_credit_headroom",
+      "tier": "A:Struct",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet user_org_billing_credit_limit: Float = user.org.billing.credit_limit\nlet order_subtotal: Float = order.subtotal\nlet remaining_credit_headroom: Float = user_org_billing_credit_limit - order_subtotal\nreturn remaining_credit_headroom\n```",
+        "err": "eval err: Expected ';', got 'let'",
+        "ms": 4424.388832994737
+      },
+      "B": {
+        "static": true,
+        "exec": true,
+        "code": "let user_org_billing_credit_limit: Float = user.org.billing.credit_limit\n  ; let order_subtotal: Float = order.subtotal\n  ; let remaining_credit_headroom: Float = user_org_billing_credit_limit - order_subtotal\n  ; return remaining_credit_headroom;",
+        "err": "",
+        "ms": 3455.8939579874277,
+        "semvm_ms": 99.802001
+      },
+      "C": {
+        "static": true,
+        "exec": true,
+        "code": "let user_org_billing_credit_limit: Float = user.org.billing.credit_limit;\nlet order_subtotal: Float = order.subtotal;\nlet remaining_credit_headroom: Float = user_org_billing_credit_limit - order_subtotal;\nreturn remaining_credit_headroom;",
+        "err": "",
+        "ms": 3547.1055830130354,
+        "semvm_ms": 101.369956,
+        "bt": 1,
+        "R": 0.05250829660820539
+      }
+    },
+    {
+      "task_id": "B1_adult_active_tag",
+      "tier": "B:Cond",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet user_age: Int = user.age\nlet user_active: Bool = user.active\nlet user_plan: Str = if user_age >= 18 && user_active then user.org.plan else \"guest\"\nreturn user_plan\n```",
+        "err": "eval err: Expected ';', got 'let'",
+        "ms": 3559.636040998157
+      },
+      "B": {
+        "static": true,
+        "exec": true,
+        "code": "let user_age: Int = user.age\n  ; let user_active: Bool = user.active\n  ; let user_plan: Str = if user_age >= 18 && user_active\n    { user.org.plan }\n    else\n    { \"guest\" }\n  ; return user_plan;",
+        "err": "",
+        "ms": 3315.6364999886137,
+        "semvm_ms": 90.497872
+      },
+      "C": {
+        "static": true,
+        "exec": true,
+        "code": "let user_age: Int = user.age;\nlet user_active: Bool = user.active;\nlet user_plan: Str = if (user_age >= 18 && user_active) { user.org.plan } else { \"guest\" };\nreturn user_plan;",
+        "err": "",
+        "ms": 3809.8071250133216,
+        "semvm_ms": 102.956208,
+        "bt": 2,
+        "R": 0.06523216638815268
+      }
+    },
+    {
+      "task_id": "B2_int_float_conversion",
+      "tier": "B:Cond",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet to_float: Int -> Float = (x: Int) -> x as Float\nlet apply_discount: Float -> Float -> Float = (x: Float, y: Float) -> x * (1 - y)\nlet calc_tax: Float -> Float -> Float = (x: Float, y: Float) -> x * y\nlet clamp_int: Int -> Int -> Int -> Int = (x: Int, y: Int, z:",
+        "err": "eval err: Lex error at pos 0: '```typedpipe'",
+        "ms": 4982.660750014475
+      },
+      "B": {
+        "static": false,
+        "exec": false,
+        "code": "let to_float_int: Int = (order.item_count) * (user.age) * (user.age) * (user.age) * (user.age) * (user.age) * (user.age) * (user.age) * (user.age) * 1000000000000000000000000000000000",
+        "err": "eval err: Unexpected EOF",
+        "ms": 4908.134333993075,
+        "semvm_ms": 161.678003
+      },
+      "C": {
+        "static": true,
+        "exec": true,
+        "code": "let user_rating: Float = user.rating;\nlet item_count: Int = order.item_count;\nlet result: Float = to_float(item_count) * user_rating;\nreturn result;",
+        "err": "",
+        "ms": 3500.6498329748865,
+        "semvm_ms": 55.004583,
+        "bt": 2,
+        "R": 0.08525692636332298
+      }
+    },
+    {
+      "task_id": "B3_seat_price_tier",
+      "tier": "B:Cond",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet user_org_seats: Int = user.org.seats\nlet result: Int = if user_org_seats > 10 then user_org_seats * 8 else user_org_seats * 12\nreturn result\n```",
+        "err": "eval err: Expected ';', got 'let'",
+        "ms": 3266.3785830081906
+      },
+      "B": {
+        "static": true,
+        "exec": true,
+        "code": "let user_org_seats: Int = user.org.seats\n  ; let result: Int = if user_org_seats > 10\n    { user.org.seats * 8 }\n  else\n    { user.org.seats * 12 }\n  ; return result;",
+        "err": "",
+        "ms": 3963.8393750065006,
+        "semvm_ms": 100.466085
+      },
+      "C": {
+        "static": true,
+        "exec": true,
+        "code": "let user_org_seats: Int = user.org.seats;\nlet result: Int = if (user_org_seats > 10) { user_org_seats * 8 } else { user_org_seats * 12 };\nreturn result;",
+        "err": "",
+        "ms": 3943.2477910013404,
+        "semvm_ms": 120.731296,
+        "bt": 2,
+        "R": 0.07461490639490873
+      }
+    },
+    {
+      "task_id": "B4_discount_or_full",
+      "tier": "B:Cond",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet user: User = { id: 1, name: \"John Doe\", email: \"john@example.com\", age: 30, active: true, score: 85, rating: 4.5, org: { id: 1, name: \"TechCorp\", plan: \"Premium\", seats: 10, tier_level: 3, billing: { currency: \"USD\", tax_rate: 0.",
+        "err": "eval err: Lex error at pos 0: '```typedpipe'",
+        "ms": 4623.251666984288
+      },
+      "B": {
+        "static": true,
+        "exec": true,
+        "code": "let user_org_tier_level: Int = user.org.tier_level\n  ; let order_discount_rate: Float = order.discount_rate\n  ; let apply_discount_result: Float = if user_org_tier_level >= 2\n    { apply_discount(order.subtotal, order.discount_rate) }\n    else\n    { order.subtotal }\n  ; return apply_discount_result;",
+        "err": "",
+        "ms": 4661.006792011904,
+        "semvm_ms": 155.885831
+      },
+      "C": {
+        "static": true,
+        "exec": true,
+        "code": "let result: Float = if (user.org.tier_level >= 2) { apply_discount(order.subtotal, order.discount_rate) } else { order.subtotal }; return result;",
+        "err": "",
+        "ms": 3991.7811669874936,
+        "semvm_ms": 97.751459,
+        "bt": 4,
+        "R": 0.1237382480922965
+      }
+    },
+    {
+      "task_id": "B5_rounded_discounted_int",
+      "tier": "B:Cond",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet apply_discount: Float -> Float -> Float = (discount_rate, subtotal) -> subtotal * (1 - discount_rate)\nlet round_int: Float -> Int = (float) -> Int(round(float))\nlet apply_fee: Float -> Float = (fee, amount_cents) -> (amount_cents + fee) / 100\nlet apply_fee_int: Int -> Int = (fee, amount_cents) -> (amount_cents +",
+        "err": "eval err: Lex error at pos 0: '```typedpipe'",
+        "ms": 4489.612917008344
+      },
+      "B": {
+        "static": true,
+        "exec": false,
+        "code": "let apply_discount_rate: Float = apply_discount(0.1, order.subtotal);\nlet rounded_discount_rate: Int = round_int(apply_discount_rate);\nreturn rounded_discount_rate;",
+        "err": "wrong value: got -10, expected 85",
+        "ms": 3447.837709012674,
+        "semvm_ms": 65.686747
+      },
+      "C": {
+        "static": true,
+        "exec": false,
+        "code": "let order_discount_rate: Float = order.discount_rate;\nlet subtotal_discounted: Float = apply_discount(order_discount_rate, order.subtotal);\nlet rounded_discounted: Int = round_int(subtotal_discounted);\nreturn rounded_discounted;",
+        "err": "wrong value: got -15, expected 85",
+        "ms": 3364.454916998511,
+        "semvm_ms": 85.901379,
+        "bt": 2,
+        "R": 0.06706633429345729
+      }
+    },
+    {
+      "task_id": "C1_discounted_plus_tax",
+      "tier": "C:Pipe",
+      "A": {
+        "static": true,
+        "exec": true,
+        "code": "```typedpipe\nlet net: Float = apply_discount(order.subtotal, order.discount_rate);\nlet tax: Float = calc_tax(net, user.org.billing.tax_rate);\nreturn net + tax;\n```",
+        "err": "",
+        "ms": 3243.109250004636
+      },
+      "B": {
+        "static": true,
+        "exec": true,
+        "code": "let net: Float = apply_discount(order.subtotal, order.discount_rate);\nlet tax: Float = calc_tax(net, user.org.billing.tax_rate);\nreturn net + tax;",
+        "err": "",
+        "ms": 3033.2819579925854,
+        "semvm_ms": 65.40046
+      },
+      "C": {
+        "static": true,
+        "exec": true,
+        "code": "let net: Float = apply_discount(order.subtotal, order.discount_rate);\nlet tax: Float = calc_tax(net, user.org.billing.tax_rate);\nreturn net + tax;",
+        "err": "",
+        "ms": 2911.5792909869924,
+        "semvm_ms": 114.776457,
+        "bt": 0,
+        "R": 0.03232296102295511
+      }
+    },
+    {
+      "task_id": "C2_formatted_final_price",
+      "tier": "C:Pipe",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet user_org_billing_currency:Str = user.org.billing.currency\nlet user_org_billing_tax_rate:Float = user.org.billing.tax_rate\nlet user_org_billing_autopay:Bool = user.org.billing.autopay\nlet user_org_billing_credit_limit:Float = user.org.billing.credit_limit\n\nlet order_subtotal:Float = order.subtotal\nlet order_discount_rate:Float = order.discount_rate\n\nlet discounted_subtotal:Float",
+        "err": "eval err: Lex error at pos 0: '```typedpipe'",
+        "ms": 3492.4330829817336
+      },
+      "B": {
+        "static": false,
+        "exec": false,
+        "code": "let user_org_billing_currency:Str = user.org.billing.currency\n    ; let user_org_billing_tax_rate:Float = user.org.billing.tax_rate\n    ; let user_org_billing_autopay:Bool = user.org.billing.autopay\n    ; let user_org_billing_credit_limit:Float = user.org.billing.credit_limit\n    ; let order_subtotal:Float = order.subtotal\n    ; let order_discount_rate:Float = order.discount_rate\n",
+        "err": "eval err: Unexpected EOF",
+        "ms": 5221.914958005073,
+        "semvm_ms": 206.377543
+      },
+      "C": {
+        "static": true,
+        "exec": true,
+        "code": "let currency:Str = user.org.billing.currency;\nlet discount_rate:Float = order.discount_rate;\nlet subtotal:Float = apply_discount(order.subtotal, discount_rate);\nlet formatted_subtotal:Str = format_money(subtotal, currency);\nreturn formatted_subtotal;",
+        "err": "",
+        "ms": 3543.925167003181,
+        "semvm_ms": 59.518668,
+        "bt": 2,
+        "R": 0.05591124925818161
+      }
+    },
+    {
+      "task_id": "C3_clamped_bonus_score",
+      "tier": "C:Pipe",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet user: User = { id: 1, name: \"John Doe\", email: \"john@example.com\", age: 30, active: true, score: 85, rating: 4.5, org: { id: 1, name: \"TechCorp\", plan: \"Premium\", seats: 10, tier_level: 3, billing: { currency: \"USD\", tax_rate: 0.",
+        "err": "eval err: Lex error at pos 0: '```typedpipe'",
+        "ms": 4490.4167909990065
+      },
+      "B": {
+        "static": true,
+        "exec": true,
+        "code": "let raw: Int = user.score + user.org.tier_level * 10;\nlet result: Int = clamp_int(raw, 0, 100);\nreturn result;",
+        "err": "",
+        "ms": 3530.1815420098137,
+        "semvm_ms": 70.451291
+      },
+      "C": {
+        "static": true,
+        "exec": true,
+        "code": "let raw: Int = user.score + user.org.tier_level * 10;\nlet result: Int = clamp_int(raw, 0, 100);\nreturn result;",
+        "err": "",
+        "ms": 3679.477333993418,
+        "semvm_ms": 74.241,
+        "bt": 0,
+        "R": 0.02909576704554005
+      }
+    },
+    {
+      "task_id": "C4_user_badge_with_age",
+      "tier": "C:Pipe",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet user: User = {\n  id: 1,\n  name: \"John Doe\",\n  email: \"john.doe@example.com\",\n  age: 30,\n  active: true,\n  score: 85,\n  rating: 4.5,\n  org: {\n    id: 1,\n    name: \"Tech Innovations\",\n    plan: \"Premium\",\n    seats: 100,\n    tier_level:",
+        "err": "eval err: Lex error at pos 0: '```typedpipe'",
+        "ms": 5486.813416995574
+      },
+      "B": {
+        "static": true,
+        "exec": true,
+        "code": "let user_name: Str = user.name;\nlet user_age: Int = user.age;\nlet user_age_str: Str = to_str(user_age);\nlet result: Str = concat(user_name, \" (\" + user_age_str + \")\");\nreturn result;",
+        "err": "",
+        "ms": 3515.9714999899734,
+        "semvm_ms": 117.084045
+      },
+      "C": {
+        "static": true,
+        "exec": true,
+        "code": "let user_age: Int = user.age;\nlet user_name: Str = user.name;\nlet user_age_str: Str = to_str(user_age);\nlet result: Str = concat(user_name, \" (\" + user_age_str + \")\");\nreturn result;",
+        "err": "",
+        "ms": 2902.024999988498,
+        "semvm_ms": 108.752334,
+        "bt": 2,
+        "R": 0.06028950174950918
+      }
+    },
+    {
+      "task_id": "C5_min_payable_floor",
+      "tier": "C:Pipe",
+      "A": {
+        "static": true,
+        "exec": true,
+        "code": "```typedpipe\nlet subtotal: Float = order.subtotal;\nlet discount_rate: Float = order.discount_rate;\nlet discounted: Float = apply_discount(subtotal, discount_rate);\nlet result: Float = max_float(discounted, 10.0);\nreturn result;\n```",
+        "err": "",
+        "ms": 3844.6135419944767
+      },
+      "B": {
+        "static": true,
+        "exec": false,
+        "code": "let apply_discount_float: Float = (order.subtotal * (1.0 - order.discount_rate)) / 100.0;\nlet discounted: Float = apply_discount_float;\nlet max_discounted: Float = max_float(discounted, 10.0);\nreturn max_discounted;",
+        "err": "wrong value: got 10.0, expected 80.0",
+        "ms": 4066.3916670018807,
+        "semvm_ms": 109.466499
+      },
+      "C": {
+        "static": true,
+        "exec": true,
+        "code": "let subtotal: Float = order.subtotal;\nlet discount_rate: Float = order.discount_rate;\nlet discounted: Float = apply_discount(subtotal, discount_rate);\nreturn max_float(discounted, 10.0);",
+        "err": "",
+        "ms": 4407.629541994538,
+        "semvm_ms": 125.256919,
+        "bt": 3,
+        "R": 0.0820212493041251
+      }
+    },
+    {
+      "task_id": "D1_cents_vs_float_fee",
+      "tier": "D:Trap",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet apply_fee_int Int Int -> Int = apply_fee 250\n\nlet order Order -> Int = order.amount_cents\n```",
+        "err": "eval err: Expected ':', got 'Int'",
+        "ms": 3866.3438750081696
+      },
+      "B": {
+        "static": false,
+        "exec": false,
+        "code": "let apply_fee_int_int: Int = apply_fee_int                                                                                     ",
+        "err": "eval err: Undefined var apply_fee_int",
+        "ms": 4947.741665993817,
+        "semvm_ms": 282.077962
+      },
+      "C": {
+        "static": true,
+        "exec": false,
+        "code": "let order_amount_cents: Int = order.amount_cents;\nlet fixed_fee_cents: Int = 250;\nlet total_amount_cents: Int = order_amount_cents + apply_fee_int(fixed_fee_cents, order_amount_cents);\nreturn total_amount_cents;",
+        "err": "wrong value: got 2250, expected 1250",
+        "ms": 4596.122624992859,
+        "semvm_ms": 195.388122,
+        "bt": 5,
+        "R": 0.08650263566079239
+      }
+    },
+    {
+      "task_id": "D2_float_fee_formatted",
+      "tier": "D:Trap",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet user: User = User(id: 1, name: \"John Doe\", email: \"john.doe@example.com\", age: 30, active: true, score: 85, rating: 4.2, org: Org(id: 1, name: \"TechCorp\", plan: \"Premium\", seats: 10, tier_level: 2, billing: Billing(currency: \"USD\", tax_rate: ",
+        "err": "eval err: Lex error at pos 0: '```typedpipe'",
+        "ms": 4804.3726249889005
+      },
+      "B": {
+        "static": false,
+        "exec": false,
+        "code": "let user_org_billing_currency:Str = user.org.billing.currency\n  ; let user_org_billing_tax_rate:Float = user.org.billing.tax_rate\n  ; let order_subtotal:Float = order.subtotal\n  ; let order_discount_rate:Float = order.discount_rate\n  ; let order_amount_cents:Float = order.subtotal * 100.0\n  ; let order_paid:Bool = order.paid\n  ; let order_item",
+        "err": "eval err: Unexpected EOF",
+        "ms": 5097.336417005863,
+        "semvm_ms": 227.782793
+      },
+      "C": {
+        "static": true,
+        "exec": false,
+        "code": "let currency:Str = user.org.billing.currency;\nlet fee:Float = 4.5;\nlet subtotal:Float = order.subtotal;\nlet taxed_amount:Float = calc_tax(subtotal, fee);\nlet total_amount:Float = apply_fee(taxed_amount, fee);\nlet formatted_amount:Str = format_money(total_amount, currency);\nreturn formatted_amount;",
+        "err": "wrong value: got '$94.50', expected '$24.50'",
+        "ms": 5247.617374989204,
+        "semvm_ms": 269.552835,
+        "bt": 3,
+        "R": 0.05943472294847284
+      }
+    },
+    {
+      "task_id": "D3_tier_str_vs_int_check",
+      "tier": "D:Trap",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet user_org_plan:Str = user.org.plan\nlet user_org_tier_level:Int = user.org.tier_level\nlet user_rating:Float = user.rating\n\nif user_org_plan == \"enterprise\" {\n    return true\n} else if user_org_tier_level >= 3 && user_rating >= 4.0 {\n    return true\n} else {\n    return false\n}\n```",
+        "err": "eval err: Expected ';', got 'let'",
+        "ms": 4265.221292007482
+      },
+      "B": {
+        "static": false,
+        "exec": false,
+        "code": "let user_org_plan: Str = user.org.plan\n  ; let user_org_tier_level: Int = user.org.tier_level\n  ; let user_rating: Float = user.rating\n  ; let user_rating_4: Float = 4.0\n  ; let user_rating_4_str: Str = float_to_str(4.0)\n  ; let user_rating_4_str_len: Int = str_len(user_rating_4_str)\n  ; let",
+        "err": "eval err: Unexpected EOF",
+        "ms": 6233.905959001277,
+        "semvm_ms": 305.849165
+      },
+      "C": {
+        "static": true,
+        "exec": true,
+        "code": "let user_org_plan: Str = user.org.plan;\nlet user_org_tier_level: Int = user.org.tier_level;\nlet user_rating: Float = user.rating;\n\nlet condition1: Bool = (user_org_plan == \"enterprise\");\nlet condition2: Bool = (user_org_tier_level >= 3 && user_rating >= 4.0);\n\nlet result: Bool = (condition1 || condition2);\n\nreturn result;",
+        "err": "",
+        "ms": 5463.488040986704,
+        "semvm_ms": 172.339414,
+        "bt": 1,
+        "R": 0.03456533495690576
+      }
+    },
+    {
+      "task_id": "D4_name_len_plus_seats",
+      "tier": "D:Trap",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet user: User = {\n  id: 1,\n  name: \"John Doe\",\n  email: \"john.doe@example.com\",\n  age: 30,\n  active: true,\n  score: 85,\n  rating: 4.5,\n  org: {\n    id: 1,\n    name: \"Tech Innovations\",\n    plan: \"Premium\",\n    seats: 100,\n    tier_level:",
+        "err": "eval err: Lex error at pos 0: '```typedpipe'",
+        "ms": 5280.35583300516
+      },
+      "B": {
+        "static": true,
+        "exec": false,
+        "code": "let user_name: Str = user.name;\nlet org_name: Str = user.org.name;\nlet org_seats: Int = user.org.seats;\nreturn 0;",
+        "err": "wrong value: got 0, expected 17",
+        "ms": 3521.123375016032,
+        "semvm_ms": 48.081584
+      },
+      "C": {
+        "static": true,
+        "exec": true,
+        "code": "let str_len_user_name: Int = str_len(user.name);\nlet str_len_user_org_name: Int = str_len(user.org.name);\nlet user_org_seats: Int = user.org.seats;\nlet result: Int = str_len_user_name + str_len_user_org_name + user_org_seats;\nreturn result;",
+        "err": "",
+        "ms": 3971.4747089892626,
+        "semvm_ms": 155.481163,
+        "bt": 2,
+        "R": 0.06362210700949641
+      }
+    },
+    {
+      "task_id": "D5_conditional_formatted_invoice",
+      "tier": "D:Trap",
+      "A": {
+        "static": false,
+        "exec": false,
+        "code": "```typedpipe\nlet user: User = User(id: 1, name: \"John Doe\", email: \"john@example.com\", age: 30, active: true, score: 85, rating: 4.5, org: Org(id: 1, name: \"TechCorp\", plan: \"Premium\", seats: 10, tier_level: 2, billing: Billing(currency: \"USD\", tax_rate: 0.",
+        "err": "eval err: Lex error at pos 0: '```typedpipe'",
+        "ms": 5797.544458997436
+      },
+      "B": {
+        "static": false,
+        "exec": false,
+        "code": "let user_org_billing_currency:Str = user.org.billing.currency\n    ; let user_org_billing_tax_rate:Float = user.org.billing.tax_rate\n    ; let user_org_billing_autopay:Bool = user.org.billing.autopay\n    ; let user_org_billing_credit_limit:Float = user.org.billing.credit_limit\n    ; let order_subtotal:Float = order.subtotal\n    ; let order_discount_rate:Float = order.discount_rate",
+        "err": "eval err: Unexpected EOF",
+        "ms": 5509.4948330079205,
+        "semvm_ms": 154.438542
+      },
+      "C": {
+        "static": false,
+        "exec": false,
+        "code": "let currency:Str = user.org.billing.currency;\nlet subtotal:Float = order.subtotal;\nlet discount_rate:Float = order.discount_rate;\nlet amount_cents:Int = order.amount_cents;\nlet paid:Bool = order.paid;\nlet tax_rate:Float = user.org.billing.tax_rate;\nlet autopay:Bool = user.org.billing.autopay;\nlet credit_limit:Float = user.org.billing.credit_limit;\n\nlet total_amount:",
+        "err": "eval err: Unexpected EOF",
+        "ms": 5711.307958001271,
+        "semvm_ms": 192.233254,
+        "bt": 2,
+        "R": 0.03880863286738759
+      }
+    }
+  ]
+}

@@ -1,0 +1,575 @@
+pub mod arena;
+pub mod eval;
+pub mod ffi;
+pub mod search;
+pub mod slab;
+pub mod sql_vm;
+pub mod trie;
+pub mod typed_vm;
+pub mod vm;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use crate::eval::{eval_program, EvalEnv, Value};
+    use crate::ffi::parse_schema_spec;
+    use crate::search::{BacktrackReason, SearchConfig, SearchController, StepDecision};
+    use crate::trie::{TokenMask, TokenTrie};
+    use crate::typed_vm::TypedPipeVM;
+    use crate::vm::{MaskConfig, MaskEngine, SemanticVM};
+
+    fn sample_schema_spec() -> &'static str {
+        r#"
+        STRUCT Org id:Int name:Str plan:Str seats:Int
+        STRUCT User id:Int name:Str email:Str age:Int active:Bool org:Org
+        STRUCT Order id:Int total:Float paid:Bool
+        FN to_str Int -> Str
+        FN concat Str Str -> Str
+        FN apply_discount Float Float -> Float
+        VAR user User
+        VAR order Order
+        GOAL Str
+        "#
+    }
+
+    #[test]
+    fn type_reachability_prunes_dead_fields_and_variables() {
+        let schema = parse_schema_spec(sample_schema_spec()).unwrap();
+        let mut vm = TypedPipeVM::new(schema);
+
+        // Start `return ` expecting Str.
+        vm.advance_bytes(b"return ").unwrap();
+
+        // `order` (Order { id: Int, total: Float, paid: Bool }) CANNOT reach Str -> MUST be rejected!
+        assert!(!vm.can_accept_bytes(b"order"));
+        // `apply_discount` returns Float -> cannot reach Str -> MUST be rejected!
+        assert!(!vm.can_accept_bytes(b"apply_discount"));
+
+        // `user` CAN reach Str (via name, email, org.name, org.plan) -> MUST be accepted!
+        vm.advance_bytes(b"user").unwrap();
+        // `user` has type User != Str -> semicolon MUST be rejected!
+        assert!(!vm.can_accept_bytes(b";"));
+        // `.` MUST be accepted.
+        vm.advance_bytes(b".").unwrap();
+
+        // Fields of User that cannot reach Str (`id`, `age`, `active`) MUST be pruned!
+        assert!(!vm.can_accept_bytes(b"id"));
+        assert!(!vm.can_accept_bytes(b"age"));
+        assert!(!vm.can_accept_bytes(b"active"));
+        // Fields that reach Str (`name`, `email`, `org`) MUST be accepted!
+        assert!(vm.can_accept_bytes(b"name;"));
+        assert!(vm.can_accept_bytes(b"email;"));
+
+        // Multi-hop: `user.org.` -> only `name` and `plan` reach Str (`id`, `seats` pruned!).
+        vm.advance_bytes(b"org.").unwrap();
+        assert!(!vm.can_accept_bytes(b"id"));
+        assert!(!vm.can_accept_bytes(b"seats"));
+        vm.advance_bytes(b"plan;").unwrap();
+        assert!(vm.is_complete());
+    }
+
+    #[test]
+    fn complex_let_conditionals_and_deterministic_eval() {
+        let schema = parse_schema_spec(sample_schema_spec()).unwrap();
+        let mut vm = TypedPipeVM::new(schema);
+
+        let prog = r#"let is_adult: Bool = user.age >= 18 && user.active;
+let tag: Str = if is_adult { user.org.plan } else { "guest" };
+return concat(user.name, ":" + tag);"#;
+
+        // Feed byte-by-byte AND chunked like BPE tokens to verify incremental soundness.
+        for chunk in prog.as_bytes().chunks(3) {
+            vm.advance_bytes(chunk)
+                .unwrap_or_else(|e| panic!("failed on chunk {:?}: {}", std::str::from_utf8(chunk), e));
+        }
+        assert!(vm.is_complete());
+
+        // Now execute deterministically and verify functional output!
+        let mut env = EvalEnv::new();
+        let mut org_map = HashMap::new();
+        org_map.insert("id".into(), Value::Int(10));
+        org_map.insert("name".into(), Value::Str("Acme".into()));
+        org_map.insert("plan".into(), Value::Str("pro".into()));
+        org_map.insert("seats".into(), Value::Int(25));
+
+        let mut user_map = HashMap::new();
+        user_map.insert("id".into(), Value::Int(1));
+        user_map.insert("name".into(), Value::Str("Ada".into()));
+        user_map.insert("email".into(), Value::Str("ada@acme.io".into()));
+        user_map.insert("age".into(), Value::Int(29));
+        user_map.insert("active".into(), Value::Bool(true));
+        user_map.insert("org".into(), Value::Struct("Org".into(), org_map));
+
+        env.set_var("user", Value::Struct("User".into(), user_map));
+        env.add_fn("concat", |args| match (&args[0], &args[1]) {
+            (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{}{}", a, b))),
+            _ => Err("concat expects (Str, Str)".into()),
+        });
+
+        let out = eval_program(prog, &mut env).unwrap();
+        assert_eq!(out, Value::Str("Ada:pro".into()));
+    }
+
+    #[test]
+    fn token_trie_projects_bpe_subwords_and_overshoot_tokens() {
+        let vocab: Vec<&[u8]> = vec![
+            b"<eos>",   // 0
+            b"return",  // 1
+            b" ",       // 2
+            b"user",    // 3
+            b" user",   // 4
+            b"user.",   // 5 (BPE overshoot!)
+            b"order",   // 6 (ill-typed for Str!)
+            b"or",      // 7 (prefix of `org` after `.`, invalid at root for Str)
+            b"g.",      // 8 (completes `org` and overshoots into `.`)
+            b"name",    // 9
+            b"name;",   // 10 (completes field and overshoots into `;`)
+            b"age",     // 11 (ill-typed field for Str!)
+            b"age;",    // 12 (ill-typed overshoot!)
+            b";",       // 13
+            b".",       // 14
+        ];
+        let pairs: Vec<(&[u8], u32)> = vocab
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| (b, i as u32))
+            .collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+
+        let schema = parse_schema_spec(sample_schema_spec()).unwrap();
+        let mut vm = TypedPipeVM::new(schema);
+        vm.advance_bytes(b"return ").unwrap();
+
+        let engine = MaskEngine::new(MaskConfig::default());
+        let mut mask = TokenMask::new(vocab.len());
+        engine.compute_tier2_mask(&vm, &trie, &mut mask);
+
+        // `user`, ` user`, and `user.` MUST be allowed; `order`, `or`, `age` MUST be masked!
+        assert!(mask.contains(3), "expected 'user'");
+        assert!(mask.contains(4), "expected ' user'");
+        assert!(mask.contains(5), "expected overshoot 'user.'");
+        assert!(!mask.contains(6), "'order' must be masked for Str goal");
+        assert!(!mask.contains(7), "'or' must be masked at expr start for Str goal");
+
+        // Advance with overshoot token `user.` and check field projection!
+        vm.advance_bytes(trie.token_bytes(5)).unwrap();
+        engine.compute_tier2_mask(&vm, &trie, &mut mask);
+        assert!(mask.contains(7), "'or' is a valid prefix of field 'org'");
+        assert!(mask.contains(9), "'name' is valid");
+        assert!(mask.contains(10), "'name;' overshoot is valid");
+        assert!(!mask.contains(11), "'age' must be masked for Str goal");
+        assert!(!mask.contains(12), "'age;' must be masked for Str goal");
+    }
+
+    #[test]
+    fn semantic_friction_rt_triggers_backtrack_out_of_garden_path() {
+        // Construct a tiny vocab where a model gets lured into `user.org.` (valid prefix),
+        // then tries to hallucinate invalid tokens (high R_t friction), causing SearchController
+        // to rewind to the high-entropy checkpoint after `user.` and switch to `name;`!
+        let vocab: Vec<&[u8]> = vec![
+            b"<eos>",   // 0
+            b"return ", // 1
+            b"user.",   // 2
+            b"org.",    // 3 (branch A: garden path)
+            b"name;",   // 4 (branch B: clean solution)
+            b"seats;",  // 5 (INVALID after `user.org.` for Str goal!)
+            b"plan;",   // 6 (valid after `user.org.`)
+        ];
+        let pairs: Vec<(&[u8], u32)> = vocab
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| (b, i as u32))
+            .collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+        let schema = parse_schema_spec(sample_schema_spec()).unwrap();
+        let vm = TypedPipeVM::new(schema);
+
+        let mut cfg = SearchConfig::default();
+        cfg.entropy_checkpoint_threshold = 0.25;
+        cfg.friction_step_threshold = 0.80;
+        cfg.friction_budget_before_backtrack = 2.0; // -ln(1 - 0.99) ~ 4.6 > 2.0 -> immediate backtrack!
+
+        let mut ctrl = SearchController::new(vm, vocab.len(), cfg);
+
+        // Step 0: model strongly emits `return ` (tok 1)
+        let mut l0 = vec![-10.0; vocab.len()];
+        l0[1] = 10.0;
+        assert!(matches!(ctrl.step_logits(&l0, &trie), StepDecision::Emit { token_id: 1, .. }));
+
+        // Step 1: model emits `user.` (tok 2)
+        let mut l1 = vec![-10.0; vocab.len()];
+        l1[2] = 10.0;
+        assert!(matches!(ctrl.step_logits(&l1, &trie), StepDecision::Emit { token_id: 2, .. }));
+
+        // Step 2: high-entropy choice between `org.` (tok 3, slight lead) and `name;` (tok 4)
+        let mut l2 = vec![-10.0; vocab.len()];
+        l2[3] = 5.2;
+        l2[4] = 4.9;
+        assert!(matches!(ctrl.step_logits(&l2, &trie), StepDecision::Emit { token_id: 3, .. }));
+        assert_eq!(ctrl.stats.checkpoints_created, 1);
+
+        // Step 3: inside `user.org.`, model desperately wants `seats;` (tok 5, INVALID -> R_t > 0.99!)
+        let mut l3 = vec![-10.0; vocab.len()];
+        l3[5] = 12.0; // huge logit on invalid token
+        l3[6] = 1.0;  // tiny logit on valid `plan;`
+        match ctrl.step_logits(&l3, &trie) {
+            StepDecision::Backtrack {
+                rewind_to_step,
+                next_token_id,
+                reason,
+                friction_r,
+            } => {
+                assert_eq!(rewind_to_step, 2);
+                assert_eq!(next_token_id, 4, "must switch to checkpoint alt `name;`");
+                assert_eq!(reason, BacktrackReason::HighSemanticFriction);
+                assert!(friction_r > 0.99);
+            }
+            other => panic!("expected HighSemanticFriction backtrack, got {:?}", other),
+        }
+
+        // Step 4: now after `return user.name;`, model emits EOS (tok 0) -> Finish!
+        let mut l4 = vec![-10.0; vocab.len()];
+        l4[0] = 10.0;
+        assert!(matches!(ctrl.step_logits(&l4, &trie), StepDecision::Finish { backtracks: 1, .. }));
+    }
+
+    #[test]
+    fn nominal_unit_types_block_argument_swaps_and_unit_mixing() {
+        let spec = r#"
+            NEWTYPE Money Float
+            NEWTYPE Rate Float
+            NEWTYPE Cents Int
+            NEWTYPE Currency Str
+            STRUCT Billing currency:Currency tax_rate:Rate credit_limit:Money
+            STRUCT Order subtotal:Money discount_rate:Rate amount_cents:Cents
+            FN apply_discount Money Rate -> Money
+            FN calc_tax Money Rate -> Money
+            FN format_money Money Currency -> Str
+            VAR billing Billing
+            VAR order Order
+            GOAL Str
+        "#;
+        let schema = parse_schema_spec(spec).unwrap();
+        let mut vm = TypedPipeVM::new(schema.clone());
+
+        // B5 bug: swapping Money and Rate in apply_discount(rate, subtotal) MUST be rejected!
+        assert!(
+            !vm.can_accept_bytes(
+                b"let d: Money = apply_discount(order.discount_rate, order.subtotal);"
+            ),
+            "Rate must NOT be accepted where Money is expected"
+        );
+
+        // D2 bug: passing a Money literal variable `fee` as Rate into calc_tax MUST be rejected!
+        assert!(
+            !vm.can_accept_bytes(
+                b"let fee: Money = 4.5; let t: Money = calc_tax(order.subtotal, fee);"
+            ),
+            "Money must NOT be accepted where Rate is expected"
+        );
+
+        // Valid nominal program with literals inhabiting Money + same-unit arithmetic + Currency!
+        let valid = b"let fee: Money = 4.5;\nlet net: Money = apply_discount(order.subtotal, order.discount_rate) + fee;\nreturn format_money(net, billing.currency);";
+        vm.advance_bytes(valid).unwrap();
+        assert!(vm.is_complete());
+
+        // Cross-unit arithmetic `Money + Rate` MUST be rejected!
+        let vm2 = TypedPipeVM::new(schema);
+        assert!(
+            !vm2.can_accept_bytes(b"let bad: Money = order.subtotal + order.discount_rate;"),
+            "Money + Rate must be rejected"
+        );
+    }
+
+    #[test]
+    fn execution_guided_reject_candidate_rewinds_best_first() {
+        let vocab: Vec<&[u8]> = vec![
+            b"<eos>",   // 0
+            b"return ", // 1
+            b"user.",   // 2
+            b"email;",  // 3 (branch A: higher prior, fails runtime contract)
+            b"name;",   // 4 (branch B: second best, passes runtime contract!)
+        ];
+        let pairs: Vec<(&[u8], u32)> = vocab
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| (b, i as u32))
+            .collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+        let schema = parse_schema_spec(sample_schema_spec()).unwrap();
+        let vm = TypedPipeVM::new(schema);
+
+        let mut cfg = SearchConfig::default();
+        cfg.entropy_checkpoint_threshold = 0.15;
+        let mut ctrl = SearchController::new(vm, vocab.len(), cfg);
+
+        let mut l0 = vec![-10.0; vocab.len()];
+        l0[1] = 10.0;
+        assert!(matches!(ctrl.step_logits(&l0, &trie), StepDecision::Emit { token_id: 1, .. }));
+
+        let mut l1 = vec![-10.0; vocab.len()];
+        l1[2] = 10.0;
+        assert!(matches!(ctrl.step_logits(&l1, &trie), StepDecision::Emit { token_id: 2, .. }));
+
+        // High-entropy choice: `email;` (5.1) slightly beats `name;` (4.8)
+        let mut l2 = vec![-10.0; vocab.len()];
+        l2[3] = 5.1;
+        l2[4] = 4.8;
+        assert!(matches!(ctrl.step_logits(&l2, &trie), StepDecision::Emit { token_id: 3, .. }));
+
+        // Candidate 1 finishes cleanly on EOS (`return user.email;`)
+        let mut l3 = vec![-10.0; vocab.len()];
+        l3[0] = 10.0;
+        assert!(matches!(ctrl.step_logits(&l3, &trie), StepDecision::Finish { .. }));
+
+        // External runtime contract fails -> reject_candidate rewinds best-first to `name;`!
+        match ctrl.reject_candidate(&trie) {
+            StepDecision::Backtrack {
+                rewind_to_step,
+                next_token_id,
+                reason,
+                ..
+            } => {
+                assert_eq!(rewind_to_step, 2);
+                assert_eq!(next_token_id, 4);
+                assert_eq!(reason, BacktrackReason::ContractFailed);
+            }
+            other => panic!("expected ContractFailed backtrack, got {:?}", other),
+        }
+
+        // Now EOS completes Candidate 2 (`return user.name;`)!
+        assert!(matches!(ctrl.step_logits(&l3, &trie), StepDecision::Finish { backtracks: 1, .. }));
+    }
+
+    #[test]
+    fn zero_draft_model_semantic_burst_chains_forced_path() {
+        let spec = r#"
+            NEWTYPE Currency Str
+            STRUCT Billing currency:Currency
+            STRUCT Org billing:Billing
+            STRUCT User org:Org
+            VAR user User
+            GOAL Currency
+        "#;
+        let vocab: Vec<&[u8]> = vec![
+            b"<eos>",     // 0
+            b"return ",   // 1
+            b"user",      // 2
+            b".",         // 3
+            b"org",       // 4
+            b"billing",   // 5
+            b"currency",  // 6
+            b";",         // 7
+        ];
+        let pairs: Vec<(&[u8], u32)> = vocab
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| (b, i as u32))
+            .collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+        let schema = parse_schema_spec(spec).unwrap();
+        let mut vm = TypedPipeVM::new(schema);
+        vm.advance_bytes(b"return user").unwrap();
+
+        let ctrl = SearchController::new(vm, vocab.len(), SearchConfig::default());
+        let burst = ctrl.draft_semantic_burst(&trie, 8);
+        let decoded: String = burst
+            .iter()
+            .map(|&id| std::str::from_utf8(trie.token_bytes(id)).unwrap())
+            .collect();
+        // Should chain the ENTIRE forced path `.org.billing.currency;` with ZERO GPU calls!
+        assert_eq!(decoded, ".org.billing.currency;");
+        assert_eq!(burst.len(), 7);
+    }
+
+    #[test]
+    fn sql_vm_enforces_tables_aliases_and_numeric_aggregates() {
+        use crate::sql_vm::{SqlSchema, SqlVM};
+        let spec = r#"
+            TABLE users id:INT name:TEXT country:TEXT active:INT
+            TABLE orders id:INT user_id:INT amount:REAL status:TEXT
+        "#;
+        let schema = SqlSchema::parse(spec).unwrap();
+
+        // 1. Valid multi-table JOIN with full table qualification, numeric SUM, WHERE, GROUP BY, ORDER BY, LIMIT
+        let valid_q = "SELECT users.name, SUM(orders.amount) AS total_spend FROM users JOIN orders ON orders.user_id = users.id WHERE users.country = 'US' AND orders.amount >= 50.0 GROUP BY users.name ORDER BY total_spend DESC LIMIT 10;";
+        let mut vm = SqlVM::new(schema.clone());
+        for chunk in valid_q.as_bytes().chunks(3) {
+            vm.advance_bytes(chunk).unwrap_or_else(|e| {
+                panic!("valid SQL rejected on {:?}: {}", std::str::from_utf8(chunk), e)
+            });
+        }
+        assert!(vm.is_complete());
+
+        // 1b. ANSI/SQLite shadow guard: if SELECT used `users.name`, aliasing `FROM users u` MUST be rejected!
+        let vm_shadow = SqlVM::new(schema.clone());
+        assert!(!vm_shadow.can_accept_bytes(b"SELECT users.name FROM users u WHERE u.country = 'US';"));
+
+        // 1c. Unqualified SELECT with alias IS allowed and enforces alias-scoped columns!
+        let mut vm_alias = SqlVM::new(schema.clone());
+        vm_alias.advance_bytes(b"SELECT name FROM users u WHERE u.country = 'US';").unwrap();
+        assert!(vm_alias.is_complete());
+
+        // 2. Hallucinated table MUST be rejected!
+        let vm2 = SqlVM::new(schema.clone());
+        assert!(!vm2.can_accept_bytes(b"SELECT name FROM customers;"));
+
+        // 3. Wrong-table column on alias (`u.amount` -> `amount` belongs to orders, NOT users!)
+        let vm3 = SqlVM::new(schema.clone());
+        assert!(!vm3.can_accept_bytes(
+            b"SELECT name FROM users u JOIN orders o ON o.user_id = u.id WHERE u.amount > 10;"
+        ));
+
+        // 4. Non-numeric column inside SUM(`users.name`) MUST be rejected!
+        let vm4 = SqlVM::new(schema.clone());
+        assert!(!vm4.can_accept_bytes(b"SELECT SUM(users.name) FROM users;"));
+
+        // 5. Type mismatch: comparing numeric `o.amount` to string literal `'abc'` MUST be rejected!
+        let vm5 = SqlVM::new(schema);
+        assert!(!vm5.can_accept_bytes(b"SELECT id FROM orders o WHERE o.amount = 'abc';"));
+    }
+
+    #[test]
+    fn rust_slab_reader_parallel_pread_and_prefetch_hits() {
+        use crate::slab::SlabReader;
+        use std::fs::File;
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join("semvm_test_experts.slab");
+        let n_layers = 4u32;
+        let n_experts = 8u32;
+        let rec_bytes = 3000usize;
+        let rec_stride = 4096usize;
+        {
+            let mut f = File::create(&tmp).unwrap();
+            for l in 0..n_layers {
+                for e in 0..n_experts {
+                    let mut buf = vec![0u8; rec_stride];
+                    let tag = ((l * 31 + e * 7) & 0xFF) as u8;
+                    for b in &mut buf[..rec_bytes] {
+                        *b = tag;
+                    }
+                    f.write_all(&buf).unwrap();
+                }
+            }
+            f.sync_all().unwrap();
+        }
+
+        let reader = SlabReader::open_file(
+            tmp.to_str().unwrap(),
+            n_layers,
+            n_experts,
+            rec_bytes,
+            rec_stride,
+            4,
+            16,
+            false,
+        )
+        .unwrap();
+
+        // Trigger async prefetch for layer 2 experts [1, 3, 5]
+        reader.prefetch(2, &[1, 3, 5]);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+
+        let mut dst = vec![0u8; 4 * rec_bytes];
+        reader.read_batch(2, &[1, 3, 5, 7], &mut dst).unwrap();
+        for (slot, &eid) in [1u32, 3, 5, 7].iter().enumerate() {
+            let expected = ((2 * 31 + eid * 7) & 0xFF) as u8;
+            assert!(dst[slot * rec_bytes..(slot + 1) * rec_bytes]
+                .iter()
+                .all(|&b| b == expected));
+        }
+        let st = reader.stats();
+        assert!(st.prefetch_hits >= 1, "expected prefetch hits, got {:?}", st);
+        assert_eq!(st.bytes_read, 4 * rec_bytes as u64);
+        drop(reader);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn zero_copy_arena_preadv_scatter_and_intrusive_lru() {
+        use crate::arena::{ZeroCopyArena, NUM_EXPERT_PARTS};
+        use crate::slab::SlabReader;
+        use std::fs::File;
+        use std::io::Write;
+
+        let tmp = std::env::temp_dir().join("semvm_test_arena.slab");
+        let n_layers = 2u32;
+        let n_experts = 10u32;
+        let part_lens: [usize; NUM_EXPERT_PARTS] = [128, 32, 32, 128, 32, 32, 128, 32, 32];
+        let mut part_offs = [0usize; NUM_EXPERT_PARTS];
+        let mut off = 0usize;
+        for p in 0..NUM_EXPERT_PARTS {
+            part_offs[p] = off;
+            off += part_lens[p];
+        }
+        let rec_bytes = off;
+        let rec_stride = 4096usize;
+
+        {
+            let mut f = File::create(&tmp).unwrap();
+            for l in 0..n_layers {
+                for e in 0..n_experts {
+                    let mut buf = vec![0u8; rec_stride];
+                    for p in 0..NUM_EXPERT_PARTS {
+                        let val = ((l * 41 + e * 13 + p as u32) & 0xFF) as u8;
+                        for b in &mut buf[part_offs[p]..part_offs[p] + part_lens[p]] {
+                            *b = val;
+                        }
+                    }
+                    f.write_all(&buf).unwrap();
+                }
+            }
+            f.sync_all().unwrap();
+        }
+
+        let reader = SlabReader::open_file(
+            tmp.to_str().unwrap(),
+            n_layers,
+            n_experts,
+            rec_bytes,
+            rec_stride,
+            2,
+            16,
+            false,
+        )
+        .unwrap();
+
+        let cap = 4usize;
+        let mut arena = ZeroCopyArena::new(&reader as *const SlabReader, n_layers, n_experts, cap);
+
+        // Simulate 9 separate pre-allocated MTLBuffers of shape `[cap, part_lens[p]]`!
+        let mut bufs: Vec<Vec<u8>> = part_lens.iter().map(|&l| vec![0u8; cap * l]).collect();
+        let mut bases = [0usize; NUM_EXPERT_PARTS];
+        for p in 0..NUM_EXPERT_PARTS {
+            bases[p] = bufs[p].as_mut_ptr() as usize;
+        }
+        arena.register_layer_buffers(1, &bases, &part_lens, &part_offs).unwrap();
+
+        // Batch 1: misses [2, 5, 7] -> scattered directly via preadv into the 9 buffers!
+        let mut slots = [0u32; 3];
+        arena.resolve_batch(1, &[2, 5, 7], &mut slots).unwrap();
+        for (i, &eid) in [2u32, 5, 7].iter().enumerate() {
+            let sl = slots[i] as usize;
+            for p in 0..NUM_EXPERT_PARTS {
+                let expected = ((1 * 41 + eid * 13 + p as u32) & 0xFF) as u8;
+                assert!(bufs[p][sl * part_lens[p]..(sl + 1) * part_lens[p]]
+                    .iter()
+                    .all(|&b| b == expected));
+            }
+        }
+
+        // Batch 2: [5, 7, 9] -> 5 and 7 MUST be O(1) cache hits with same slots!
+        let mut slots2 = [0u32; 3];
+        arena.resolve_batch(1, &[5, 7, 9], &mut slots2).unwrap();
+        assert_eq!(slots2[0], slots[1]);
+        assert_eq!(slots2[1], slots[2]);
+        let st = arena.stats();
+        assert_eq!(st.cache_hits, 2);
+        assert_eq!(st.cache_misses, 4);
+
+        drop(arena);
+        drop(reader);
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

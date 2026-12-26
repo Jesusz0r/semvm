@@ -1,0 +1,386 @@
+//! Zero-dependency `mmap` `.safetensors` reader & writer (single-file and sharded checkpoints).
+//! Supports loading individual tensors directly into `MetalBuf` without touching skipped keys
+//! (crucial for 35B+ Beyond-RAM MoE checkpoints where `switch_mlp` lives in `.slab` on NVMe).
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+
+use crate::json::Json;
+use crate::metal::{MetalBuf, MetalCtx};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DType {
+    F32,
+    F16,
+    BF16,
+    U32,
+    I32,
+    U8,
+    I64,
+    U64,
+}
+
+impl DType {
+    pub fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "F32" => Ok(DType::F32),
+            "F16" => Ok(DType::F16),
+            "BF16" => Ok(DType::BF16),
+            "U32" => Ok(DType::U32),
+            "I32" => Ok(DType::I32),
+            "U8" => Ok(DType::U8),
+            "I64" => Ok(DType::I64),
+            "U64" => Ok(DType::U64),
+            other => Err(format!("unsupported safetensors dtype '{}'", other)),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DType::F32 => "F32",
+            DType::F16 => "F16",
+            DType::BF16 => "BF16",
+            DType::U32 => "U32",
+            DType::I32 => "I32",
+            DType::U8 => "U8",
+            DType::I64 => "I64",
+            DType::U64 => "U64",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn elem_size(&self) -> usize {
+        match self {
+            DType::F32 | DType::U32 | DType::I32 => 4,
+            DType::F16 | DType::BF16 => 2,
+            DType::U8 => 1,
+            DType::I64 | DType::U64 => 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TensorMeta {
+    pub dtype: DType,
+    pub shape: Vec<usize>,
+    pub data_start: usize,
+    pub data_end: usize,
+}
+
+#[allow(dead_code)]
+impl TensorMeta {
+    pub fn nbytes(&self) -> usize {
+        self.data_end - self.data_start
+    }
+}
+
+struct MmapFile {
+    ptr: *mut u8,
+    len: usize,
+    _file: File,
+}
+
+unsafe impl Send for MmapFile {}
+unsafe impl Sync for MmapFile {}
+
+impl MmapFile {
+    fn open(path: &Path) -> Result<Self, String> {
+        const PROT_READ: i32 = 0x1;
+        const MAP_PRIVATE: i32 = 0x2;
+        const MAP_FAILED: *mut std::ffi::c_void = !0usize as *mut std::ffi::c_void;
+        extern "C" {
+            fn mmap(
+                addr: *mut std::ffi::c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut std::ffi::c_void;
+        }
+        let file = File::open(path).map_err(|e| format!("open {:?}: {}", path, e))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("stat {:?}: {}", path, e))?
+            .len() as usize;
+        if len == 0 {
+            return Err(format!("empty safetensors file {:?}", path));
+        }
+        let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+        if ptr == MAP_FAILED {
+            return Err(format!("mmap failed on {:?}", path));
+        }
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            len,
+            _file: file,
+        })
+    }
+
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for MmapFile {
+    fn drop(&mut self) {
+        extern "C" {
+            fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+        }
+        unsafe {
+            munmap(self.ptr as *mut std::ffi::c_void, self.len);
+        }
+    }
+}
+
+pub struct SafetensorsFile {
+    mmap: MmapFile,
+    data_base: usize,
+    pub tensors: HashMap<String, TensorMeta>,
+}
+
+impl SafetensorsFile {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let mmap = MmapFile::open(path)?;
+        let raw = mmap.bytes();
+        if raw.len() < 8 {
+            return Err(format!("truncated safetensors header in {:?}", path));
+        }
+        let header_len = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
+        let data_base = 8 + header_len;
+        if data_base > raw.len() {
+            return Err(format!("corrupt safetensors header_len {} in {:?}", header_len, path));
+        }
+        let header_str = std::str::from_utf8(&raw[8..data_base])
+            .map_err(|_| format!("invalid utf8 header in {:?}", path))?;
+        let json = Json::parse(header_str)?;
+        let obj = json.as_obj().ok_or("safetensors header is not JSON object")?;
+        let mut tensors = HashMap::with_capacity(obj.len());
+        for (k, v) in obj {
+            if k == "__metadata__" {
+                continue;
+            }
+            let dtype = DType::from_str(
+                v.get("dtype")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| format!("missing dtype for '{}'", k))?,
+            )?;
+            let shape: Vec<usize> = v
+                .get("shape")
+                .and_then(|x| x.as_arr())
+                .ok_or_else(|| format!("missing shape for '{}'", k))?
+                .iter()
+                .map(|x| x.as_usize().unwrap_or(0))
+                .collect();
+            let offs = v
+                .get("data_offsets")
+                .and_then(|x| x.as_arr())
+                .ok_or_else(|| format!("missing data_offsets for '{}'", k))?;
+            if offs.len() != 2 {
+                return Err(format!("invalid data_offsets for '{}'", k));
+            }
+            let s = offs[0].as_usize().ok_or("bad offset start")?;
+            let e = offs[1].as_usize().ok_or("bad offset end")?;
+            tensors.insert(
+                k.clone(),
+                TensorMeta {
+                    dtype,
+                    shape,
+                    data_start: s,
+                    data_end: e,
+                },
+            );
+        }
+        Ok(Self {
+            mmap,
+            data_base,
+            tensors,
+        })
+    }
+
+    pub fn tensor_bytes(&self, name: &str) -> Result<(&TensorMeta, &[u8]), String> {
+        let meta = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("tensor '{}' not found", name))?;
+        let start = self.data_base + meta.data_start;
+        let end = self.data_base + meta.data_end;
+        Ok((meta, &self.mmap.bytes()[start..end]))
+    }
+
+    pub fn load_metal(&self, ctx: &MetalCtx, name: &str) -> Result<(TensorMeta, MetalBuf), String> {
+        let (meta, bytes) = self.tensor_bytes(name)?;
+        let mut buf = ctx.alloc_uninit(bytes.len())?;
+        if !bytes.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr(), bytes.len());
+            }
+        }
+        Ok((meta.clone(), buf))
+    }
+}
+
+/// Unified multi-shard or single-file safetensors checkpoint store.
+pub struct SafetensorsStore {
+    shards: Vec<SafetensorsFile>,
+    index: HashMap<String, usize>,
+}
+
+#[allow(dead_code)]
+impl SafetensorsStore {
+    pub fn open_dir(dir: &Path) -> Result<Self, String> {
+        let index_path = dir.join("model.safetensors.index.json");
+        let mut shard_paths: Vec<PathBuf> = Vec::new();
+        if index_path.exists() {
+            let txt = std::fs::read_to_string(&index_path)
+                .map_err(|e| format!("read {:?}: {}", index_path, e))?;
+            let json = Json::parse(&txt)?;
+            let wm = json
+                .get("weight_map")
+                .and_then(|x| x.as_obj())
+                .ok_or("missing weight_map in index.json")?;
+            let mut seen = std::collections::BTreeSet::new();
+            for v in wm.values() {
+                if let Some(f) = v.as_str() {
+                    seen.insert(f.to_string());
+                }
+            }
+            for f in seen {
+                shard_paths.push(dir.join(f));
+            }
+        } else {
+            let single = dir.join("model.safetensors");
+            if single.exists() {
+                shard_paths.push(single);
+            } else {
+                // Collect any *.safetensors files sorted
+                let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+                    .map_err(|e| format!("readdir {:?}: {}", dir, e))?
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+                    .collect();
+                entries.sort();
+                shard_paths = entries;
+            }
+        }
+        if shard_paths.is_empty() {
+            return Err(format!("No .safetensors files found in {:?}", dir));
+        }
+
+        let mut shards = Vec::with_capacity(shard_paths.len());
+        let mut index = HashMap::new();
+        for (i, p) in shard_paths.iter().enumerate() {
+            let sf = SafetensorsFile::open(p)?;
+            for k in sf.tensors.keys() {
+                index.insert(k.clone(), i);
+            }
+            shards.push(sf);
+        }
+        Ok(Self { shards, index })
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.index.contains_key(name)
+    }
+
+    pub fn meta(&self, name: &str) -> Option<&TensorMeta> {
+        let &si = self.index.get(name)?;
+        self.shards[si].tensors.get(name)
+    }
+
+    pub fn tensor_bytes(&self, name: &str) -> Result<(&TensorMeta, &[u8]), String> {
+        let &si = self
+            .index
+            .get(name)
+            .ok_or_else(|| format!("tensor '{}' not found in checkpoint", name))?;
+        self.shards[si].tensor_bytes(name)
+    }
+
+    pub fn load_metal(&self, ctx: &MetalCtx, name: &str) -> Result<(TensorMeta, MetalBuf), String> {
+        let &si = self
+            .index
+            .get(name)
+            .ok_or_else(|| format!("tensor '{}' not found in checkpoint", name))?;
+        self.shards[si].load_metal(ctx, name)
+    }
+
+    /// Resolve a tensor that may have a `"language_model."` or `"model.language_model."` prefix (VLM checkpoints).
+    pub fn resolve_name(&self, name: &str) -> Option<String> {
+        if self.contains(name) {
+            return Some(name.to_string());
+        }
+        let prefixed = format!("language_model.{}", name);
+        if self.contains(&prefixed) {
+            return Some(prefixed);
+        }
+        if let Some(rest) = name.strip_prefix("model.") {
+            let p2 = format!("model.language_model.{}", rest);
+            if self.contains(&p2) {
+                return Some(p2);
+            }
+        }
+        None
+    }
+
+    pub fn load_metal_flex(
+        &self,
+        ctx: &MetalCtx,
+        name: &str,
+    ) -> Result<(TensorMeta, MetalBuf), String> {
+        let key = self
+            .resolve_name(name)
+            .ok_or_else(|| format!("tensor '{}' (or language_model.{}) not found", name, name))?;
+        self.load_metal(ctx, &key)
+    }
+
+    pub fn tensor_count(&self) -> usize {
+        self.index.len()
+    }
+}
+
+/// Minimal `.safetensors` writer (used by Layer 2 `PersistentMemoryStore`).
+pub fn write_safetensors(
+    path: &Path,
+    tensors: &[(&str, DType, &[usize], &[u8])],
+) -> Result<(), String> {
+    let mut header = String::from("{");
+    let mut offset = 0usize;
+    for (idx, (name, dtype, shape, bytes)) in tensors.iter().enumerate() {
+        if idx > 0 {
+            header.push(',');
+        }
+        let end = offset + bytes.len();
+        header.push('"');
+        header.push_str(name);
+        header.push_str("\":{\"dtype\":\"");
+        header.push_str(dtype.as_str());
+        header.push_str("\",\"shape\":[");
+        for (si, dim) in shape.iter().enumerate() {
+            if si > 0 {
+                header.push(',');
+            }
+            header.push_str(&dim.to_string());
+        }
+        header.push_str(&format!("],\"data_offsets\":[{},{}]}}", offset, end));
+        offset = end;
+    }
+    header.push('}');
+    // Pad header to 8-byte boundary with spaces (standard safetensors convention)
+    while header.len() % 8 != 0 {
+        header.push(' ');
+    }
+    let hbytes = header.as_bytes();
+    let mut f = File::create(path).map_err(|e| format!("create {:?}: {}", path, e))?;
+    f.write_all(&(hbytes.len() as u64).to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    f.write_all(hbytes).map_err(|e| e.to_string())?;
+    for (_, _, _, bytes) in tensors {
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+    }
+    f.sync_all().map_err(|e| e.to_string())?;
+    Ok(())
+}

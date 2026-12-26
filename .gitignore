@@ -1,0 +1,31 @@
+# Model weights, caches, and compiled slabs (never commit multi-GB artifacts)
+models/
+.semvm_cache/
+*.safetensors
+*.slab
+*.gguf
+*.bin
+
+# Build artifacts & local toolchains
+target/
+.cargo_home/
+*.dylib
+*.a
+*.o
+
+# Python environments & caches
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# OS & editor files
+.DS_Store
+*.swp
+.idea/
+.vscode/
+/tmp/
