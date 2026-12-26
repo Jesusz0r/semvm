@@ -1646,12 +1646,34 @@ impl SemanticVM for SqlVM {
                 f.exact_completions = Self::slice_completions(cands, &self.buf);
             }
             Clause::WhereOp { lhs_ty } => {
-                let ops = if lhs_ty.is_numeric() {
+                let ops: Vec<String> = if lhs_ty.is_numeric() {
                     vec!["= ".into(), "!= ".into(), "> ".into(), "< ".into(), ">= ".into(), "<= ".into()]
                 } else {
                     vec!["= ".into(), "!= ".into(), "LIKE ".into()]
                 };
+                // Operator fully matched in `buf` (e.g. "=" from a token ending
+                // at '='): value-start bytes ('\'', digit, '-') are already
+                // acceptable via the step_byte transition, and leading
+                // whitespace is too. Offer RHS-start completions alongside
+                // the sliced " " so Tier2 stays complete without relying on
+                // space-prefixed tokens existing in the vocabulary.
+                let op_complete = ops.iter().any(|op| op.trim_end() == self.buf.as_str());
                 f.exact_completions = Self::slice_completions(ops, &self.buf);
+                if op_complete && !self.buf.is_empty() {
+                    f.allow_leading_ws = true;
+                    // Only transition-triggering value starts belong here:
+                    // bare column/table tokens are NOT acceptable after the
+                    // operator (their first byte fails the op-prefix check);
+                    // space-prefixed variants arrive via the sliced " "
+                    // completion's overshoot probe. Digits arrive via the
+                    // open classes.
+                    if *lhs_ty == SqlType::Text {
+                        f.exact_completions.push("'".into());
+                    } else {
+                        f.open_classes.push(OpenClass::IntLiteral);
+                        f.open_classes.push(OpenClass::FloatLiteralStart);
+                    }
+                }
             }
             Clause::WhereRhs { lhs_ty } => {
                 let mut cands: Vec<String> = self

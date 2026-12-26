@@ -917,20 +917,32 @@ return concat(user.name, ":" + tag);"#;
         assert_eq!(tier2_ids(&vm, &trie), vec![0, 4, 5], "Tier2 must equal oracle after predicate");
 
         // WhereRhs (TEXT lhs): only the opening quote may start the value here.
-        let vocab_s: Vec<&[u8]> = vec![b"<eos>", b"'", b"US", b";"];
+        // `name` (bare column token) must stay excluded: after `=` its first
+        // byte fails the operator-prefix check (no transition trigger).
+        let vocab_s: Vec<&[u8]> = vec![b"<eos>", b"'", b"US", b";", b"name"];
         let pairs_s: Vec<(&[u8], u32)> =
             vocab_s.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
         let trie_s = TokenTrie::build(vocab_s.len(), 0, &pairs_s);
-        let mut vm_s = SqlVM::new(schema);
+        let mut vm_s = SqlVM::new(schema.clone());
         vm_s.advance_bytes(b"SELECT name FROM users WHERE country =").unwrap();
         assert_eq!(oracle_acceptable_ids_slow(&vm_s, &trie_s), vec![1]);
         assert_eq!(oracle_decision_slow(&vm_s, &trie_s), SemanticDecision::ForcedToken(1));
-        // KNOWN GAP (not certified): Tier2 is empty here because SqlVM enters
-        // WhereRhs with buf="=" after a token ending at `=`, and frontier()
-        // slices completions by that buf. WhereRhs is not an exact slot, so the
-        // Relay planner must never certify it. Fixing SqlVM buf/frontier
-        // semantics is a separate task from T1.1 (see final report).
-        assert!(tier2_ids(&vm_s, &trie_s).is_empty(), "documents the Tier2 WhereRhs gap");
+        // FIXED (post-T1.1 audit): Tier2 was empty here because WhereOp's
+        // frontier sliced op completions ("= ") by buf="=" down to [" "],
+        // missing bare value-start tokens (quote/digit) that step_byte
+        // accepts via the operator-complete transition. Frontier now also
+        // offers RHS-start completions when the operator is fully matched.
+        assert_eq!(tier2_ids(&vm_s, &trie_s), vec![1], "Tier2 must equal oracle at WhereOp-after-=");
+
+        // Numeric lhs variant: bare digit after `=` is forced in this vocab.
+        let vocab_n: Vec<&[u8]> = vec![b"<eos>", b"5", b"x", b";", b"'", b"amount"];
+        let pairs_n: Vec<(&[u8], u32)> =
+            vocab_n.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie_n = TokenTrie::build(vocab_n.len(), 0, &pairs_n);
+        let mut vm_n = SqlVM::new(schema);
+        vm_n.advance_bytes(b"SELECT amount FROM orders WHERE amount =").unwrap();
+        assert_eq!(oracle_acceptable_ids_slow(&vm_n, &trie_n), vec![1]);
+        assert_eq!(tier2_ids(&vm_n, &trie_n), vec![1], "Tier2 must equal oracle at numeric WhereOp-after-=");
     }
 
     #[test]
