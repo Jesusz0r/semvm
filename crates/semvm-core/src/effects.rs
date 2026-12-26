@@ -433,9 +433,20 @@ impl DefCache {
         }
     }
 
+    fn touch(&mut self, key: &DefKey) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            if let Some(k) = self.order.remove(pos) {
+                self.order.push_back(k);
+            }
+        }
+    }
+
     pub fn get(&mut self, key: DefKey) -> Option<&VerifyRecord> {
         if self.map.contains_key(&key) {
             self.hits += 1;
+            // True LRU: a hit refreshes recency (was FIFO: hot entries
+            // were evicted by later cold inserts regardless of use).
+            self.touch(&key);
             self.map.get(&key)
         } else {
             self.misses += 1;
@@ -445,6 +456,7 @@ impl DefCache {
 
     pub fn insert(&mut self, key: DefKey, rec: VerifyRecord) {
         if self.map.contains_key(&key) {
+            self.touch(&key);
             self.map.insert(key, rec);
             return;
         }
@@ -480,5 +492,35 @@ impl DefCache {
             misses: self.misses,
             entries: self.map.len(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec() -> VerifyRecord {
+        VerifyRecord { passed: true, detail: None }
+    }
+
+    #[test]
+    fn def_cache_evicts_lru_not_fifo() {
+        // DefCache::new clamps capacity to at least 16.
+        let mut c = DefCache::new(2);
+        let a = DefKey::from_canonical_str("def a");
+        let b = DefKey::from_canonical_str("def b");
+        c.insert(a, rec());
+        c.insert(b, rec());
+        for i in 0..14 {
+            c.insert(DefKey::from_canonical_str(&format!("def f{i}")), rec());
+        }
+        // Cache now holds 16 entries [a, b, f0..f13]; refresh a, then the
+        // next insert must evict b (LRU), not a (FIFO would evict a).
+        assert!(c.get(a).is_some(), "hit refreshes recency");
+        let d = DefKey::from_canonical_str("def z");
+        c.insert(d, rec());
+        assert!(c.get(a).is_some(), "recently used entry must survive");
+        assert!(c.get(b).is_none(), "least recently used entry must be evicted");
+        assert!(c.get(d).is_some());
     }
 }

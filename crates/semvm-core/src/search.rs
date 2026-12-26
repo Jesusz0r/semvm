@@ -143,6 +143,16 @@ pub struct SearchController<V: SemanticVM> {
     pub stats: SearchStats,
 }
 
+/// NaN/-inf log-probs (corrupt head output) sanitize to a finite floor
+/// so friction accumulators stay finite instead of poisoning forever.
+fn sanitize_lp(lp: f32) -> f32 {
+    if lp.is_nan() || lp == f32::NEG_INFINITY {
+        -1e4
+    } else {
+        lp
+    }
+}
+
 impl<V: SemanticVM> SearchController<V> {
     pub fn new(vm: V, vocab_size: usize, config: SearchConfig) -> Self {
         let mask_engine = MaskEngine::new(config.mask_config);
@@ -181,8 +191,7 @@ impl<V: SemanticVM> SearchController<V> {
         }
     }
 
-    /// Relay §2 planner (v1 certification rule, shared by T1.2 observation
-    /// and T1.3 head-skipping): a slot is certified only when the VM declares
+    /// Relay §2 planner (certification rule): a slot is certified only when the VM declares
     /// the `EXACT_FRONTIER` capability (T6: single contract, also gating
     /// `prepare_sparse_mask`). The
     /// Tier-2 mask is then computed on the scratch `obs_mask` (the operative
@@ -229,7 +238,7 @@ impl<V: SemanticVM> SearchController<V> {
         // 1. Numerically stable log-partition + top-K extraction in a single pass.
         let mut max_logit = f32::NEG_INFINITY;
         for &z in logits {
-            let s = z * inv_temp;
+            let s = if z.is_nan() { f32::NEG_INFINITY } else { z * inv_temp };
             if s > max_logit {
                 max_logit = s;
             }
@@ -240,7 +249,8 @@ impl<V: SemanticVM> SearchController<V> {
         let mut sum_exp = 0.0f64;
 
         for (i, &z) in logits.iter().enumerate() {
-            let shifted = (z * inv_temp - max_logit) as f64;
+            let s_clean = if z.is_nan() { f32::NEG_INFINITY } else { z * inv_temp };
+            let shifted = (s_clean - max_logit) as f64;
             let e = shifted.exp();
             sum_exp += e;
             let e32 = e as f32;
@@ -255,7 +265,7 @@ impl<V: SemanticVM> SearchController<V> {
                 }
             }
         }
-        let log_z = max_logit as f64 + sum_exp.ln();
+        let log_z = if sum_exp > 0.0 && sum_exp.is_finite() { max_logit as f64 + sum_exp.ln() } else { 0.0 };
         let inv_sum_exp = (1.0 / sum_exp) as f32;
         for (_, v) in &mut top_k {
             *v *= inv_sum_exp;
@@ -280,7 +290,7 @@ impl<V: SemanticVM> SearchController<V> {
         let mut candidates: Vec<(u32, f32, f64)> = Vec::with_capacity(self.mask.len().min(64));
         for &tok_id in self.mask.allowed_ids() {
             let z = logits[tok_id as usize] * inv_temp;
-            let base_lp = (z as f64 - log_z) as f32;
+            let base_lp = sanitize_lp((z as f64 - log_z) as f32);
             let p = (base_lp as f64).exp();
             candidates.push((tok_id, base_lp, p));
         }
@@ -324,7 +334,7 @@ impl<V: SemanticVM> SearchController<V> {
             for i in 0..n {
                 let tid = top_ids[i];
                 if self.mask.contains(tid) {
-                    let base_lp = (top_scaled_logits[i] as f64 - log_z) as f32;
+                    let base_lp = sanitize_lp((top_scaled_logits[i] as f64 - log_z) as f32);
                     let p = (base_lp as f64).exp();
                     candidates.push((tid, base_lp, p));
                 }
@@ -358,7 +368,7 @@ impl<V: SemanticVM> SearchController<V> {
         let n = allowed.len().min(masked_scaled_logits.len());
         let mut candidates: Vec<(u32, f32, f64)> = Vec::with_capacity(n);
         for i in 0..n {
-            let base_lp = (masked_scaled_logits[i] as f64 - log_z) as f32;
+            let base_lp = sanitize_lp((masked_scaled_logits[i] as f64 - log_z) as f32);
             let p = (base_lp as f64).exp();
             candidates.push((allowed[i], base_lp, p));
         }
@@ -372,7 +382,10 @@ impl<V: SemanticVM> SearchController<V> {
     }
 
     /// Co-Design L1 x L3: Precompute the exact semantic mask in ~3 us BEFORE running `lm_head`.
-    /// Returns `|allowed_ids|`. If `<= max_sparse` (e.g. 4096), caller skips dense 122 MB `lm_head`
+    /// Returns `|allowed_ids|`. NOTE: 0 is ambiguous — it means either
+    /// "not eligible" (max_steps reached or no EXACT_FRONTIER) or "exact
+    /// mask genuinely empty (dead end)"; callers must not treat 0 alone as
+    /// proof of either. If `<= max_sparse` (e.g. 4096), caller skips dense 122 MB `lm_head`
     /// completely and runs Metal `sparse_lm_head_q4` ONLY on `current_allowed_ids()`!
     pub fn prepare_sparse_mask(&mut self, trie: &TokenTrie) -> usize {
         if self.emitted_tokens.len() >= self.config.max_steps
@@ -415,13 +428,14 @@ impl<V: SemanticVM> SearchController<V> {
         }
         let mut sum_exp = 0.0f64;
         for &z in &raw_sparse_logits[..n] {
-            sum_exp += ((z * inv_temp - max_s) as f64).exp();
+            let s_clean = if z.is_nan() { f32::NEG_INFINITY } else { z * inv_temp };
+            sum_exp += ((s_clean - max_s) as f64).exp();
         }
-        let log_z = max_s as f64 + sum_exp.ln();
+        let log_z = if sum_exp > 0.0 && sum_exp.is_finite() { max_s as f64 + sum_exp.ln() } else { 0.0 };
 
         let mut candidates: Vec<(u32, f32, f64)> = Vec::with_capacity(n);
         for i in 0..n {
-            let base_lp = ((raw_sparse_logits[i] * inv_temp) as f64 - log_z) as f32;
+            let base_lp = sanitize_lp(((raw_sparse_logits[i] * inv_temp) as f64 - log_z) as f32);
             let p = (base_lp as f64).exp();
             candidates.push((allowed[i], base_lp, p));
         }

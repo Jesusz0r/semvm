@@ -924,10 +924,21 @@ impl SemanticVM for ToolCallVM {
                 if let ParamRefinement::StringConstraint { prefix: Some(req), .. } = self.current_refinement() {
                     if decoded.len() < req.len() {
                         if let Some(rem) = req.as_bytes().strip_prefix(decoded.as_slice()) {
-                            if let Ok(rem_s) = std::str::from_utf8(rem) {
-                                f.exact_completions.push(json_escape_body(rem_s));
-                                f.check_overshoot = true;
-                                return f;
+                            match std::str::from_utf8(rem) {
+                                Ok(rem_s) => {
+                                    f.exact_completions.push(json_escape_body(rem_s));
+                                    f.check_overshoot = true;
+                                    return f;
+                                }
+                                Err(_) => {
+                                    // Remainder splits a multibyte char of the
+                                    // required prefix: closing now would violate
+                                    // the prefix constraint, so offer only the
+                                    // string body (continuation bytes via overshoot).
+                                    f.open_classes.push(OpenClass::StringBody);
+                                    f.check_overshoot = true;
+                                    return f;
+                                }
                             }
                         }
                     }

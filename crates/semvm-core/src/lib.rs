@@ -752,6 +752,32 @@ return concat(user.name, ":" + tag);"#;
     }
 
     #[test]
+    fn step_logits_nan_does_not_poison_friction() {
+        // Audit HIGH: a NaN logit made sum_exp/log_z NaN and permanently
+        // poisoned cumulative friction (every later backtrack decision
+        // comparing against NaN). Sanitized log-probs must stay finite.
+        let vocab: Vec<&[u8]> = vec![b"<eos>", b"return ", b"user.", b"org.", b"name;", b"seats;", b"plan;"];
+        let pairs: Vec<(&[u8], u32)> = vocab.iter().enumerate().map(|(i, &b)| (b, i as u32)).collect();
+        let trie = TokenTrie::build(vocab.len(), 0, &pairs);
+        let schema = parse_schema_spec(sample_schema_spec()).unwrap();
+        let mk = || {
+            let mut vm = TypedPipeVM::new(schema.clone());
+            vm.advance_bytes(b"return user.").unwrap();
+            SearchController::new(vm, vocab.len(), SearchConfig::default())
+        };
+        let mut ctrl = mk();
+        let mut logits = vec![0.0f32; vocab.len()];
+        logits[3] = f32::NAN; // "org." corrupt head output
+        let dec = ctrl.step_logits(&logits, &trie);
+        assert!(matches!(dec, StepDecision::Emit { .. } | StepDecision::Backtrack { .. }), "got {dec:?}");
+        assert!(ctrl.stats.sum_friction.is_finite(), "friction poisoned: {}", ctrl.stats.sum_friction);
+        // Degenerate all-NaN logits: no panic, stats stay finite.
+        let mut ctrl2 = mk();
+        let _ = ctrl2.step_logits(&[f32::NAN; 7], &trie);
+        assert!(ctrl2.stats.sum_friction.is_finite());
+    }
+
+    #[test]
     fn sqlvm_advance_bytes_is_atomic_on_error() {
         // Audit HIGH: SqlVM advanced in place, so a mid-buffer Err left
         // partial state behind (violating the SemanticVM atomicity
