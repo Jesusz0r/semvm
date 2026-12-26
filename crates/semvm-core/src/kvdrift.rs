@@ -538,8 +538,8 @@ mod tests {
         assert_eq!(select_pages_to_attend(&metas, &q, &hist_missing, 1.0, 10.0, 1.0, 1e9), vec![true]);
         let hist_evicted: Vec<Option<Vec<f64>>> = (0..8).map(|_| None).collect();
         assert_eq!(select_pages_to_attend(&metas, &q, &hist_evicted, 1.0, 10.0, 1.0, 1e9), vec![true]);
-        let mut hist_full: Vec<Option<Vec<f64>>> = (0..8).map(|_| None).collect();
-        hist_full.push(Some(q_ref));
+        let mut hist_full: Vec<Option<Vec<f64>>> = (0..7).map(|_| None).collect();
+        hist_full.push(Some(q_ref)); // index 7 == refresh step
         // Even with the reference present, epsilon huge omits only while
         // the bound fits; here it fits, so the page is omitted.
         assert_eq!(select_pages_to_attend(&metas, &q, &hist_full, 1.0, 10.0, 1.0, 1e9), vec![false]);
