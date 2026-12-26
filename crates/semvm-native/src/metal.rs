@@ -326,9 +326,9 @@ impl MetalCmd {
         bufs: &[&MetalBuf],
         push: &P,
     ) {
-        let mut ptrs = [std::ptr::null::<OpaqueBuf>(); 16];
-        let offs = [0u64; 16];
-        assert!(bufs.len() <= 16);
+        let mut ptrs = [std::ptr::null::<OpaqueBuf>(); 24];
+        let offs = [0u64; 24];
+        assert!(bufs.len() <= 24);
         for (i, b) in bufs.iter().enumerate() {
             ptrs[i] = b.raw_ptr();
         }
@@ -344,9 +344,9 @@ impl MetalCmd {
         bufs: &[(&MetalBuf, u64)],
         push: &P,
     ) {
-        let mut ptrs = [std::ptr::null::<OpaqueBuf>(); 16];
-        let mut offs = [0u64; 16];
-        assert!(bufs.len() <= 16);
+        let mut ptrs = [std::ptr::null::<OpaqueBuf>(); 24];
+        let mut offs = [0u64; 24];
+        assert!(bufs.len() <= 24);
         for (i, (b, off)) in bufs.iter().enumerate() {
             ptrs[i] = b.raw_ptr();
             offs[i] = *off;

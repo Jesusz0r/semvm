@@ -3987,9 +3987,195 @@ kernel void embed_batch_gguf(
     out[ulong(b) * ulong(a.hidden_size) + i] = gguf_dequant_elem(row, i, a.gguf_type) * a.embed_scale;
 }
 
+// ============================================================================
+// High-Bandwidth Vectorized GGUF Helpers (`Q4_K`, `Q6_K`, `Q8_0`)
+// Shared by `qmv_gguf`, `qmv_gguf_gated_ffn_fused`, and `qmv_gguf_qkv_fused`!
+// ============================================================================
+
+inline void gguf_extract_q4k_scales(uint s0, uint s1, uint s2, uint ch,
+                                    thread float& sc0, thread float& m0,
+                                    thread float& sc1, thread float& m1) {
+    if (ch < 2u) {
+        uint sh = ch << 4;
+        sc0 = float((s0 >> sh) & 63u);
+        sc1 = float((s0 >> (sh + 8u)) & 63u);
+        m0  = float((s1 >> sh) & 63u);
+        m1  = float((s1 >> (sh + 8u)) & 63u);
+    } else {
+        uint sh = (ch - 2u) << 4;
+        uint b_lo = (s2 >> sh) & 0xFFu;
+        uint b_hi = (s2 >> (sh + 8u)) & 0xFFu;
+        sc0 = float((b_lo & 0xFu) | (((s0 >> (sh + 6u)) & 3u) << 4u));
+        m0  = float((b_lo >> 4u)  | (((s1 >> (sh + 6u)) & 3u) << 4u));
+        sc1 = float((b_hi & 0xFu) | (((s0 >> (sh + 14u)) & 3u) << 4u));
+        m1  = float((b_hi >> 4u)  | (((s1 >> (sh + 14u)) & 3u) << 4u));
+    }
+}
+
+inline void gguf_q4k_dot_word(uint qw, float4 xl, float4 xh,
+                              thread float& d_lo, thread float& d_hi) {
+    float4 ql = float4(float(qw & 0xFu),
+                       float((qw >>  8u) & 0xFu),
+                       float((qw >> 16u) & 0xFu),
+                       float((qw >> 24u) & 0xFu));
+    float4 qh = float4(float((qw >>  4u) & 0xFu),
+                       float((qw >> 12u) & 0xFu),
+                       float((qw >> 20u) & 0xFu),
+                       float((qw >> 28u) & 0xFu));
+    d_lo += dot(ql, xl);
+    d_hi += dot(qh, xh);
+}
+
+inline float gguf_q4k_block_half(const device uchar* bptr, uint iq, uint ch,
+                                 float4 xl0, float4 xl1, float4 xh0, float4 xh1,
+                                 float sum_xl, float sum_xh) {
+    uint dd = *(const device uint*)bptr;
+    float d  = float(as_type<half>(ushort(dd & 0xFFFFu)));
+    float dm = float(as_type<half>(ushort(dd >> 16u)));
+    uint s0 = *(const device uint*)(bptr + 4u);
+    uint s1 = *(const device uint*)(bptr + 8u);
+    uint s2 = *(const device uint*)(bptr + 12u);
+    float sc0, m0, sc1, m1;
+    gguf_extract_q4k_scales(s0, s1, s2, ch, sc0, m0, sc1, m1);
+    uint2 qv = *(const device uint2*)(bptr + 16u + (iq << 3));
+    float d_lo = 0.0f, d_hi = 0.0f;
+    gguf_q4k_dot_word(qv.x, xl0, xh0, d_lo, d_hi);
+    gguf_q4k_dot_word(qv.y, xl1, xh1, d_lo, d_hi);
+    return fma(d, fma(sc0, d_lo, sc1 * d_hi), -dm * fma(m0, sum_xl, m1 * sum_xh));
+}
+
+inline float gguf_q6k_block_quad(const device uchar* bptr, uint hi, uint l0, uint is,
+                                 float4 x0, float4 x1, float4 x2, float4 x3) {
+    float d = float(*(const device half*)(bptr + 208u));
+    ushort2 ql0s = *(const device ushort2*)(bptr + hi * 64u + l0);
+    ushort2 ql1s = *(const device ushort2*)(bptr + hi * 64u + 32u + l0);
+    ushort2 qhs  = *(const device ushort2*)(bptr + 128u + hi * 32u + l0);
+    uint ql0 = uint(ql0s.x) | (uint(ql0s.y) << 16u);
+    uint ql1 = uint(ql1s.x) | (uint(ql1s.y) << 16u);
+    uint qh  = uint(qhs.x)  | (uint(qhs.y)  << 16u);
+    const device int8_t* sc = (const device int8_t*)(bptr + 192u + hi * 8u);
+
+    float4 q1 = float4(
+        float(int(((ql0 >>  0u) & 0xFu) | (((qh >>  0u) & 3u) << 4u)) - 32),
+        float(int(((ql0 >>  8u) & 0xFu) | (((qh >>  8u) & 3u) << 4u)) - 32),
+        float(int(((ql0 >> 16u) & 0xFu) | (((qh >> 16u) & 3u) << 4u)) - 32),
+        float(int(((ql0 >> 24u) & 0xFu) | (((qh >> 24u) & 3u) << 4u)) - 32)
+    );
+    float4 q2 = float4(
+        float(int(((ql1 >>  0u) & 0xFu) | (((qh >>  2u) & 3u) << 4u)) - 32),
+        float(int(((ql1 >>  8u) & 0xFu) | (((qh >> 10u) & 3u) << 4u)) - 32),
+        float(int(((ql1 >> 16u) & 0xFu) | (((qh >> 18u) & 3u) << 4u)) - 32),
+        float(int(((ql1 >> 24u) & 0xFu) | (((qh >> 26u) & 3u) << 4u)) - 32)
+    );
+    float4 q3 = float4(
+        float(int(((ql0 >>  4u) & 0xFu) | (((qh >>  4u) & 3u) << 4u)) - 32),
+        float(int(((ql0 >> 12u) & 0xFu) | (((qh >> 12u) & 3u) << 4u)) - 32),
+        float(int(((ql0 >> 20u) & 0xFu) | (((qh >> 20u) & 3u) << 4u)) - 32),
+        float(int(((ql0 >> 28u) & 0xFu) | (((qh >> 28u) & 3u) << 4u)) - 32)
+    );
+    float4 q4 = float4(
+        float(int(((ql1 >>  4u) & 0xFu) | (((qh >>  6u) & 3u) << 4u)) - 32),
+        float(int(((ql1 >> 12u) & 0xFu) | (((qh >> 14u) & 3u) << 4u)) - 32),
+        float(int(((ql1 >> 20u) & 0xFu) | (((qh >> 22u) & 3u) << 4u)) - 32),
+        float(int(((ql1 >> 28u) & 0xFu) | (((qh >> 30u) & 3u) << 4u)) - 32)
+    );
+    return d * (float(sc[is + 0u]) * dot(q1, x0)
+              + float(sc[is + 2u]) * dot(q2, x1)
+              + float(sc[is + 4u]) * dot(q3, x2)
+              + float(sc[is + 6u]) * dot(q4, x3));
+}
+
+inline void gguf_dot_2rows(
+    const device uchar* wr0,
+    const device uchar* wr1,
+    bool has_r1,
+    const device float* x,
+    uint in_dim,
+    uint gtype,
+    uint lane,
+    thread float& acc0,
+    thread float& acc1
+) {
+    acc0 = 0.0f;
+    acc1 = 0.0f;
+    if (gtype == 12u) {
+        // High-bandwidth Q4_K: 16 lanes/superblock (2 superblocks in parallel!), uint2 64-bit loads + float4 x + algebraic factoring!
+        uint n_sb = in_dim >> 8;
+        uint ib = lane >> 4;
+        uint iq = lane & 15u;
+        uint ch = iq >> 2;
+        uint l0 = (iq & 3u) << 3;
+        for (uint b = ib; b < n_sb; b += 2u) {
+            uint kb = (b << 8) + (ch << 6) + l0;
+            float4 xl0 = *(const device float4*)(x + kb);
+            float4 xl1 = *(const device float4*)(x + kb + 4u);
+            float4 xh0 = *(const device float4*)(x + kb + 32u);
+            float4 xh1 = *(const device float4*)(x + kb + 36u);
+            float4 sl  = xl0 + xl1;
+            float4 sh  = xh0 + xh1;
+            float sum_xl = (sl.x + sl.y) + (sl.z + sl.w);
+            float sum_xh = (sh.x + sh.y) + (sh.z + sh.w);
+            acc0 += gguf_q4k_block_half(wr0 + b * 144u, iq, ch, xl0, xl1, xh0, xh1, sum_xl, sum_xh);
+            if (has_r1) {
+                acc1 += gguf_q4k_block_half(wr1 + b * 144u, iq, ch, xl0, xl1, xh0, xh1, sum_xl, sum_xh);
+            }
+        }
+    } else if (gtype == 14u) {
+        // High-bandwidth Q6_K: 16 lanes/superblock (2 superblocks in parallel!), ushort2 32-bit loads + float4 x + factored scales!
+        uint n_sb = in_dim >> 8;
+        uint ib = lane >> 4;
+        uint iq = lane & 15u;
+        uint hi = iq >> 3;
+        uint l0 = (iq & 7u) << 2;
+        uint is = (iq & 7u) >> 2;
+        for (uint b = ib; b < n_sb; b += 2u) {
+            uint kb = (b << 8) + (hi << 7) + l0;
+            float4 x0 = *(const device float4*)(x + kb +  0u);
+            float4 x1 = *(const device float4*)(x + kb + 32u);
+            float4 x2 = *(const device float4*)(x + kb + 64u);
+            float4 x3 = *(const device float4*)(x + kb + 96u);
+            acc0 += gguf_q6k_block_quad(wr0 + b * 210u, hi, l0, is, x0, x1, x2, x3);
+            if (has_r1) {
+                acc1 += gguf_q6k_block_quad(wr1 + b * 210u, hi, l0, is, x0, x1, x2, x3);
+            }
+        }
+    } else if (gtype == 8u) {
+        // High-bandwidth Q8_0: 8 lanes/block (4 blocks in parallel!), ushort2 32-bit loads + float4 x!
+        uint n_b = in_dim >> 5;
+        uint ib = lane >> 3;
+        uint l0 = (lane & 7u) << 2;
+        for (uint b = ib; b < n_b; b += 4u) {
+            float4 xv = *(const device float4*)(x + (b << 5) + l0);
+            const device uchar* b0 = wr0 + b * 34u;
+            float d0 = float(*(const device half*)b0);
+            ushort2 q0s = *(const device ushort2*)(b0 + 2u + l0);
+            uint q0 = uint(q0s.x) | (uint(q0s.y) << 16u);
+            float4 w0 = float4(float(int8_t(q0 & 0xFFu)), float(int8_t((q0 >> 8u) & 0xFFu)),
+                               float(int8_t((q0 >> 16u) & 0xFFu)), float(int8_t((q0 >> 24u) & 0xFFu)));
+            acc0 += d0 * dot(w0, xv);
+            if (has_r1) {
+                const device uchar* b1 = wr1 + b * 34u;
+                float d1 = float(*(const device half*)b1);
+                ushort2 q1s = *(const device ushort2*)(b1 + 2u + l0);
+                uint q1 = uint(q1s.x) | (uint(q1s.y) << 16u);
+                float4 w1 = float4(float(int8_t(q1 & 0xFFu)), float(int8_t((q1 >> 8u) & 0xFFu)),
+                                   float(int8_t((q1 >> 16u) & 0xFFu)), float(int8_t((q1 >> 24u) & 0xFFu)));
+                acc1 += d1 * dot(w1, xv);
+            }
+        }
+    } else {
+        for (uint k = lane; k < in_dim; k += 32u) {
+            float xv = x[k];
+            acc0 += gguf_dequant_elem(wr0, k, gtype) * xv;
+            if (has_r1) acc1 += gguf_dequant_elem(wr1, k, gtype) * xv;
+        }
+    }
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+}
+
 // High-Bandwidth Single-Token GGUF Matrix-Vector Multiply (`y[M] = W_gguf[M, K] @ x[K]`)
-// Specialized fast inner loop for Q4_K (8x coalesced!) + unified fallback for Q6_K/Q5_K/Q3_K/IQ4_XS/Q8_0/Q4_0/F16/BF16!
-// Grid: (ceil(out_dim / 4), 1, 1), TG: (128, 1, 1) -> 4 rows per TG (1 SIMD group per row)
+// Grid: (ceil(out_dim / 8), 1, 1), TG: (128, 1, 1) -> 8 rows/TG (2 rows/SG sharing float4 x!)
 struct QmvGgufArgs {
     uint out_dim;
     uint in_dim;
@@ -4008,103 +4194,16 @@ kernel void qmv_gguf(
 ) {
     uint sg_id = tid >> 5;
     uint lane  = tid & 31u;
-    uint row0  = (tg_pos << 3) + (sg_id << 1); // 8 rows/TG, 2 rows/SG sharing x in registers!
+    uint row0  = (tg_pos << 3) + (sg_id << 1);
     if (row0 >= a.out_dim) return;
     bool has_r1 = (row0 + 1u) < a.out_dim;
 
     uint rb = gguf_row_bytes(a.in_dim, a.gguf_type);
     const device uchar* wr0 = w + ulong(row0) * ulong(rb);
     const device uchar* wr1 = has_r1 ? (wr0 + rb) : wr0;
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
+    float acc0, acc1;
+    gguf_dot_2rows(wr0, wr1, has_r1, x, a.in_dim, a.gguf_type, lane, acc0, acc1);
 
-    if (a.gguf_type == 12u) {
-        // Ultra-fast 2-row-per-SG coalesced Q4_K: shares x0/x1 in registers across 2 rows!
-        uint n_sb = a.in_dim >> 8;
-        for (uint b = 0u; b < n_sb; ++b) {
-            const device uchar* b0 = wr0 + b * 144u;
-            const device uchar* b1 = wr1 + b * 144u;
-            float d_0 = gguf_load_f16_unaligned(b0), dm_0 = gguf_load_f16_unaligned(b0 + 2u);
-            float d_1 = has_r1 ? gguf_load_f16_unaligned(b1) : 0.0f;
-            float dm_1 = has_r1 ? gguf_load_f16_unaligned(b1 + 2u) : 0.0f;
-            uint k_base = b << 8;
-            for (uint ch = 0u; ch < 4u; ++ch) {
-                float x0 = x[k_base + ch * 64u + lane];
-                float x1 = x[k_base + ch * 64u + 32u + lane];
-                uchar sc0, m0, sc1, m1;
-                get_scale_min_k4(ch * 2u,      b0 + 4u, sc0, m0);
-                get_scale_min_k4(ch * 2u + 1u, b0 + 4u, sc1, m1);
-                uchar qb0 = b0[16u + ch * 32u + lane];
-                acc0 += fma(float(qb0 & 0xFu), d_0 * float(sc0), -dm_0 * float(m0)) * x0
-                      + fma(float(qb0 >> 4u),  d_0 * float(sc1), -dm_0 * float(m1)) * x1;
-                if (has_r1) {
-                    get_scale_min_k4(ch * 2u,      b1 + 4u, sc0, m0);
-                    get_scale_min_k4(ch * 2u + 1u, b1 + 4u, sc1, m1);
-                    uchar qb1 = b1[16u + ch * 32u + lane];
-                    acc1 += fma(float(qb1 & 0xFu), d_1 * float(sc0), -dm_1 * float(m0)) * x0
-                          + fma(float(qb1 >> 4u),  d_1 * float(sc1), -dm_1 * float(m1)) * x1;
-                }
-            }
-        }
-    } else if (a.gguf_type == 14u) {
-        // Fast 2-row-per-SG coalesced Q6_K: shares x[0..3] in registers across 2 rows!
-        uint n_sb = a.in_dim >> 8;
-        uint is = lane >> 4;
-        for (uint b = 0u; b < n_sb; ++b) {
-            const device uchar* b0 = wr0 + b * 210u;
-            const device uchar* b1 = wr1 + b * 210u;
-            float d0 = gguf_load_f16_unaligned(b0 + 208u);
-            float d1 = has_r1 ? gguf_load_f16_unaligned(b1 + 208u) : 0.0f;
-            for (uint hi = 0u; hi < 2u; ++hi) {
-                uint kb = (b << 8) + (hi << 7) + lane;
-                float x0 = x[kb +  0u], x1 = x[kb + 32u], x2 = x[kb + 64u], x3 = x[kb + 96u];
-                {
-                    const device uchar* ql  = b0 + hi * 64u;
-                    const device uchar* qh  = b0 + 128u + hi * 32u;
-                    const device int8_t* sc = (const device int8_t*)(b0 + 192u + hi * 8u);
-                    uchar ql0 = ql[lane], ql1 = ql[lane + 32u], qhv = qh[lane];
-                    int q1 = int((ql0 & 0xFu) | (((qhv >> 0u) & 3u) << 4u)) - 32;
-                    int q2 = int((ql1 & 0xFu) | (((qhv >> 2u) & 3u) << 4u)) - 32;
-                    int q3 = int((ql0 >> 4u)  | (((qhv >> 4u) & 3u) << 4u)) - 32;
-                    int q4 = int((ql1 >> 4u)  | (((qhv >> 6u) & 3u) << 4u)) - 32;
-                    acc0 += d0 * (float(sc[is+0u])*float(q1)*x0 + float(sc[is+2u])*float(q2)*x1
-                                + float(sc[is+4u])*float(q3)*x2 + float(sc[is+6u])*float(q4)*x3);
-                }
-                if (has_r1) {
-                    const device uchar* ql  = b1 + hi * 64u;
-                    const device uchar* qh  = b1 + 128u + hi * 32u;
-                    const device int8_t* sc = (const device int8_t*)(b1 + 192u + hi * 8u);
-                    uchar ql0 = ql[lane], ql1 = ql[lane + 32u], qhv = qh[lane];
-                    int q1 = int((ql0 & 0xFu) | (((qhv >> 0u) & 3u) << 4u)) - 32;
-                    int q2 = int((ql1 & 0xFu) | (((qhv >> 2u) & 3u) << 4u)) - 32;
-                    int q3 = int((ql0 >> 4u)  | (((qhv >> 4u) & 3u) << 4u)) - 32;
-                    int q4 = int((ql1 >> 4u)  | (((qhv >> 6u) & 3u) << 4u)) - 32;
-                    acc1 += d1 * (float(sc[is+0u])*float(q1)*x0 + float(sc[is+2u])*float(q2)*x1
-                                + float(sc[is+4u])*float(q3)*x2 + float(sc[is+6u])*float(q4)*x3);
-                }
-            }
-        }
-    } else if (a.gguf_type == 8u) {
-        uint n_b = a.in_dim >> 5;
-        for (uint b = 0u; b < n_b; ++b) {
-            float xv = x[(b << 5) + lane];
-            const device uchar* b0 = wr0 + b * 34u;
-            acc0 += (gguf_load_f16_unaligned(b0) * float(int8_t(b0[2u + lane]))) * xv;
-            if (has_r1) {
-                const device uchar* b1 = wr1 + b * 34u;
-                acc1 += (gguf_load_f16_unaligned(b1) * float(int8_t(b1[2u + lane]))) * xv;
-            }
-        }
-    } else {
-        for (uint k = lane; k < a.in_dim; k += 32u) {
-            float xv = x[k];
-            acc0 += gguf_dequant_elem(wr0, k, a.gguf_type) * xv;
-            if (has_r1) acc1 += gguf_dequant_elem(wr1, k, a.gguf_type) * xv;
-        }
-    }
-
-    acc0 = simd_sum(acc0);
-    acc1 = simd_sum(acc1);
     if (lane == 0u) {
         uint b_bf16 = (a.flags >> 2u) & 1u;
         if ((a.flags & 1u) != 0u) acc0 += load_sb(bias, row0, b_bf16);
@@ -4114,6 +4213,290 @@ kernel void qmv_gguf(
             if ((a.flags & 1u) != 0u) acc1 += load_sb(bias, row0 + 1u, b_bf16);
             if ((a.flags & 2u) != 0u) out[row0 + 1u] += acc1;
             else out[row0 + 1u] = acc1;
+        }
+    }
+}
+
+// ============================================================================
+// 16. Model-Agnostic Fused Decode Kernels (MLX Q4 & GGUF):
+//     - Fused Gate+Up+Activation (`silu(W_gate x) * (W_up x)` or GeGLU):
+//       1 dispatch instead of 3, shares `x` in registers, ZERO DRAM traffic for gate/up!
+//     - Fused Q+K+V Projection:
+//       1 dispatch instead of 3, keeps `norm_out` hot in L1/L2 cache!
+// ============================================================================
+
+inline float apply_gated_act(float g, float u, uint use_geglu) {
+    if (use_geglu != 0u) {
+        float t = tanh(0.7978845608f * (g + 0.044715f * g * g * g));
+        return (0.5f * g * (1.0f + t)) * u;
+    }
+    return (g / (1.0f + exp(-g))) * u;
+}
+
+struct FusedFfnQ4Args {
+    uint out_dim;
+    uint in_dim;
+    uint is_bf16;
+    uint use_geglu;
+};
+
+// Grid: (ceil(out_dim / 4), 1, 1), TG: (128, 1, 1) -> 4 output rows/TG, sharing x between gate & up!
+kernel void qmv_q4_gated_ffn_fused(
+    const device uint*   gw  [[buffer(0)]],
+    const device ushort* gs  [[buffer(1)]],
+    const device ushort* gb  [[buffer(2)]],
+    const device uint*   uw  [[buffer(3)]],
+    const device ushort* us  [[buffer(4)]],
+    const device ushort* ub  [[buffer(5)]],
+    const device float*  x   [[buffer(6)]],
+    device float*        out [[buffer(7)]],
+    constant FusedFfnQ4Args& a [[buffer(8)]],
+    uint tg_pos              [[threadgroup_position_in_grid]],
+    uint tid                 [[thread_position_in_threadgroup]]
+) {
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint row   = (tg_pos << 2) + sg_id;
+    if (row >= a.out_dim) return;
+
+    uint n_words  = a.in_dim >> 3;
+    uint n_groups = n_words >> 3;
+    uint rw = row * n_words;
+    uint rs = row * n_groups;
+    uint g_in_iter = lane >> 2;
+    uint sub_pair  = (lane & 3u) << 1;
+
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (uint g_base = 0u; g_base < n_groups; g_base += 8u) {
+        uint g = g_base + g_in_iter;
+        if (g < n_groups) {
+            uint w_off = (g << 3) + sub_pair;
+            uint x_off = w_off << 3;
+            float4 x0 = *(const device float4*)(x + x_off);
+            float4 x1 = *(const device float4*)(x + x_off + 4u);
+            float4 x2 = *(const device float4*)(x + x_off + 8u);
+            float4 x3 = *(const device float4*)(x + x_off + 12u);
+            float4 xs = (x0 + x1) + (x2 + x3);
+            float sum_x = (xs.x + xs.y) + (xs.z + xs.w);
+
+            uint2 qg = *(const device uint2*)(gw + rw + w_off);
+            float sg_v = load_sb(gs, rs + g, a.is_bf16);
+            float bg_v = load_sb(gb, rs + g, a.is_bf16);
+            float dg = dot_nibbles8(qg.x, x0, x1) + dot_nibbles8(qg.y, x2, x3);
+            acc_g += fma(sg_v, dg, bg_v * sum_x);
+
+            uint2 qu = *(const device uint2*)(uw + rw + w_off);
+            float su_v = load_sb(us, rs + g, a.is_bf16);
+            float bu_v = load_sb(ub, rs + g, a.is_bf16);
+            float du = dot_nibbles8(qu.x, x0, x1) + dot_nibbles8(qu.y, x2, x3);
+            acc_u += fma(su_v, du, bu_v * sum_x);
+        }
+    }
+    acc_g = simd_sum(acc_g);
+    acc_u = simd_sum(acc_u);
+    if (lane == 0u) {
+        out[row] = apply_gated_act(acc_g, acc_u, a.use_geglu);
+    }
+}
+
+struct FusedFfnGgufArgs {
+    uint out_dim;
+    uint in_dim;
+    uint gguf_type;
+    uint use_geglu;
+};
+
+// Grid: (ceil(out_dim / 4), 1, 1), TG: (128, 1, 1) -> 4 output rows/TG, sharing float4 x between gate & up!
+kernel void qmv_gguf_gated_ffn_fused(
+    const device uchar* gw  [[buffer(0)]],
+    const device uchar* uw  [[buffer(1)]],
+    const device float* x   [[buffer(2)]],
+    device float*       out [[buffer(3)]],
+    constant FusedFfnGgufArgs& a [[buffer(4)]],
+    uint tg_pos             [[threadgroup_position_in_grid]],
+    uint tid                [[thread_position_in_threadgroup]]
+) {
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint row   = (tg_pos << 2) + sg_id;
+    if (row >= a.out_dim) return;
+
+    uint rb = gguf_row_bytes(a.in_dim, a.gguf_type);
+    const device uchar* gr = gw + ulong(row) * ulong(rb);
+    const device uchar* ur = uw + ulong(row) * ulong(rb);
+    float acc_g, acc_u;
+    gguf_dot_2rows(gr, ur, true, x, a.in_dim, a.gguf_type, lane, acc_g, acc_u);
+    if (lane == 0u) {
+        out[row] = apply_gated_act(acc_g, acc_u, a.use_geglu);
+    }
+}
+
+struct FusedQkvQ4Args {
+    uint q_dim;
+    uint k_dim;
+    uint v_dim;
+    uint in_dim;
+    uint is_bf16;
+    uint bias_mask; // bit0=q_bias, bit1=k_bias, bit2=v_bias
+    uint _p0;
+    uint _p1;
+};
+
+// Fused Q+K+V Projection in 1 dispatch for MLX Q4 (g=64): 8 rows/TG (2 rows/SG sharing x)!
+// Grid: (ceil((q_dim + k_dim + v_dim) / 8), 1, 1), TG: (128, 1, 1)
+kernel void qmv_q4_qkv_fused(
+    const device uint*   qw   [[buffer(0)]],
+    const device ushort* qs   [[buffer(1)]],
+    const device ushort* qb   [[buffer(2)]],
+    const device ushort* qbi  [[buffer(3)]],
+    const device uint*   kw   [[buffer(4)]],
+    const device ushort* ks   [[buffer(5)]],
+    const device ushort* kb   [[buffer(6)]],
+    const device ushort* kbi  [[buffer(7)]],
+    const device uint*   vw   [[buffer(8)]],
+    const device ushort* vs   [[buffer(9)]],
+    const device ushort* vb   [[buffer(10)]],
+    const device ushort* vbi  [[buffer(11)]],
+    const device float*  x    [[buffer(12)]],
+    device float*        qout [[buffer(13)]],
+    device float*        kout [[buffer(14)]],
+    device float*        vout [[buffer(15)]],
+    constant FusedQkvQ4Args& a [[buffer(16)]],
+    uint tg_pos               [[threadgroup_position_in_grid]],
+    uint tid                  [[thread_position_in_threadgroup]]
+) {
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint g_row = (tg_pos << 3) + (sg_id << 1);
+    uint tot   = a.q_dim + a.k_dim + a.v_dim;
+    if (g_row >= tot) return;
+
+    const device uint*   w;
+    const device ushort* scales;
+    const device ushort* biases;
+    const device ushort* bias;
+    device float*        out;
+    uint row0, limit, has_bias;
+    if (g_row < a.q_dim) {
+        w = qw; scales = qs; biases = qb; bias = qbi; out = qout;
+        row0 = g_row; limit = a.q_dim; has_bias = a.bias_mask & 1u;
+    } else if (g_row < a.q_dim + a.k_dim) {
+        w = kw; scales = ks; biases = kb; bias = kbi; out = kout;
+        row0 = g_row - a.q_dim; limit = a.k_dim; has_bias = (a.bias_mask >> 1u) & 1u;
+    } else {
+        w = vw; scales = vs; biases = vb; bias = vbi; out = vout;
+        row0 = g_row - a.q_dim - a.k_dim; limit = a.v_dim; has_bias = (a.bias_mask >> 2u) & 1u;
+    }
+    bool has_r1 = (row0 + 1u) < limit;
+
+    uint n_words  = a.in_dim >> 3;
+    uint n_groups = n_words >> 3;
+    uint r0_w = row0 * n_words;
+    uint r0_s = row0 * n_groups;
+    uint g_in_iter = lane >> 2;
+    uint sub_pair  = (lane & 3u) << 1;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint g_base = 0u; g_base < n_groups; g_base += 8u) {
+        uint g = g_base + g_in_iter;
+        if (g < n_groups) {
+            uint w_off = (g << 3) + sub_pair;
+            uint x_off = w_off << 3;
+            float4 x0 = *(const device float4*)(x + x_off);
+            float4 x1 = *(const device float4*)(x + x_off + 4u);
+            float4 x2 = *(const device float4*)(x + x_off + 8u);
+            float4 x3 = *(const device float4*)(x + x_off + 12u);
+            float4 xs = (x0 + x1) + (x2 + x3);
+            float sum_x = (xs.x + xs.y) + (xs.z + xs.w);
+
+            uint2 q0 = *(const device uint2*)(w + r0_w + w_off);
+            float s0 = load_sb(scales, r0_s + g, a.is_bf16);
+            float b0 = load_sb(biases, r0_s + g, a.is_bf16);
+            acc0 += fma(s0, dot_nibbles8(q0.x, x0, x1) + dot_nibbles8(q0.y, x2, x3), b0 * sum_x);
+
+            if (has_r1) {
+                uint2 q1 = *(const device uint2*)(w + r0_w + n_words + w_off);
+                float s1 = load_sb(scales, r0_s + n_groups + g, a.is_bf16);
+                float b1 = load_sb(biases, r0_s + n_groups + g, a.is_bf16);
+                acc1 += fma(s1, dot_nibbles8(q1.x, x0, x1) + dot_nibbles8(q1.y, x2, x3), b1 * sum_x);
+            }
+        }
+    }
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    if (lane == 0u) {
+        if (has_bias != 0u) acc0 += load_sb(bias, row0, a.is_bf16);
+        out[row0] = acc0;
+        if (has_r1) {
+            if (has_bias != 0u) acc1 += load_sb(bias, row0 + 1u, a.is_bf16);
+            out[row0 + 1u] = acc1;
+        }
+    }
+}
+
+struct FusedQkvGgufArgs {
+    uint q_dim;
+    uint k_dim;
+    uint v_dim;
+    uint in_dim;
+    uint q_type;
+    uint k_type;
+    uint v_type;
+    uint bias_mask; // bit0=q_bias, bit1=k_bias, bit2=v_bias, bit3=bias_bf16
+};
+
+// Fused Q+K+V Projection in 1 dispatch for GGUF (supports mixed types across Q/K/V, e.g. Q4_K + Q6_K!):
+// Grid: (ceil((q_dim + k_dim + v_dim) / 8), 1, 1), TG: (128, 1, 1)
+kernel void qmv_gguf_qkv_fused(
+    const device uchar*  qw   [[buffer(0)]],
+    const device ushort* qbi  [[buffer(1)]],
+    const device uchar*  kw   [[buffer(2)]],
+    const device ushort* kbi  [[buffer(3)]],
+    const device uchar*  vw   [[buffer(4)]],
+    const device ushort* vbi  [[buffer(5)]],
+    const device float*  x    [[buffer(6)]],
+    device float*        qout [[buffer(7)]],
+    device float*        kout [[buffer(8)]],
+    device float*        vout [[buffer(9)]],
+    constant FusedQkvGgufArgs& a [[buffer(10)]],
+    uint tg_pos               [[threadgroup_position_in_grid]],
+    uint tid                  [[thread_position_in_threadgroup]]
+) {
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint g_row = (tg_pos << 3) + (sg_id << 1);
+    uint tot   = a.q_dim + a.k_dim + a.v_dim;
+    if (g_row >= tot) return;
+
+    const device uchar*  w;
+    const device ushort* bias;
+    device float*        out;
+    uint row0, limit, gtype, has_bias;
+    if (g_row < a.q_dim) {
+        w = qw; bias = qbi; out = qout;
+        row0 = g_row; limit = a.q_dim; gtype = a.q_type; has_bias = a.bias_mask & 1u;
+    } else if (g_row < a.q_dim + a.k_dim) {
+        w = kw; bias = kbi; out = kout;
+        row0 = g_row - a.q_dim; limit = a.k_dim; gtype = a.k_type; has_bias = (a.bias_mask >> 1u) & 1u;
+    } else {
+        w = vw; bias = vbi; out = vout;
+        row0 = g_row - a.q_dim - a.k_dim; limit = a.v_dim; gtype = a.v_type; has_bias = (a.bias_mask >> 2u) & 1u;
+    }
+    bool has_r1 = (row0 + 1u) < limit;
+    uint rb = gguf_row_bytes(a.in_dim, gtype);
+    const device uchar* wr0 = w + ulong(row0) * ulong(rb);
+    const device uchar* wr1 = has_r1 ? (wr0 + rb) : wr0;
+    float acc0, acc1;
+    gguf_dot_2rows(wr0, wr1, has_r1, x, a.in_dim, gtype, lane, acc0, acc1);
+    if (lane == 0u) {
+        uint b_bf16 = (a.bias_mask >> 3u) & 1u;
+        if (has_bias != 0u) acc0 += load_sb(bias, row0, b_bf16);
+        out[row0] = acc0;
+        if (has_r1) {
+            if (has_bias != 0u) acc1 += load_sb(bias, row0 + 1u, b_bf16);
+            out[row0 + 1u] = acc1;
         }
     }
 }

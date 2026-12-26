@@ -124,10 +124,9 @@ Exact numerical parity vs `mlx-lm`: **`32/32` (100.0%) bit-identical greedy toke
 | Engine / Mode | Runtime | Cold Load | Metal RAM | Decode | Notes |
 |---|---|---:|---:|---:|---|
 | Stock `mlx-lm` Q4 (Python) | Python + MLX | `~2,500 ms` | `~950 MB` | `80.40 t/s` | Official baseline |
-| **`semvm-native` Dense Exact** | **`1.2 MB` Rust+Metal** | **`132.1 ms`** | **`889.4 MB`** | **`91.89 t/s`** | **`+14.3%` faster, `~19×` faster cold load** |
-| **`semvm-native` + `SpectralLMHead`** | **`1.2 MB` Rust+Metal** | **`127.6 ms`** | **`916.4 MB`** | **`101.32 t/s`** | `qmv_q4_small_k` + Strided-Bucket Top-3 |
-| **`semvm-native` Full L1 (`Adaptive-RMS 0.60 + Spectral`)** | **`1.2 MB` Rust+Metal** | **`167.0 ms`** | `1,094 MB` | **`102.40 t/s`** | Cached `W_down_T` on disk |
-| **`semvm-native --universal`** | **`1.2 MB` Rust+Metal** | `2,055 ms` | `944.6 MB` | **`94.68 t/s`** | Composable universal engine (32/32 exact match) |
+| **`semvm-native` Dense Exact** | **`1.5 MB` Rust+Metal** | **`170 ms`** | **`921 MB`** | **`94.56 t/s`** | **`+17.6%` faster vs `mlx-lm`, fused QKV + SwiGLU, lazy Metal pipes** |
+| **`semvm-native` + `SpectralLMHead`** | **`1.5 MB` Rust+Metal** | **`128 ms`** | **`916 MB`** | **`101.32 t/s`** | `qmv_q4_small_k` + Strided-Bucket Top-3 |
+| **`semvm-native` Full L1 (`Adaptive-RMS 0.60 + Spectral`)** | **`1.5 MB` Rust+Metal** | **`480 ms`** | **`921 MB`** | **`109.87 t/s`** | **`+36.7%` faster vs `mlx-lm`, cached `W_down_T` + fused QKV** |
 
 - **Layer 2 Native RLS (`N=500`):** `500/500 (100.0%)` recall, `0/200` FP, `2.00 MB` fixed RAM, `6.8 ms` write, **`1.57 ms`** reload.
 - **Layer 3 20-Task Nominal `TypedPipe`:** `19/20 (95%)` hidden tests vs `2/20 (10%)` unconstrained (`92.6 t/s`, `2,437 ms` vs `2,669 ms`).
@@ -165,8 +164,8 @@ Real-world validation of `semvm-native`'s **Universal Composable Engine** on Met
 | **`Qwen2.5-Coder-1.5B` (`ctx=16K`, `NIAH=4K`)** | **`rht2` (`Centered-RHT-Q2`)** | **`59.5 MB` (`7.53×` vs FP16)** | **`926.0 MB`** | **`587.0 t/s`** | **`61.93 t/s`** | **`1.9810`** | **`PASS / PASS / PASS`** |
 | `Qwen2.5-Coder-1.5B` (`ctx=32K`) | `rht4` / `rht2` | **`231 MB` / `119 MB`** | `1,098 / 986 MB` | — | **`94.5 / 94.4 t/s`** | — | Verified 32K capacity |
 | `Muse-Glimmer-1.5-30B` (`ctx=16K`) | `rht4` + Ring-Buffer SW | **`73.8 MB` (`22×` vs FP32!)** | `15.05 GB` | — | — | — | Coherent 30B @ 16K ctx (`load = 12.5 s` via `F_NOCACHE`) |
-| **`Qwen3-1.7B-Q4_K_M.gguf` (Native GGUF, `ctx=4K`, `NIAH=1K`)** | `fp16` (16b) | `448.0 MB` | `1,527.6 MB` | **`590.7 t/s`** | `40.18 t/s` | `1.3935` | `PASS / PASS / PASS` |
-| **`Qwen3-1.7B-Q4_K_M.gguf` (Native GGUF, `ctx=4K`, `NIAH=1K`)** | **`rht4` (`Centered-RHT-Q4`)** | **`115.6 MB`** | **`1,195.2 MB`** | **`548.1 t/s`** | **`40.21 t/s`** | **`1.3500`** | **`PASS / PASS / PASS`** |
+| **`Qwen3-1.7B-Q4_K_M.gguf` (Native GGUF, `ctx=4K`, `NIAH=1K`)** | `fp16` (16b) | `448.0 MB` | `1,527.6 MB` | **`547.2 t/s`** | **`64.40 t/s`** (`68.1–69.4 t/s` short ctx) | `1.3935` | `PASS / PASS / PASS` |
+| **`Qwen3-1.7B-Q4_K_M.gguf` (Native GGUF, `ctx=4K`, `NIAH=1K`)** | **`rht4` (`Centered-RHT-Q4`)** | **`115.6 MB`** | **`1,195.2 MB`** | **`522.3 t/s`** | **`65.59 t/s`** (`+63%` via vectorized `qmv_gguf` + fused QKV/SwiGLU!) | **`1.3500`** | **`PASS / PASS / PASS`** |
 | `Qwen3-1.7B-Q4_K_M.gguf` (Native GGUF, `ctx=4K`, `NIAH=1K`) | `rht2` (`Centered-RHT-Q2`) | `59.6 MB` | `1,140.2 MB` | `532.0 t/s` | `40.37 t/s` | `33.1571` | `FAIL / FAIL / PASS` (QK-norm sensitive at 2-bit) |
 
 ### 5. End-to-End OpenAI HTTP `/v1/chat/completions` SemVM Tool-Calling (`ToolCallVM`)
