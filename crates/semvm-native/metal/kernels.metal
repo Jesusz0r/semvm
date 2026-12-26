@@ -5495,3 +5495,620 @@ kernel void qmv_qbits_gated_ffn_fused_tmpl(
 
 template [[host_name("qmv_q2_gated_ffn_fused_f16")]] kernel void qmv_qbits_gated_ffn_fused_tmpl<2u>(const device uchar*, const device ushort*, const device ushort*, const device uchar*, const device ushort*, const device ushort*, const device float*, device float*, constant FusedFfnQ4Args&, uint, uint);
 template [[host_name("qmv_q3_gated_ffn_fused_f16")]] kernel void qmv_qbits_gated_ffn_fused_tmpl<3u>(const device uchar*, const device ushort*, const device ushort*, const device uchar*, const device ushort*, const device ushort*, const device float*, device float*, constant FusedFfnQ4Args&, uint, uint);
+
+// ============================================================================
+// 24. Universal Composable Batched Prefill Kernels:
+//     - Batched HyperConnection (hc_count >= 1)
+//     - Batched Zero-RAM PLE (Per-Layer N-gram Embedding)
+//     - Zero-CPU-Sync GPU Expert-Grouped Weight-Reuse SwitchGLU (MoE Q2/Q3/Q4)
+// ============================================================================
+
+// Tile [batch, dim] -> [batch, hc, dim]
+// Grid: (ceil(hc*dim / 256), batch, 1), TG: (256, 1, 1)
+kernel void tile_stream_batch_f32(
+    const device float* x    [[buffer(0)]],
+    device float*       out  [[buffer(1)]],
+    constant HcStreamArgs& a [[buffer(2)]],
+    uint2 gid                [[thread_position_in_grid]]
+) {
+    uint tot = a.hc * a.dim;
+    if (gid.x >= tot) return;
+    uint t = gid.y;
+    out[ulong(t) * ulong(tot) + gid.x] = x[ulong(t) * ulong(a.dim) + (gid.x % a.dim)];
+}
+
+// Batched Group RMSNorm over [batch, hc, dim] with weights w[hc, dim]
+// Grid: (hc, batch, 1), TG: (256, 1, 1)
+kernel void group_rms_norm_batch_f32(
+    const device float*  x   [[buffer(0)]],
+    const device ushort* w   [[buffer(1)]],
+    device float*        out [[buffer(2)]],
+    constant HcStreamArgs& a [[buffer(3)]],
+    uint2 tg_pos             [[threadgroup_position_in_grid]],
+    uint2 tid2               [[thread_position_in_threadgroup]]
+) {
+    uint tid = tid2.x;
+    uint c = tg_pos.x;
+    uint t = tg_pos.y;
+    if (c >= a.hc) return;
+    ulong tok_base = ulong(t) * ulong(a.hc * a.dim);
+    uint w_base    = c * a.dim;
+    ulong x_base   = tok_base + w_base;
+    float sum = 0.0f;
+    for (uint i = tid; i < a.dim; i += 256u) {
+        float v = x[x_base + i];
+        sum += v * v;
+    }
+    float sg_s = simd_sum(sum);
+    threadgroup float sh[8];
+    if ((tid & 31u) == 0u) sh[tid >> 5] = sg_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = sh[0] + sh[1] + sh[2] + sh[3] + sh[4] + sh[5] + sh[6] + sh[7];
+    float inv_rms = rsqrt(tot / float(a.dim) + a.eps);
+    uint is_bf16 = a.flags & 1u;
+    for (uint i = tid; i < a.dim; i += 256u) {
+        out[x_base + i] = x[x_base + i] * inv_rms * load_sb(w, w_base + i, is_bf16);
+    }
+}
+
+// Batched HC SiLU + optional inject gate:
+//   down[t, 0..down_stride] (down_stride passed in a._p0)
+//   w_low[t, i]  = silu(down[t, i] / hc)                  for i < lowrank
+//   inject[t, c] = 2 * sigmoid(down[t, lowrank + c] / hc) for c < hc (when flags & 2)
+// Grid: (ceil(max(lowrank, hc) / 256), batch, 1), TG: (256, 1, 1)
+kernel void hc_silu_scale_inject_batch(
+    const device float* down   [[buffer(0)]],
+    device float*       w_low  [[buffer(1)]],
+    device float*       inject [[buffer(2)]],
+    constant HcStreamArgs& a   [[buffer(3)]],
+    uint2 gid                  [[thread_position_in_grid]]
+) {
+    uint t = gid.y;
+    uint down_stride = a._p0;
+    ulong d_base = ulong(t) * ulong(down_stride);
+    float inv_hc = 1.0f / float(a.hc);
+    if (gid.x < a.lowrank) {
+        float v = down[d_base + gid.x] * inv_hc;
+        w_low[ulong(t) * ulong(a.lowrank) + gid.x] = v / (1.0f + exp(-v));
+    }
+    if (((a.flags & 2u) != 0u) && gid.x < a.hc) {
+        float v = down[d_base + a.lowrank + gid.x] * inv_hc;
+        inject[ulong(t) * ulong(a.hc) + gid.x] = 2.0f / (1.0f + exp(-v));
+    }
+}
+
+// Batched HC stream mix: out[t, i] = mean_c(sigmoid(w_up[t, c*dim + i]) * normed[t, c*dim + i])
+// Grid: (ceil(dim / 256), batch, 1), TG: (256, 1, 1)
+kernel void hc_mix_streams_batch(
+    const device float* w_up   [[buffer(0)]],
+    const device float* normed [[buffer(1)]],
+    device float*       out    [[buffer(2)]],
+    constant HcStreamArgs& a   [[buffer(3)]],
+    uint2 gid                  [[thread_position_in_grid]]
+) {
+    if (gid.x >= a.dim) return;
+    uint t = gid.y;
+    ulong base = ulong(t) * ulong(a.hc * a.dim);
+    float acc = 0.0f;
+    for (uint c = 0u; c < a.hc; ++c) {
+        ulong idx = base + ulong(c * a.dim + gid.x);
+        float w = 1.0f / (1.0f + exp(-w_up[idx]));
+        acc += w * normed[idx];
+    }
+    out[ulong(t) * ulong(a.dim) + gid.x] = acc / float(a.hc);
+}
+
+// Batched HC residual injection: hyper[t, c*dim + i] += sub[t, i] * inject[t, c]
+// Grid: (ceil(hc*dim / 256), batch, 1), TG: (256, 1, 1)
+kernel void hc_inject_streams_batch(
+    device float*       hyper  [[buffer(0)]],
+    const device float* sub    [[buffer(1)]],
+    const device float* inject [[buffer(2)]],
+    constant HcStreamArgs& a   [[buffer(3)]],
+    uint2 gid                  [[thread_position_in_grid]]
+) {
+    uint tot = a.hc * a.dim;
+    if (gid.x >= tot) return;
+    uint t = gid.y;
+    uint c = gid.x / a.dim;
+    uint i = gid.x - c * a.dim;
+    hyper[ulong(t) * ulong(tot) + gid.x] +=
+        sub[ulong(t) * ulong(a.dim) + i] * inject[ulong(t) * ulong(a.hc) + c];
+}
+
+// Batched PLE gated value per stream & token
+// Grid: (hc, batch, 1), TG: (256, 1, 1)
+kernel void ple_gate_mul_batch(
+    const device float* key   [[buffer(0)]],
+    const device float* query [[buffer(1)]],
+    const device float* val   [[buffer(2)]],
+    device float*       gated [[buffer(3)]],
+    constant HcStreamArgs& a  [[buffer(4)]],
+    uint2 tg_pos              [[threadgroup_position_in_grid]],
+    uint2 tid2                [[thread_position_in_threadgroup]]
+) {
+    uint tid = tid2.x;
+    uint c = tg_pos.x;
+    uint t = tg_pos.y;
+    if (c >= a.hc) return;
+    ulong base  = ulong(t) * ulong(a.hc * a.dim) + ulong(c * a.dim);
+    ulong vbase = ulong(t) * ulong(a.dim);
+    float sum = 0.0f;
+    for (uint i = tid; i < a.dim; i += 256u) {
+        sum += key[base + i] * query[base + i];
+    }
+    float sg_s = simd_sum(sum);
+    threadgroup float sh[8];
+    if ((tid & 31u) == 0u) sh[tid >> 5] = sg_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float dot = (sh[0] + sh[1] + sh[2] + sh[3] + sh[4] + sh[5] + sh[6] + sh[7]) * rsqrt(float(a.dim));
+    float sgn = (dot > 0.0f) ? 1.0f : ((dot < 0.0f) ? -1.0f : 0.0f);
+    float gate = sqrt(max(fabs(dot), 1e-6f)) * sgn;
+    float sig = 1.0f / (1.0f + exp(-gate));
+    for (uint i = tid; i < a.dim; i += 256u) {
+        gated[base + i] = sig * val[vbase + i];
+    }
+}
+
+struct PleConvBatchArgs {
+    uint hc_dim;
+    uint k_size;
+    uint dilation;
+    uint is_bf16;
+    uint batch;
+    uint _p0;
+    uint _p1;
+    uint _p2;
+};
+
+// Batched causal dilated depthwise Conv1d + SiLU + residual add for PLE (1 dispatch for entire chunk!)
+// Keeps conv_state in registers across all `batch` tokens when state_len <= 32.
+// Grid: (ceil(hc_dim / 256), 1, 1), TG: (256, 1, 1)
+kernel void ple_dilated_conv1d_silu_add_batch(
+    device float*            hyper      [[buffer(0)]],
+    const device float*      gated      [[buffer(1)]],
+    const device float*      norm_gated [[buffer(2)]],
+    device float*            conv_state [[buffer(3)]],
+    const device ushort*     conv_w     [[buffer(4)]],
+    constant PleConvBatchArgs& a        [[buffer(5)]],
+    uint gid                            [[thread_position_in_grid]]
+) {
+    if (gid >= a.hc_dim) return;
+    uint state_len = (a.k_size - 1u) * a.dilation;
+    if (state_len <= 32u && a.k_size <= 8u) {
+        float st[32];
+        float wv[8];
+        for (uint s = 0u; s < state_len; ++s) {
+            st[s] = conv_state[ulong(s) * ulong(a.hc_dim) + gid];
+        }
+        for (uint j = 0u; j < a.k_size; ++j) {
+            wv[j] = load_sb(conv_w, gid * a.k_size + j, a.is_bf16);
+        }
+        for (uint t = 0u; t < a.batch; ++t) {
+            ulong off = ulong(t) * ulong(a.hc_dim) + gid;
+            float x_cur = norm_gated[off];
+            float acc = 0.0f;
+            for (uint j = 0u; j < a.k_size; ++j) {
+                uint tap = j * a.dilation;
+                float xv = (tap < state_len) ? st[tap] : x_cur;
+                acc += xv * wv[j];
+            }
+            for (uint s = 0u; s + 1u < state_len; ++s) {
+                st[s] = st[s + 1u];
+            }
+            if (state_len > 0u) {
+                st[state_len - 1u] = x_cur;
+            }
+            float act = acc / (1.0f + exp(-acc));
+            hyper[off] += gated[off] + act;
+        }
+        for (uint s = 0u; s < state_len; ++s) {
+            conv_state[ulong(s) * ulong(a.hc_dim) + gid] = st[s];
+        }
+    } else {
+        for (uint t = 0u; t < a.batch; ++t) {
+            ulong off = ulong(t) * ulong(a.hc_dim) + gid;
+            float x_cur = norm_gated[off];
+            float acc = 0.0f;
+            for (uint j = 0u; j < a.k_size; ++j) {
+                uint tap = j * a.dilation;
+                float xv = (tap < state_len) ? conv_state[ulong(tap) * ulong(a.hc_dim) + gid] : x_cur;
+                float wv = load_sb(conv_w, gid * a.k_size + j, a.is_bf16);
+                acc += xv * wv;
+            }
+            for (uint s = 0u; s + 1u < state_len; ++s) {
+                conv_state[ulong(s) * ulong(a.hc_dim) + gid] = conv_state[ulong(s + 1u) * ulong(a.hc_dim) + gid];
+            }
+            if (state_len > 0u) {
+                conv_state[ulong(state_len - 1u) * ulong(a.hc_dim) + gid] = x_cur;
+            }
+            float act = acc / (1.0f + exp(-acc));
+            hyper[off] += gated[off] + act;
+        }
+    }
+}
+
+// Batched Generic MoE Router Top-K (1 TG per token in chunk!)
+// Grid: (batch, 1, 1), TG: (256, 1, 1)
+kernel void moe_topk_generic_batch(
+    const device float* logits    [[buffer(0)]],
+    const device float* corr_bias [[buffer(1)]],
+    device uint*        top_ids   [[buffer(2)]],
+    device float*       top_w     [[buffer(3)]],
+    constant GenericRouterArgs& a [[buffer(4)]],
+    uint tg_pos                   [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_position_in_threadgroup]]
+) {
+    threadgroup float scores[512];
+    threadgroup float sel_scores[512];
+    threadgroup float sh_max[8];
+    threadgroup float sh_sum[8];
+
+    const device float* row_logits = logits + ulong(tg_pos) * ulong(a.num_experts);
+    device uint*        row_ids    = top_ids + ulong(tg_pos) * ulong(a.top_k);
+    device float*       row_w      = top_w   + ulong(tg_pos) * ulong(a.top_k);
+
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+
+    if (a.use_sigmoid != 0u) {
+        for (uint i = tid; i < a.num_experts; i += 256u) {
+            float p = 1.0f / (1.0f + exp(-row_logits[i]));
+            scores[i] = p;
+            sel_scores[i] = (a.has_corr_bias != 0u) ? (p + corr_bias[i]) : p;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        float local_max = -1e30f;
+        for (uint i = tid; i < a.num_experts; i += 256u) {
+            local_max = max(local_max, row_logits[i]);
+        }
+        float mx = simd_max(local_max);
+        if (lane == 0u) sh_max[sg_id] = mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float g_max = max(max(max(sh_max[0], sh_max[1]), max(sh_max[2], sh_max[3])),
+                          max(max(sh_max[4], sh_max[5]), max(sh_max[6], sh_max[7])));
+
+        float local_sum = 0.0f;
+        for (uint i = tid; i < a.num_experts; i += 256u) {
+            float e = exp(row_logits[i] - g_max);
+            scores[i] = e;
+            local_sum += e;
+        }
+        float sm = simd_sum(local_sum);
+        if (lane == 0u) sh_sum[sg_id] = sm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float g_sum = sh_sum[0]+sh_sum[1]+sh_sum[2]+sh_sum[3]+sh_sum[4]+sh_sum[5]+sh_sum[6]+sh_sum[7];
+        float inv_z = 1.0f / max(g_sum, 1e-30f);
+
+        for (uint i = tid; i < a.num_experts; i += 256u) {
+            float p = scores[i] * inv_z;
+            scores[i] = p;
+            sel_scores[i] = p;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        float w_sum = 0.0f;
+        for (uint k = 0u; k < a.top_k; ++k) {
+            float bv = -1e30f;
+            uint  bi = 0u;
+            for (uint i = 0u; i < a.num_experts; ++i) {
+                float p = sel_scores[i];
+                if (p > bv) { bv = p; bi = i; }
+            }
+            row_ids[k] = bi;
+            row_w[k]   = scores[bi];
+            w_sum     += scores[bi];
+            sel_scores[bi] = -1e30f;
+        }
+        float scale = (a.norm_topk != 0u && w_sum > 1e-12f)
+            ? (a.routed_scale / w_sum)
+            : a.routed_scale;
+        for (uint k = 0u; k < a.top_k; ++k) row_w[k] *= scale;
+    }
+}
+
+struct MoeGroupArgs {
+    uint num_experts;
+    uint top_k;
+    uint batch;
+    uint _p0;
+};
+
+// Zero-CPU-Sync GPU Expert Grouping: compacts active experts and bins (token, k_idx) pairs by expert_id!
+// Grid: (1, 1, 1), TG: (256, 1, 1)
+kernel void moe_group_tokens_by_expert(
+    const device uint* top_ids        [[buffer(0)]],
+    device uint*       expert_offsets [[buffer(1)]], // [num_experts + 1]
+    device uint*       active_experts [[buffer(2)]], // [num_experts]
+    device uint*       active_count   [[buffer(3)]], // [1]
+    device uint*       grouped_pairs  [[buffer(4)]], // [batch * top_k], values = t * top_k + k_idx
+    constant MoeGroupArgs& a          [[buffer(5)]],
+    uint tid                          [[thread_position_in_threadgroup]]
+) {
+    threadgroup uint counts[512];
+    threadgroup uint cursor[512];
+    for (uint i = tid; i < a.num_experts; i += 256u) {
+        counts[i] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint n_pairs = a.batch * a.top_k;
+        for (uint p = 0u; p < n_pairs; ++p) {
+            uint e = top_ids[p];
+            if (e < a.num_experts) counts[e] += 1u;
+        }
+        uint acc = 0u;
+        uint n_act = 0u;
+        for (uint e = 0u; e < a.num_experts; ++e) {
+            expert_offsets[e] = acc;
+            cursor[e] = acc;
+            uint c = counts[e];
+            if (c > 0u) {
+                active_experts[n_act++] = e;
+                acc += c;
+            }
+        }
+        expert_offsets[a.num_experts] = acc;
+        active_count[0] = n_act;
+        for (uint p = 0u; p < n_pairs; ++p) {
+            uint e = top_ids[p];
+            if (e < a.num_experts) {
+                uint dst = cursor[e]++;
+                grouped_pairs[dst] = p;
+            }
+        }
+    }
+}
+
+template <uint BITS>
+inline uint2 load_packed_q16(const device uchar* row_w_bytes, uint g, uint sub) {
+    if (BITS == 4u) {
+        const device uint* wp = (const device uint*)(row_w_bytes + g * 32u + sub * 8u);
+        return uint2(wp[0], wp[1]);
+    } else if (BITS == 2u) {
+        uint q = *(const device uint*)(row_w_bytes + g * 16u + sub * 4u);
+        return uint2(q, 0u);
+    } else {
+        const device uchar* p = row_w_bytes + g * 24u + sub * 6u;
+        uint v0 = uint(p[0]) | (uint(p[1]) << 8u) | (uint(p[2]) << 16u);
+        uint v1 = uint(p[3]) | (uint(p[4]) << 8u) | (uint(p[5]) << 16u);
+        return uint2(v0, v1);
+    }
+}
+
+template <uint BITS>
+inline float dot_packed_q16(uint2 w, float4 x0, float4 x1, float4 x2, float4 x3) {
+    if (BITS == 4u) {
+        return dot_nibbles8(w.x, x0, x1) + dot_nibbles8(w.y, x2, x3);
+    } else if (BITS == 2u) {
+        uint q = w.x;
+        float4 a0 = float4(float((q>> 0u)&3u), float((q>> 2u)&3u), float((q>> 4u)&3u), float((q>> 6u)&3u));
+        float4 a1 = float4(float((q>> 8u)&3u), float((q>>10u)&3u), float((q>>12u)&3u), float((q>>14u)&3u));
+        float4 a2 = float4(float((q>>16u)&3u), float((q>>18u)&3u), float((q>>20u)&3u), float((q>>22u)&3u));
+        float4 a3 = float4(float((q>>24u)&3u), float((q>>26u)&3u), float((q>>28u)&3u), float((q>>30u)&3u));
+        return dot(a0, x0) + dot(a1, x1) + dot(a2, x2) + dot(a3, x3);
+    } else {
+        uint v0 = w.x;
+        uint v1 = w.y;
+        float4 a0 = float4(float((v0>> 0u)&7u), float((v0>> 3u)&7u), float((v0>> 6u)&7u), float((v0>> 9u)&7u));
+        float4 a1 = float4(float((v0>>12u)&7u), float((v0>>15u)&7u), float((v0>>18u)&7u), float((v0>>21u)&7u));
+        float4 a2 = float4(float((v1>> 0u)&7u), float((v1>> 3u)&7u), float((v1>> 6u)&7u), float((v1>> 9u)&7u));
+        float4 a3 = float4(float((v1>>12u)&7u), float((v1>>15u)&7u), float((v1>>18u)&7u), float((v1>>21u)&7u));
+        return dot(a0, x0) + dot(a1, x1) + dot(a2, x2) + dot(a3, x3);
+    }
+}
+
+// Expert-Grouped 4-Token Weight-Reuse SwitchGLU Gate + Up + SiLU
+// Reads each expert's packed weights ONCE per 4 tokens sharing that expert (up to 4x DRAM reduction!).
+// Grid: (ceil(moe_inter / 4), max_active, 1), TG: (128, 1, 1)
+template <uint BITS, bool IS_BF16>
+kernel void switch_gate_up_silu_grouped_tmpl(
+    const device uchar* slab           [[buffer(0)]],
+    const device float* x_in           [[buffer(1)]], // [batch, hidden_size]
+    const device uint*  expert_offsets [[buffer(2)]], // [num_experts + 1]
+    const device uint*  active_experts [[buffer(3)]], // [num_experts]
+    const device uint*  active_count   [[buffer(4)]], // [1]
+    const device uint*  grouped_pairs  [[buffer(5)]], // [batch * top_k]
+    device float*       mid_out        [[buffer(6)]], // [batch * top_k, moe_inter]
+    constant SwitchArgs& a             [[buffer(7)]],
+    uint2 tg_pos                       [[threadgroup_position_in_grid]],
+    uint2 tid2                         [[thread_position_in_threadgroup]]
+) {
+    if (tg_pos.y >= active_count[0]) return;
+    uint tid   = tid2.x;
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint row   = (tg_pos.x << 2) + sg_id;
+    if (row >= a.moe_inter) return;
+
+    uint e = active_experts[tg_pos.y];
+    uint p_start = expert_offsets[e];
+    uint p_end   = expert_offsets[e + 1u];
+    if (p_start >= p_end) return;
+
+    uint n_groups  = a.hidden_size >> 6;
+    uint row_bytes = n_groups * (BITS * 8u);
+    const device uchar* rec    = slab + ulong(e) * ulong(a.record_bytes);
+    const device uchar* gw_row = rec + a.gate_w_off + ulong(row) * ulong(row_bytes);
+    const device uchar* uw_row = rec + a.up_w_off   + ulong(row) * ulong(row_bytes);
+    const device ushort* gs    = (const device ushort*)(rec + a.gate_s_off) + ulong(row) * ulong(n_groups);
+    const device ushort* gb    = (const device ushort*)(rec + a.gate_b_off) + ulong(row) * ulong(n_groups);
+    const device ushort* us    = (const device ushort*)(rec + a.up_s_off)   + ulong(row) * ulong(n_groups);
+    const device ushort* ub    = (const device ushort*)(rec + a.up_b_off)   + ulong(row) * ulong(n_groups);
+
+    uint g_in_iter = lane >> 2;
+    uint sub       = lane & 3u;
+
+    for (uint pb = p_start; pb < p_end; pb += 4u) {
+        uint n_tok = min(4u, p_end - pb);
+        uint pairs[4];
+        ulong x_bases[4];
+        float acc_g[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float acc_u[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint k = 0u; k < n_tok; ++k) {
+            uint p = grouped_pairs[pb + k];
+            pairs[k]   = p;
+            x_bases[k] = ulong(p / a.top_k) * ulong(a.hidden_size);
+        }
+
+        for (uint g_base = 0u; g_base < n_groups; g_base += 8u) {
+            uint g = g_base + g_in_iter;
+            if (g < n_groups) {
+                uint2 gw  = load_packed_q16<BITS>(gw_row, g, sub);
+                uint2 uw  = load_packed_q16<BITS>(uw_row, g, sub);
+                float g_s = load_sb_t<IS_BF16>(gs, g);
+                float g_b = load_sb_t<IS_BF16>(gb, g);
+                float u_s = load_sb_t<IS_BF16>(us, g);
+                float u_b = load_sb_t<IS_BF16>(ub, g);
+                uint xb   = (g << 6) + (sub << 4);
+
+                for (uint k = 0u; k < n_tok; ++k) {
+                    const device float* xp = x_in + x_bases[k] + xb;
+                    float4 x0 = *(const device float4*)(xp);
+                    float4 x1 = *(const device float4*)(xp + 4u);
+                    float4 x2 = *(const device float4*)(xp + 8u);
+                    float4 x3 = *(const device float4*)(xp + 12u);
+                    float4 xs = (x0 + x1) + (x2 + x3);
+                    float sum_x = (xs.x + xs.y) + (xs.z + xs.w);
+
+                    acc_g[k] += fma(g_s, dot_packed_q16<BITS>(gw, x0, x1, x2, x3), g_b * sum_x);
+                    acc_u[k] += fma(u_s, dot_packed_q16<BITS>(uw, x0, x1, x2, x3), u_b * sum_x);
+                }
+            }
+        }
+
+        for (uint k = 0u; k < n_tok; ++k) {
+            float sg = simd_sum(acc_g[k]);
+            float su = simd_sum(acc_u[k]);
+            if (lane == 0u) {
+                mid_out[ulong(pairs[k]) * ulong(a.moe_inter) + row] = (sg / (1.0f + exp(-sg))) * su;
+            }
+        }
+    }
+}
+
+template [[host_name("switch_gate_up_silu_grouped_q2_f16")]]  kernel void switch_gate_up_silu_grouped_tmpl<2u, false>(const device uchar*, const device float*, const device uint*, const device uint*, const device uint*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);
+template [[host_name("switch_gate_up_silu_grouped_q3_f16")]]  kernel void switch_gate_up_silu_grouped_tmpl<3u, false>(const device uchar*, const device float*, const device uint*, const device uint*, const device uint*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);
+template [[host_name("switch_gate_up_silu_grouped_q4_f16")]]  kernel void switch_gate_up_silu_grouped_tmpl<4u, false>(const device uchar*, const device float*, const device uint*, const device uint*, const device uint*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);
+template [[host_name("switch_gate_up_silu_grouped_q4_bf16")]] kernel void switch_gate_up_silu_grouped_tmpl<4u, true>(const device uchar*, const device float*, const device uint*, const device uint*, const device uint*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);
+
+// Expert-Grouped 8-Token Weight-Reuse SwitchGLU Down Projection (ZERO atomics, deterministic!)
+// Reads each expert's down weights ONCE per 8 tokens sharing that expert (up to 8x DRAM reduction!).
+// Grid: (ceil(hidden_size / 4), max_active, 1), TG: (128, 1, 1)
+template <uint BITS, bool IS_BF16>
+kernel void switch_down_grouped_tmpl(
+    const device uchar* slab           [[buffer(0)]],
+    const device float* mid_in         [[buffer(1)]], // [batch * top_k, moe_inter]
+    const device uint*  expert_offsets [[buffer(2)]], // [num_experts + 1]
+    const device uint*  active_experts [[buffer(3)]], // [num_experts]
+    const device uint*  active_count   [[buffer(4)]], // [1]
+    const device uint*  grouped_pairs  [[buffer(5)]], // [batch * top_k]
+    device float*       down_tmp       [[buffer(6)]], // [batch * top_k, hidden_size]
+    constant SwitchArgs& a             [[buffer(7)]],
+    uint2 tg_pos                       [[threadgroup_position_in_grid]],
+    uint2 tid2                         [[thread_position_in_threadgroup]]
+) {
+    if (tg_pos.y >= active_count[0]) return;
+    uint tid   = tid2.x;
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint row   = (tg_pos.x << 2) + sg_id;
+    if (row >= a.hidden_size) return;
+
+    uint e = active_experts[tg_pos.y];
+    uint p_start = expert_offsets[e];
+    uint p_end   = expert_offsets[e + 1u];
+    if (p_start >= p_end) return;
+
+    uint n_groups  = a.moe_inter >> 6;
+    uint row_bytes = n_groups * (BITS * 8u);
+    const device uchar* rec    = slab + ulong(e) * ulong(a.record_bytes);
+    const device uchar* dw_row = rec + a.down_w_off + ulong(row) * ulong(row_bytes);
+    const device ushort* ds    = (const device ushort*)(rec + a.down_s_off) + ulong(row) * ulong(n_groups);
+    const device ushort* db    = (const device ushort*)(rec + a.down_b_off) + ulong(row) * ulong(n_groups);
+
+    uint g_in_iter = lane >> 2;
+    uint sub       = lane & 3u;
+
+    for (uint pb = p_start; pb < p_end; pb += 8u) {
+        uint n_tok = min(8u, p_end - pb);
+        uint pairs[8];
+        float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint k = 0u; k < n_tok; ++k) {
+            pairs[k] = grouped_pairs[pb + k];
+        }
+
+        for (uint g_base = 0u; g_base < n_groups; g_base += 8u) {
+            uint g = g_base + g_in_iter;
+            if (g < n_groups) {
+                uint2 dw  = load_packed_q16<BITS>(dw_row, g, sub);
+                float d_s = load_sb_t<IS_BF16>(ds, g);
+                float d_b = load_sb_t<IS_BF16>(db, g);
+                uint xb   = (g << 6) + (sub << 4);
+
+                for (uint k = 0u; k < n_tok; ++k) {
+                    const device float* xp = mid_in + ulong(pairs[k]) * ulong(a.moe_inter) + xb;
+                    float4 x0 = *(const device float4*)(xp);
+                    float4 x1 = *(const device float4*)(xp + 4u);
+                    float4 x2 = *(const device float4*)(xp + 8u);
+                    float4 x3 = *(const device float4*)(xp + 12u);
+                    float4 xs = (x0 + x1) + (x2 + x3);
+                    float sum_x = (xs.x + xs.y) + (xs.z + xs.w);
+
+                    acc[k] += fma(d_s, dot_packed_q16<BITS>(dw, x0, x1, x2, x3), d_b * sum_x);
+                }
+            }
+        }
+
+        for (uint k = 0u; k < n_tok; ++k) {
+            float tot = simd_sum(acc[k]);
+            if (lane == 0u) {
+                down_tmp[ulong(pairs[k]) * ulong(a.hidden_size) + row] = tot;
+            }
+        }
+    }
+}
+
+template [[host_name("switch_down_grouped_q2_f16")]]  kernel void switch_down_grouped_tmpl<2u, false>(const device uchar*, const device float*, const device uint*, const device uint*, const device uint*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);
+template [[host_name("switch_down_grouped_q3_f16")]]  kernel void switch_down_grouped_tmpl<3u, false>(const device uchar*, const device float*, const device uint*, const device uint*, const device uint*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);
+template [[host_name("switch_down_grouped_q4_f16")]]  kernel void switch_down_grouped_tmpl<4u, false>(const device uchar*, const device float*, const device uint*, const device uint*, const device uint*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);
+template [[host_name("switch_down_grouped_q4_bf16")]] kernel void switch_down_grouped_tmpl<4u, true>(const device uchar*, const device float*, const device uint*, const device uint*, const device uint*, const device uint*, device float*, constant SwitchArgs&, uint2, uint2);
+
+// Deterministic Batched MoE Weighted Reduce + Optional Gated Shared Expert
+// a._pad: bit0 = has_shared, bit1 = has_shared_gate, bit2 = overwrite
+// Grid: (ceil(hidden_size / 256), batch, 1), TG: (256, 1, 1)
+kernel void moe_reduce_tokens_batch(
+    const device float* down_tmp   [[buffer(0)]], // [batch * top_k, hidden_size]
+    const device float* top_w      [[buffer(1)]], // [batch, top_k]
+    const device float* sh_out     [[buffer(2)]], // [batch, hidden_size]
+    const device float* sh_gate    [[buffer(3)]], // [batch]
+    device float*       dst        [[buffer(4)]], // [batch, hidden_size]
+    constant SwitchArgs& a         [[buffer(5)]],
+    uint2 gid                      [[thread_position_in_grid]]
+) {
+    uint row = gid.x;
+    uint t   = gid.y;
+    if (row >= a.hidden_size) return;
+
+    ulong p_base = ulong(t) * ulong(a.top_k);
+    float total = 0.0f;
+    for (uint k = 0u; k < a.top_k; ++k) {
+        float wt = top_w[p_base + k];
+        total += wt * down_tmp[(p_base + k) * ulong(a.hidden_size) + row];
+    }
+    float extra = 0.0f;
+    if ((a._pad & 1u) != 0u) {
+        float sg = ((a._pad & 2u) != 0u) ? (1.0f / (1.0f + exp(-sh_gate[t]))) : 1.0f;
+        extra = sg * sh_out[ulong(t) * ulong(a.hidden_size) + row];
+    }
+    ulong dst_off = ulong(t) * ulong(a.hidden_size) + row;
+    if ((a._pad & 4u) != 0u) {
+        dst[dst_off] = total + extra;
+    } else {
+        dst[dst_off] += total + extra;
+    }
+}

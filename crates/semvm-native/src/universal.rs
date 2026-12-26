@@ -190,6 +190,28 @@ struct PleConvArgs {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
+struct PleConvBatchArgs {
+    hc_dim: u32,
+    k_size: u32,
+    dilation: u32,
+    is_bf16: u32,
+    batch: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MoeGroupArgs {
+    num_experts: u32,
+    top_k: u32,
+    batch: u32,
+    _p0: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
 struct AttnUniversalArgs {
     n_heads: u32,
     n_kv_heads: u32,
@@ -666,6 +688,7 @@ struct PrefillScratch {
     tok_ids: MetalBuf,
     h_b: MetalBuf,
     norm_b: MetalBuf,
+    sub_out_b: MetalBuf,
     q_and_gate_b: MetalBuf,
     q_b: MetalBuf,
     k_b: MetalBuf,
@@ -681,6 +704,37 @@ struct PrefillScratch {
     gate_b: MetalBuf,
     up_b: MetalBuf,
     mid_b: MetalBuf,
+    // Composable HyperConnection batched buffers (hc_count > 1)
+    hyper_b: MetalBuf,
+    hc_normed_b: MetalBuf,
+    hc_down_b: MetalBuf,
+    hc_w_low_b: MetalBuf,
+    hc_w_up_b: MetalBuf,
+    hc_inject_b: MetalBuf,
+    // Composable Zero-RAM PLE batched buffers
+    ple_emb_b: Vec<MetalBuf>,
+    ple_key_raw_b: MetalBuf,
+    ple_key_b: MetalBuf,
+    ple_val_b: MetalBuf,
+    ple_query_b: MetalBuf,
+    ple_gated_b: MetalBuf,
+    ple_norm_conv_b: MetalBuf,
+    // Composable Resident MoE batched buffers (GPU expert-grouped SwitchGLU)
+    router_logits_b: MetalBuf,
+    top_ids_b: MetalBuf,
+    top_w_b: MetalBuf,
+    expert_offsets_b: MetalBuf,
+    active_experts_b: MetalBuf,
+    active_count_b: MetalBuf,
+    grouped_pairs_b: MetalBuf,
+    x_rot_b: MetalBuf,
+    moe_mid_b: MetalBuf,
+    moe_mid_rot_b: MetalBuf,
+    moe_down_tmp_b: MetalBuf,
+    sh_gate_b: MetalBuf,
+    sh_up_b: MetalBuf,
+    sh_mid_b: MetalBuf,
+    sh_gate_val_b: MetalBuf,
 }
 
 pub struct UniversalLinear {
@@ -1741,6 +1795,24 @@ struct UniversalPipes {
     hc_inject_streams: LazyPipe,
     ple_gate_mul: LazyPipe,
     ple_dilated_conv1d_silu_add: LazyPipe,
+    tile_stream_batch_f32: LazyPipe,
+    group_rms_norm_batch_f32: LazyPipe,
+    hc_silu_scale_inject_batch: LazyPipe,
+    hc_mix_streams_batch: LazyPipe,
+    hc_inject_streams_batch: LazyPipe,
+    ple_gate_mul_batch: LazyPipe,
+    ple_dilated_conv1d_silu_add_batch: LazyPipe,
+    moe_topk_generic_batch: LazyPipe,
+    moe_group_tokens_by_expert: LazyPipe,
+    switch_gate_up_grouped_q2: LazyPipe,
+    switch_gate_up_grouped_q3: LazyPipe,
+    switch_gate_up_grouped_q4_f16: LazyPipe,
+    switch_gate_up_grouped_q4_bf16: LazyPipe,
+    switch_down_grouped_q2: LazyPipe,
+    switch_down_grouped_q3: LazyPipe,
+    switch_down_grouped_q4_f16: LazyPipe,
+    switch_down_grouped_q4_bf16: LazyPipe,
+    moe_reduce_tokens_batch: LazyPipe,
 }
 
 impl UniversalPipes {
@@ -1825,6 +1897,24 @@ impl UniversalPipes {
             hc_inject_streams: LazyPipe::new("hc_inject_streams"),
             ple_gate_mul: LazyPipe::new("ple_gate_mul"),
             ple_dilated_conv1d_silu_add: LazyPipe::new("ple_dilated_conv1d_silu_add"),
+            tile_stream_batch_f32: LazyPipe::new("tile_stream_batch_f32"),
+            group_rms_norm_batch_f32: LazyPipe::new("group_rms_norm_batch_f32"),
+            hc_silu_scale_inject_batch: LazyPipe::new("hc_silu_scale_inject_batch"),
+            hc_mix_streams_batch: LazyPipe::new("hc_mix_streams_batch"),
+            hc_inject_streams_batch: LazyPipe::new("hc_inject_streams_batch"),
+            ple_gate_mul_batch: LazyPipe::new("ple_gate_mul_batch"),
+            ple_dilated_conv1d_silu_add_batch: LazyPipe::new("ple_dilated_conv1d_silu_add_batch"),
+            moe_topk_generic_batch: LazyPipe::new("moe_topk_generic_batch"),
+            moe_group_tokens_by_expert: LazyPipe::new("moe_group_tokens_by_expert"),
+            switch_gate_up_grouped_q2: LazyPipe::new("switch_gate_up_silu_grouped_q2_f16"),
+            switch_gate_up_grouped_q3: LazyPipe::new("switch_gate_up_silu_grouped_q3_f16"),
+            switch_gate_up_grouped_q4_f16: LazyPipe::new("switch_gate_up_silu_grouped_q4_f16"),
+            switch_gate_up_grouped_q4_bf16: LazyPipe::new("switch_gate_up_silu_grouped_q4_bf16"),
+            switch_down_grouped_q2: LazyPipe::new("switch_down_grouped_q2_f16"),
+            switch_down_grouped_q3: LazyPipe::new("switch_down_grouped_q3_f16"),
+            switch_down_grouped_q4_f16: LazyPipe::new("switch_down_grouped_q4_f16"),
+            switch_down_grouped_q4_bf16: LazyPipe::new("switch_down_grouped_q4_bf16"),
+            moe_reduce_tokens_batch: LazyPipe::new("moe_reduce_tokens_batch"),
         }
     }
 }
@@ -4698,23 +4788,30 @@ impl UniversalEngine {
     }
 
     fn can_batch_prefill(&self) -> bool {
-        if self.spec.hc_count > 1 || self.has_ple() {
+        if self.is_streaming_arena() {
             return false;
         }
-        self.layers.iter().all(|l| {
-            matches!(l.in_norm, LayerNormKind::Standard(_, _))
-                && matches!(l.post_norm, LayerNormKind::Standard(_, _))
-                && matches!(l.mixer, LayerMixer::Attention { .. } | LayerMixer::GatedDeltaNet { .. })
-                && matches!(l.ffn, LayerFfn::Dense { down: Some(_), .. })
+        let moe_ok = self
+            .arena
+            .as_ref()
+            .map(|a| {
+                matches!(a.manifest.bits, 2 | 3 | 4)
+                    && (a.manifest.bits == 4 || !a.manifest.is_bf16)
+                    && self.spec.num_experts <= 512
+                    && self.spec.top_k <= 16
+                    && self.spec.hidden_size % 64 == 0
+                    && self.spec.moe_intermediate_size % 64 == 0
+            })
+            .unwrap_or(false);
+        self.layers.iter().all(|l| match &l.ffn {
+            LayerFfn::Dense { down: Some(_), .. } => true,
+            LayerFfn::Dense { down: None, .. } => false,
+            LayerFfn::SlabMoe { .. } => moe_ok,
         })
     }
 
     fn prefill_chunk_size(&self) -> usize {
-        if self.has_recurrent_layers() {
-            32
-        } else {
-            PREFILL_CHUNK_SIZE
-        }
+        PREFILL_CHUNK_SIZE
     }
 
     fn ensure_prefill_scratch(&mut self) -> Result<(), String> {
@@ -4739,22 +4836,56 @@ impl UniversalEngine {
         let mut max_conv_dim = 0usize;
         let mut max_val_dim = 0usize;
         let mut max_nv = 0usize;
+        let mut max_sh_inter = 0usize;
+        let mut has_dense = false;
+        let mut has_moe = false;
+        let mut num_ple_layers = 0usize;
+        let mut has_hc = self.spec.hc_count > 1 || self.final_hc_mixer.is_some();
         for l in &self.layers {
+            if matches!(l.in_norm, LayerNormKind::Hyper(_)) || matches!(l.post_norm, LayerNormKind::Hyper(_)) {
+                has_hc = true;
+            }
+            if l.ple.is_some() {
+                num_ple_layers += 1;
+            }
             if let LayerMixer::GatedDeltaNet { in_proj_qkv, in_proj_z, in_proj_a, .. } = &l.mixer {
                 max_conv_dim = max_conv_dim.max(in_proj_qkv.out_dim);
                 max_val_dim = max_val_dim.max(in_proj_z.out_dim);
                 max_nv = max_nv.max(in_proj_a.out_dim);
             }
+            match &l.ffn {
+                LayerFfn::Dense { .. } => has_dense = true,
+                LayerFfn::SlabMoe { shared, .. } => {
+                    has_moe = true;
+                    if let Some((sg, ..)) = shared {
+                        max_sh_inter = max_sh_inter.max(sg.out_dim);
+                    }
+                }
+            }
         }
-        let has_sandwich_or_rht = self.layers.iter().any(|l| {
-            l.pre_ffn_norm.is_some()
-                || l.post_ffn_norm.is_some()
-                || matches!(l.ffn, LayerFfn::Dense { rht_compressed: true, .. })
-        });
+        let has_sandwich_or_rht_or_moe = has_moe
+            || self.layers.iter().any(|l| {
+                l.pre_ffn_norm.is_some()
+                    || l.post_ffn_norm.is_some()
+                    || matches!(l.ffn, LayerFfn::Dense { rht_compressed: true, .. })
+            });
+        let n_hc = self.spec.hc_count.max(1);
+        let hc_dim = n_hc * h_dim;
+        let lr = self.spec.hc_lowrank;
+        let hc_down_stride = lr + n_hc;
+        let mut ple_emb_b = Vec::with_capacity(num_ple_layers);
+        for _ in 0..num_ple_layers {
+            ple_emb_b.push(self.ctx.alloc((b * self.spec.ple_embed_dim * 4).max(16))?);
+        }
+        let moe_pairs = b * self.spec.top_k.max(1);
+        let moe_inter = self.spec.moe_intermediate_size;
+        let num_experts = self.spec.num_experts.max(1);
+
         self.prefill_scratch = Some(PrefillScratch {
             tok_ids: self.ctx.alloc(b * 4)?,
             h_b: self.ctx.alloc_uninit(b * h_dim * 4)?,
             norm_b: self.ctx.alloc_uninit(b * h_dim * 4)?,
+            sub_out_b: if has_hc { self.ctx.alloc_uninit(b * h_dim * 4)? } else { self.ctx.alloc(16)? },
             q_and_gate_b: if has_fused_qg { self.ctx.alloc_uninit(b * q_dim * 2 * 4)? } else { self.ctx.alloc(16)? },
             q_b: self.ctx.alloc_uninit(b * q_dim * 4)?,
             k_b: self.ctx.alloc_uninit(b * kv_dim * 4)?,
@@ -4766,12 +4897,189 @@ impl UniversalEngine {
             a_b: if max_nv > 0 { self.ctx.alloc_uninit(b * max_nv * 4)? } else { self.ctx.alloc(16)? },
             b_b: if max_nv > 0 { self.ctx.alloc_uninit(b * max_nv * 4)? } else { self.ctx.alloc(16)? },
             gdn_norm_b: if max_val_dim > 0 { self.ctx.alloc_uninit(b * max_val_dim * 4)? } else { self.ctx.alloc(16)? },
-            sh_out_b: if has_sandwich_or_rht { self.ctx.alloc_uninit(b * h_dim * 4)? } else { self.ctx.alloc(16)? },
-            gate_b: self.ctx.alloc_uninit(b * d_ff * 4)?,
-            up_b: self.ctx.alloc_uninit(b * d_ff * 4)?,
-            mid_b: self.ctx.alloc_uninit(b * d_ff * 4)?,
+            sh_out_b: if has_sandwich_or_rht_or_moe { self.ctx.alloc_uninit(b * h_dim * 4)? } else { self.ctx.alloc(16)? },
+            gate_b: if has_dense { self.ctx.alloc_uninit((b * d_ff * 4).max(16))? } else { self.ctx.alloc(16)? },
+            up_b: if has_dense { self.ctx.alloc_uninit((b * d_ff * 4).max(16))? } else { self.ctx.alloc(16)? },
+            mid_b: if has_dense { self.ctx.alloc_uninit((b * d_ff * 4).max(16))? } else { self.ctx.alloc(16)? },
+            hyper_b: if has_hc { self.ctx.alloc_uninit(b * hc_dim * 4)? } else { self.ctx.alloc(16)? },
+            hc_normed_b: if has_hc { self.ctx.alloc_uninit(b * hc_dim * 4)? } else { self.ctx.alloc(16)? },
+            hc_down_b: if has_hc { self.ctx.alloc_uninit((b * hc_down_stride * 4).max(16))? } else { self.ctx.alloc(16)? },
+            hc_w_low_b: if has_hc { self.ctx.alloc_uninit((b * lr * 4).max(16))? } else { self.ctx.alloc(16)? },
+            hc_w_up_b: if has_hc { self.ctx.alloc_uninit(b * hc_dim * 4)? } else { self.ctx.alloc(16)? },
+            hc_inject_b: if has_hc { self.ctx.alloc_uninit((b * n_hc * 4).max(16))? } else { self.ctx.alloc(16)? },
+            ple_emb_b,
+            ple_key_raw_b: if num_ple_layers > 0 { self.ctx.alloc_uninit(b * hc_dim * 4)? } else { self.ctx.alloc(16)? },
+            ple_key_b: if num_ple_layers > 0 { self.ctx.alloc_uninit(b * hc_dim * 4)? } else { self.ctx.alloc(16)? },
+            ple_val_b: if num_ple_layers > 0 { self.ctx.alloc_uninit(b * h_dim * 4)? } else { self.ctx.alloc(16)? },
+            ple_query_b: if num_ple_layers > 0 { self.ctx.alloc_uninit(b * hc_dim * 4)? } else { self.ctx.alloc(16)? },
+            ple_gated_b: if num_ple_layers > 0 { self.ctx.alloc_uninit(b * hc_dim * 4)? } else { self.ctx.alloc(16)? },
+            ple_norm_conv_b: if num_ple_layers > 0 { self.ctx.alloc_uninit(b * hc_dim * 4)? } else { self.ctx.alloc(16)? },
+            router_logits_b: if has_moe { self.ctx.alloc_uninit(b * num_experts * 4)? } else { self.ctx.alloc(16)? },
+            top_ids_b: if has_moe { self.ctx.alloc_uninit(moe_pairs * 4)? } else { self.ctx.alloc(16)? },
+            top_w_b: if has_moe { self.ctx.alloc_uninit(moe_pairs * 4)? } else { self.ctx.alloc(16)? },
+            expert_offsets_b: if has_moe { self.ctx.alloc_uninit((num_experts + 1) * 4)? } else { self.ctx.alloc(16)? },
+            active_experts_b: if has_moe { self.ctx.alloc_uninit(num_experts * 4)? } else { self.ctx.alloc(16)? },
+            active_count_b: if has_moe { self.ctx.alloc(16)? } else { self.ctx.alloc(16)? },
+            grouped_pairs_b: if has_moe { self.ctx.alloc_uninit(moe_pairs * 4)? } else { self.ctx.alloc(16)? },
+            x_rot_b: if has_moe { self.ctx.alloc_uninit(b * h_dim * 4)? } else { self.ctx.alloc(16)? },
+            moe_mid_b: if has_moe { self.ctx.alloc_uninit((moe_pairs * moe_inter * 4).max(16))? } else { self.ctx.alloc(16)? },
+            moe_mid_rot_b: if has_moe { self.ctx.alloc_uninit((moe_pairs * moe_inter * 4).max(16))? } else { self.ctx.alloc(16)? },
+            moe_down_tmp_b: if has_moe { self.ctx.alloc_uninit((moe_pairs * h_dim * 4).max(16))? } else { self.ctx.alloc(16)? },
+            sh_gate_b: if max_sh_inter > 0 { self.ctx.alloc_uninit(b * max_sh_inter * 4)? } else { self.ctx.alloc(16)? },
+            sh_up_b: if max_sh_inter > 0 { self.ctx.alloc_uninit(b * max_sh_inter * 4)? } else { self.ctx.alloc(16)? },
+            sh_mid_b: if max_sh_inter > 0 { self.ctx.alloc_uninit(b * max_sh_inter * 4)? } else { self.ctx.alloc(16)? },
+            sh_gate_val_b: if max_sh_inter > 0 { self.ctx.alloc_uninit((b * 4).max(16))? } else { self.ctx.alloc(16)? },
         });
         Ok(())
+    }
+
+    fn encode_hc_pre_batch(
+        &self,
+        cmd: &mut MetalCmd,
+        hc: &HyperConnection,
+        sc: &PrefillScratch,
+        batch: usize,
+    ) {
+        let n_hc = self.spec.hc_count as u32;
+        let h_dim = self.spec.hidden_size as u32;
+        let lr = self.spec.hc_lowrank as u32;
+        let flags = (if hc.hc_norm_bf16 { 1u32 } else { 0u32 })
+            | (if hc.use_combine { 2u32 } else { 0u32 });
+        let ha = HcStreamArgs {
+            hc: n_hc,
+            dim: h_dim,
+            lowrank: lr,
+            flags,
+            eps: self.spec.rms_norm_eps,
+            _p0: hc.down.out_dim as u32,
+            _p1: 0,
+            _p2: 0,
+        };
+        cmd.dispatch(
+            self.pipes.group_rms_norm_batch_f32.get(&self.ctx),
+            (n_hc, batch as u32, 1),
+            (256, 1, 1),
+            &[&sc.hyper_b, &hc.hc_norm, &sc.hc_normed_b],
+            &ha,
+        );
+        self.encode_linear_batch(cmd, &hc.down, &sc.hc_normed_b, &sc.hc_down_b, batch, false);
+        let n_act = lr.max(n_hc);
+        cmd.dispatch(
+            self.pipes.hc_silu_scale_inject_batch.get(&self.ctx),
+            ((n_act + 255) / 256, batch as u32, 1),
+            (256, 1, 1),
+            &[&sc.hc_down_b, &sc.hc_w_low_b, &sc.hc_inject_b],
+            &ha,
+        );
+        self.encode_linear_batch(cmd, &hc.up, &sc.hc_w_low_b, &sc.hc_w_up_b, batch, false);
+        cmd.dispatch(
+            self.pipes.hc_mix_streams_batch.get(&self.ctx),
+            ((h_dim + 255) / 256, batch as u32, 1),
+            (256, 1, 1),
+            &[&sc.hc_w_up_b, &sc.hc_normed_b, &sc.norm_b],
+            &ha,
+        );
+    }
+
+    fn encode_hc_inject_batch(&self, cmd: &mut MetalCmd, sc: &PrefillScratch, batch: usize) {
+        let n_hc = self.spec.hc_count as u32;
+        let h_dim = self.spec.hidden_size as u32;
+        let ha = HcStreamArgs {
+            hc: n_hc,
+            dim: h_dim,
+            lowrank: self.spec.hc_lowrank as u32,
+            flags: 0,
+            eps: self.spec.rms_norm_eps,
+            _p0: 0,
+            _p1: 0,
+            _p2: 0,
+        };
+        cmd.dispatch(
+            self.pipes.hc_inject_streams_batch.get(&self.ctx),
+            ((n_hc * h_dim + 255) / 256, batch as u32, 1),
+            (256, 1, 1),
+            &[&sc.hyper_b, &sc.sub_out_b, &sc.hc_inject_b],
+            &ha,
+        );
+    }
+
+    fn encode_ple_layer_batch(
+        &self,
+        cmd: &mut MetalCmd,
+        ple: &ZeroRamPleLayer,
+        ple_emb_buf: &MetalBuf,
+        res_buf: &MetalBuf,
+        sc: &PrefillScratch,
+        batch: usize,
+    ) {
+        let n_hc = self.spec.hc_count as u32;
+        let h_dim = self.spec.hidden_size as u32;
+        let hc_dim = n_hc * h_dim;
+        self.encode_linear_batch(cmd, &ple.key_proj, ple_emb_buf, &sc.ple_key_raw_b, batch, false);
+        let ha_k = HcStreamArgs {
+            hc: n_hc,
+            dim: h_dim,
+            lowrank: 0,
+            flags: if ple.norm_key.1 { 1 } else { 0 },
+            eps: self.spec.rms_norm_eps,
+            _p0: 0,
+            _p1: 0,
+            _p2: 0,
+        };
+        cmd.dispatch(
+            self.pipes.group_rms_norm_batch_f32.get(&self.ctx),
+            (n_hc, batch as u32, 1),
+            (256, 1, 1),
+            &[&sc.ple_key_raw_b, &ple.norm_key.0, &sc.ple_key_b],
+            &ha_k,
+        );
+        self.encode_linear_batch(cmd, &ple.value_proj, ple_emb_buf, &sc.ple_val_b, batch, false);
+        let ha_q = HcStreamArgs {
+            flags: if ple.norm_query.1 { 1 } else { 0 },
+            ..ha_k
+        };
+        cmd.dispatch(
+            self.pipes.group_rms_norm_batch_f32.get(&self.ctx),
+            (n_hc, batch as u32, 1),
+            (256, 1, 1),
+            &[res_buf, &ple.norm_query.0, &sc.ple_query_b],
+            &ha_q,
+        );
+        cmd.dispatch(
+            self.pipes.ple_gate_mul_batch.get(&self.ctx),
+            (n_hc, batch as u32, 1),
+            (256, 1, 1),
+            &[&sc.ple_key_b, &sc.ple_query_b, &sc.ple_val_b, &sc.ple_gated_b],
+            &ha_k,
+        );
+        let ha_c = HcStreamArgs {
+            flags: if ple.norm_conv.1 { 1 } else { 0 },
+            ..ha_k
+        };
+        cmd.dispatch(
+            self.pipes.group_rms_norm_batch_f32.get(&self.ctx),
+            (n_hc, batch as u32, 1),
+            (256, 1, 1),
+            &[&sc.ple_gated_b, &ple.norm_conv.0, &sc.ple_norm_conv_b],
+            &ha_c,
+        );
+        let ca = PleConvBatchArgs {
+            hc_dim,
+            k_size: ple.conv_k as u32,
+            dilation: ple.conv_dilation as u32,
+            is_bf16: if ple.conv1d_w.1 { 1 } else { 0 },
+            batch: batch as u32,
+            _p0: 0,
+            _p1: 0,
+            _p2: 0,
+        };
+        cmd.dispatch(
+            self.pipes.ple_dilated_conv1d_silu_add_batch.get(&self.ctx),
+            ((hc_dim + 255) / 256, 1, 1),
+            (256, 1, 1),
+            &[res_buf, &sc.ple_gated_b, &sc.ple_norm_conv_b, &ple.conv_state, &ple.conv1d_w.0],
+            &ca,
+        );
     }
 
     fn encode_linear_batch(
@@ -4900,6 +5208,23 @@ impl UniversalEngine {
         {
             let sc = self.prefill_scratch.as_mut().unwrap();
             sc.tok_ids.as_mut_slice::<u32>(batch).copy_from_slice(chunk);
+            if let Some(ref pstore) = self.ple_store {
+                let ple_dim = self.spec.ple_embed_dim;
+                let mut p_idx = 0usize;
+                for layer in &mut self.layers {
+                    if let Some(ref mut ple) = layer.ple {
+                        let dst_all = sc.ple_emb_b[p_idx].as_mut_slice::<f32>(batch * ple_dim);
+                        for (t, &tok) in chunk.iter().enumerate() {
+                            ple.lookup_into(
+                                pstore,
+                                tok,
+                                &mut dst_all[t * ple_dim..(t + 1) * ple_dim],
+                            )?;
+                        }
+                        p_idx += 1;
+                    }
+                }
+            }
         }
         let sc = self.prefill_scratch.as_ref().unwrap();
         let h_dim = self.spec.hidden_size as u32;
@@ -4950,25 +5275,52 @@ impl UniversalEngine {
             let sr = ScalelessRmsArgs { dim: h_dim, eps: self.spec.rms_norm_eps, _p0: 0, _p1: 0 };
             cmd.dispatch(self.pipes.rms_norm_scaleless_batch_inplace.get(&self.ctx), (batch as u32, 1, 1), (256, 1, 1), &[&sc.h_b], &sr);
         }
-
-        // 2. All Transformer Layers: Hybrid Batched `GatedDeltaNet` (SLC-hot recurrence!) + Online FlashAttention-Metal!
-        for (l, layer) in self.layers.iter().enumerate() {
-            let LayerNormKind::Standard(ref in_norm, in_norm_bf16) = layer.in_norm else {
-                continue;
+        if self.spec.hc_count > 1 {
+            let n_hc = self.spec.hc_count as u32;
+            let ha = HcStreamArgs {
+                hc: n_hc,
+                dim: h_dim,
+                lowrank: self.spec.hc_lowrank as u32,
+                flags: 0,
+                eps: self.spec.rms_norm_eps,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
             };
-            let LayerNormKind::Standard(ref post_norm, post_norm_bf16) = layer.post_norm else {
-                continue;
-            };
-            self.encode_rms_batch(
-                &mut cmd,
-                &sc.h_b,
-                in_norm,
-                in_norm_bf16,
-                self.spec.rms_norm_eps,
-                self.spec.norm_weight_offset,
-                &sc.norm_b,
-                batch,
+            cmd.dispatch(
+                self.pipes.tile_stream_batch_f32.get(&self.ctx),
+                ((n_hc * h_dim + 255) / 256, batch as u32, 1),
+                (256, 1, 1),
+                &[&sc.h_b, &sc.hyper_b],
+                &ha,
             );
+        }
+
+        // 2. All Transformer Layers (100% composable: PLE + HyperConnection + GatedDeltaNet/Attention + Dense/MoE!)
+        let mut ple_idx = 0usize;
+        for (l, layer) in self.layers.iter().enumerate() {
+            if let Some(ref ple) = layer.ple {
+                let res_buf = if self.spec.hc_count > 1 { &sc.hyper_b } else { &sc.h_b };
+                self.encode_ple_layer_batch(&mut cmd, ple, &sc.ple_emb_b[ple_idx], res_buf, sc, batch);
+                ple_idx += 1;
+            }
+            match &layer.in_norm {
+                LayerNormKind::Standard(in_norm, in_norm_bf16) => {
+                    self.encode_rms_batch(
+                        &mut cmd,
+                        &sc.h_b,
+                        in_norm,
+                        *in_norm_bf16,
+                        self.spec.rms_norm_eps,
+                        self.spec.norm_weight_offset,
+                        &sc.norm_b,
+                        batch,
+                    );
+                }
+                LayerNormKind::Hyper(hc) => {
+                    self.encode_hc_pre_batch(&mut cmd, hc, sc, batch);
+                }
+            }
             match &layer.mixer {
                 LayerMixer::GatedDeltaNet {
                     in_proj_qkv,
@@ -5107,17 +5459,29 @@ impl UniversalEngine {
                         );
                     }
 
-                    self.encode_linear_batch(&mut cmd, out_proj, &sc.gdn_norm_b, &sc.h_b, batch, true);
-                    self.encode_rms_batch(
-                        &mut cmd,
-                        &sc.h_b,
-                        post_norm,
-                        post_norm_bf16,
-                        self.spec.rms_norm_eps,
-                        self.spec.norm_weight_offset,
-                        &sc.norm_b,
-                        batch,
-                    );
+                    if matches!(layer.in_norm, LayerNormKind::Hyper(_)) {
+                        self.encode_linear_batch(&mut cmd, out_proj, &sc.gdn_norm_b, &sc.sub_out_b, batch, false);
+                        self.encode_hc_inject_batch(&mut cmd, sc, batch);
+                    } else {
+                        self.encode_linear_batch(&mut cmd, out_proj, &sc.gdn_norm_b, &sc.h_b, batch, true);
+                    }
+                    match &layer.post_norm {
+                        LayerNormKind::Standard(post_norm, post_norm_bf16) => {
+                            self.encode_rms_batch(
+                                &mut cmd,
+                                &sc.h_b,
+                                post_norm,
+                                *post_norm_bf16,
+                                self.spec.rms_norm_eps,
+                                self.spec.norm_weight_offset,
+                                &sc.norm_b,
+                                batch,
+                            );
+                        }
+                        LayerNormKind::Hyper(hc) => {
+                            self.encode_hc_pre_batch(&mut cmd, hc, sc, batch);
+                        }
+                    }
                 }
                 LayerMixer::Attention {
                     q_proj,
@@ -5398,18 +5762,40 @@ impl UniversalEngine {
                         cmd.dispatch(self.pipes.mul_sigmoid_inplace.get(&self.ctx), ((n + 255) / 256, 1, 1), (256, 1, 1), &[&sc.attn_out_b, &sc.attn_gate_b], &ea);
                     }
 
-                    if let Some((ref pre_ffn, pre_bf16)) = layer.pre_ffn_norm {
+                    if matches!(layer.in_norm, LayerNormKind::Hyper(_)) {
+                        self.encode_linear_batch(&mut cmd, o_proj, &sc.attn_out_b, &sc.sub_out_b, batch, false);
+                        self.encode_hc_inject_batch(&mut cmd, sc, batch);
+                        match &layer.post_norm {
+                            LayerNormKind::Standard(post_norm, post_norm_bf16) => {
+                                self.encode_rms_batch(
+                                    &mut cmd,
+                                    &sc.h_b,
+                                    post_norm,
+                                    *post_norm_bf16,
+                                    self.spec.rms_norm_eps,
+                                    self.spec.norm_weight_offset,
+                                    &sc.norm_b,
+                                    batch,
+                                );
+                            }
+                            LayerNormKind::Hyper(hc) => {
+                                self.encode_hc_pre_batch(&mut cmd, hc, sc, batch);
+                            }
+                        }
+                    } else if let Some((ref pre_ffn, pre_bf16)) = layer.pre_ffn_norm {
                         self.encode_linear_batch(&mut cmd, o_proj, &sc.attn_out_b, &sc.norm_b, batch, false);
-                        self.encode_rms_batch(
-                            &mut cmd,
-                            &sc.norm_b,
-                            post_norm,
-                            post_norm_bf16,
-                            self.spec.post_norm_eps,
-                            self.spec.norm_weight_offset,
-                            &sc.sh_out_b,
-                            batch,
-                        );
+                        if let LayerNormKind::Standard(ref post_norm, post_norm_bf16) = layer.post_norm {
+                            self.encode_rms_batch(
+                                &mut cmd,
+                                &sc.norm_b,
+                                post_norm,
+                                post_norm_bf16,
+                                self.spec.post_norm_eps,
+                                self.spec.norm_weight_offset,
+                                &sc.sh_out_b,
+                                batch,
+                            );
+                        }
                         let n = h_dim * batch as u32;
                         let add_args = ElemArgs { n, _p0: 0, _p1: 0, _p2: 0 };
                         cmd.dispatch(self.pipes.add_inplace.get(&self.ctx), ((n + 255) / 256, 1, 1), (256, 1, 1), &[&sc.h_b, &sc.sh_out_b], &add_args);
@@ -5425,66 +5811,280 @@ impl UniversalEngine {
                         );
                     } else {
                         self.encode_linear_batch(&mut cmd, o_proj, &sc.attn_out_b, &sc.h_b, batch, true);
-                        self.encode_rms_batch(
-                            &mut cmd,
-                            &sc.h_b,
-                            post_norm,
-                            post_norm_bf16,
-                            self.spec.rms_norm_eps,
-                            self.spec.norm_weight_offset,
-                            &sc.norm_b,
-                            batch,
-                        );
+                        match &layer.post_norm {
+                            LayerNormKind::Standard(post_norm, post_norm_bf16) => {
+                                self.encode_rms_batch(
+                                    &mut cmd,
+                                    &sc.h_b,
+                                    post_norm,
+                                    *post_norm_bf16,
+                                    self.spec.rms_norm_eps,
+                                    self.spec.norm_weight_offset,
+                                    &sc.norm_b,
+                                    batch,
+                                );
+                            }
+                            LayerNormKind::Hyper(hc) => {
+                                self.encode_hc_pre_batch(&mut cmd, hc, sc, batch);
+                            }
+                        }
                     }
                 }
             }
 
-            if let LayerFfn::Dense { gate, up, down: Some(down_ref), rht_compressed, .. } = &layer.ffn {
-                let ffn_in = if *rht_compressed {
-                    let n_x = h_dim * batch as u32;
-                    let ea = ElemArgs { n: n_x, _p0: 0, _p1: 0, _p2: 0 };
-                    cmd.dispatch(self.pipes.rotate_rht64.get(&self.ctx), (n_x / 64, 1, 1), (32, 1, 1), &[&sc.norm_b, &sc.sh_out_b], &ea);
-                    &sc.sh_out_b
-                } else {
-                    &sc.norm_b
-                };
-                self.encode_linear_batch(&mut cmd, gate, ffn_in, &sc.gate_b, batch, false);
-                self.encode_linear_batch(&mut cmd, up, ffn_in, &sc.up_b, batch, false);
-                let n_ff = (gate.out_dim * batch) as u32;
-                let e_args = ElemArgs { n: n_ff, _p0: 0, _p1: 0, _p2: 0 };
-                let act_pipe = if self.spec.use_geglu { self.pipes.geglu_mul.get(&self.ctx) } else { self.pipes.silu_mul.get(&self.ctx) };
-                cmd.dispatch(act_pipe, ((n_ff + 255) / 256, 1, 1), (256, 1, 1), &[&sc.gate_b, &sc.up_b, &sc.mid_b], &e_args);
-                let down_in = if *rht_compressed {
-                    let ea = ElemArgs { n: n_ff, _p0: 0, _p1: 0, _p2: 0 };
-                    cmd.dispatch(self.pipes.rotate_rht64.get(&self.ctx), (n_ff / 64, 1, 1), (32, 1, 1), &[&sc.mid_b, &sc.up_b], &ea);
-                    &sc.up_b
-                } else {
-                    &sc.mid_b
-                };
-                if let Some((ref post_ffn, post_bf16)) = layer.post_ffn_norm {
-                    self.encode_linear_batch(&mut cmd, down_ref, down_in, &sc.norm_b, batch, false);
-                    self.encode_rms_batch(
-                        &mut cmd,
-                        &sc.norm_b,
-                        post_ffn,
-                        post_bf16,
-                        self.spec.post_norm_eps,
-                        self.spec.norm_weight_offset,
-                        &sc.sh_out_b,
-                        batch,
-                    );
-                    let n = h_dim * batch as u32;
-                    let add_args = ElemArgs { n, _p0: 0, _p1: 0, _p2: 0 };
-                    cmd.dispatch(self.pipes.add_inplace.get(&self.ctx), ((n + 255) / 256, 1, 1), (256, 1, 1), &[&sc.h_b, &sc.sh_out_b], &add_args);
-                } else {
-                    self.encode_linear_batch(&mut cmd, down_ref, down_in, &sc.h_b, batch, true);
+            match &layer.ffn {
+                LayerFfn::Dense { gate, up, down: Some(down_ref), rht_compressed, .. } => {
+                    let ffn_in = if *rht_compressed {
+                        let n_x = h_dim * batch as u32;
+                        let ea = ElemArgs { n: n_x, _p0: 0, _p1: 0, _p2: 0 };
+                        cmd.dispatch(self.pipes.rotate_rht64.get(&self.ctx), (n_x / 64, 1, 1), (32, 1, 1), &[&sc.norm_b, &sc.sh_out_b], &ea);
+                        &sc.sh_out_b
+                    } else {
+                        &sc.norm_b
+                    };
+                    self.encode_linear_batch(&mut cmd, gate, ffn_in, &sc.gate_b, batch, false);
+                    self.encode_linear_batch(&mut cmd, up, ffn_in, &sc.up_b, batch, false);
+                    let n_ff = (gate.out_dim * batch) as u32;
+                    let e_args = ElemArgs { n: n_ff, _p0: 0, _p1: 0, _p2: 0 };
+                    let act_pipe = if self.spec.use_geglu { self.pipes.geglu_mul.get(&self.ctx) } else { self.pipes.silu_mul.get(&self.ctx) };
+                    cmd.dispatch(act_pipe, ((n_ff + 255) / 256, 1, 1), (256, 1, 1), &[&sc.gate_b, &sc.up_b, &sc.mid_b], &e_args);
+                    let down_in = if *rht_compressed {
+                        let ea = ElemArgs { n: n_ff, _p0: 0, _p1: 0, _p2: 0 };
+                        cmd.dispatch(self.pipes.rotate_rht64.get(&self.ctx), (n_ff / 64, 1, 1), (32, 1, 1), &[&sc.mid_b, &sc.up_b], &ea);
+                        &sc.up_b
+                    } else {
+                        &sc.mid_b
+                    };
+                    if matches!(layer.post_norm, LayerNormKind::Hyper(_)) {
+                        self.encode_linear_batch(&mut cmd, down_ref, down_in, &sc.sub_out_b, batch, false);
+                        self.encode_hc_inject_batch(&mut cmd, sc, batch);
+                    } else if let Some((ref post_ffn, post_bf16)) = layer.post_ffn_norm {
+                        self.encode_linear_batch(&mut cmd, down_ref, down_in, &sc.norm_b, batch, false);
+                        self.encode_rms_batch(
+                            &mut cmd,
+                            &sc.norm_b,
+                            post_ffn,
+                            post_bf16,
+                            self.spec.post_norm_eps,
+                            self.spec.norm_weight_offset,
+                            &sc.sh_out_b,
+                            batch,
+                        );
+                        let n = h_dim * batch as u32;
+                        let add_args = ElemArgs { n, _p0: 0, _p1: 0, _p2: 0 };
+                        cmd.dispatch(self.pipes.add_inplace.get(&self.ctx), ((n + 255) / 256, 1, 1), (256, 1, 1), &[&sc.h_b, &sc.sh_out_b], &add_args);
+                    } else {
+                        self.encode_linear_batch(&mut cmd, down_ref, down_in, &sc.h_b, batch, true);
+                    }
                 }
+                LayerFfn::SlabMoe { router_gate, corr_bias, shared } => {
+                    let mut shared_flags = 0u32;
+                    if let Some((sg, su, sd, sgate)) = shared {
+                        shared_flags |= 1u32;
+                        self.encode_linear_batch(&mut cmd, sg, &sc.norm_b, &sc.sh_gate_b, batch, false);
+                        self.encode_linear_batch(&mut cmd, su, &sc.norm_b, &sc.sh_up_b, batch, false);
+                        let se_args = ElemArgs { n: (sg.out_dim * batch) as u32, _p0: 0, _p1: 0, _p2: 0 };
+                        cmd.dispatch(
+                            self.pipes.silu_mul.get(&self.ctx),
+                            ((se_args.n + 255) / 256, 1, 1),
+                            (256, 1, 1),
+                            &[&sc.sh_gate_b, &sc.sh_up_b, &sc.sh_mid_b],
+                            &se_args,
+                        );
+                        self.encode_linear_batch(&mut cmd, sd, &sc.sh_mid_b, &sc.sh_out_b, batch, false);
+                        if let Some(gate_lin) = sgate {
+                            shared_flags |= 2u32;
+                            self.encode_linear_batch(&mut cmd, gate_lin, &sc.norm_b, &sc.sh_gate_val_b, batch, false);
+                        }
+                    }
+
+                    // Batched Router + Zero-CPU-Sync GPU Expert Grouping
+                    self.encode_linear_batch(&mut cmd, router_gate, &sc.norm_b, &sc.router_logits_b, batch, false);
+                    let r_args = GenericRouterArgs {
+                        num_experts: self.spec.num_experts as u32,
+                        top_k: self.spec.top_k as u32,
+                        norm_topk: if self.spec.norm_topk_prob { 1 } else { 0 },
+                        use_sigmoid: if self.spec.use_sigmoid_router { 1 } else { 0 },
+                        routed_scale: self.spec.routed_scaling_factor,
+                        has_corr_bias: if corr_bias.is_some() { 1 } else { 0 },
+                        _p0: 0,
+                        _p1: 0,
+                    };
+                    cmd.dispatch(
+                        self.pipes.moe_topk_generic_batch.get(&self.ctx),
+                        (batch as u32, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            &sc.router_logits_b,
+                            corr_bias.as_ref().unwrap_or(&self.dummy),
+                            &sc.top_ids_b,
+                            &sc.top_w_b,
+                        ],
+                        &r_args,
+                    );
+                    let g_args = MoeGroupArgs {
+                        num_experts: self.spec.num_experts as u32,
+                        top_k: self.spec.top_k as u32,
+                        batch: batch as u32,
+                        _p0: 0,
+                    };
+                    cmd.dispatch(
+                        self.pipes.moe_group_tokens_by_expert.get(&self.ctx),
+                        (1, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            &sc.top_ids_b,
+                            &sc.expert_offsets_b,
+                            &sc.active_experts_b,
+                            &sc.active_count_b,
+                            &sc.grouped_pairs_b,
+                        ],
+                        &g_args,
+                    );
+
+                    // Expert-Grouped 4-Token Gate+Up & 8-Token Down SwitchGLU
+                    let arena = self.arena.as_ref().expect("resident arena missing");
+                    let m = &arena.manifest;
+                    let use_rht = m.rht_block_size == 64;
+                    let x_in = if use_rht {
+                        let n_x = h_dim * batch as u32;
+                        let ea = ElemArgs { n: n_x, _p0: 0, _p1: 0, _p2: 0 };
+                        cmd.dispatch(
+                            self.pipes.rotate_rht64.get(&self.ctx),
+                            (n_x / 64, 1, 1),
+                            (32, 1, 1),
+                            &[&sc.norm_b, &sc.x_rot_b],
+                            &ea,
+                        );
+                        &sc.x_rot_b
+                    } else {
+                        &sc.norm_b
+                    };
+                    let max_active = self.spec.num_experts.min(batch * self.spec.top_k) as u32;
+                    let sw_args = SwitchArgs {
+                        record_bytes: m.record_bytes as u32,
+                        gate_w_off: m.gate_w_off,
+                        gate_s_off: m.gate_s_off,
+                        gate_b_off: m.gate_b_off,
+                        up_w_off: m.up_w_off,
+                        up_s_off: m.up_s_off,
+                        up_b_off: m.up_b_off,
+                        down_w_off: m.down_w_off,
+                        down_s_off: m.down_s_off,
+                        down_b_off: m.down_b_off,
+                        hidden_size: h_dim,
+                        moe_inter: self.spec.moe_intermediate_size as u32,
+                        bits: m.bits,
+                        is_bf16: if m.is_bf16 { 1 } else { 0 },
+                        top_k: self.spec.top_k as u32,
+                        _pad: shared_flags,
+                    };
+                    let gu_pipe = match (m.bits, m.is_bf16) {
+                        (2, _) => self.pipes.switch_gate_up_grouped_q2.get(&self.ctx),
+                        (3, _) => self.pipes.switch_gate_up_grouped_q3.get(&self.ctx),
+                        (4, true) => self.pipes.switch_gate_up_grouped_q4_bf16.get(&self.ctx),
+                        _ => self.pipes.switch_gate_up_grouped_q4_f16.get(&self.ctx),
+                    };
+                    cmd.dispatch(
+                        gu_pipe,
+                        (((self.spec.moe_intermediate_size + 3) / 4) as u32, max_active, 1),
+                        (128, 1, 1),
+                        &[
+                            &arena.layer_bufs[l],
+                            x_in,
+                            &sc.expert_offsets_b,
+                            &sc.active_experts_b,
+                            &sc.active_count_b,
+                            &sc.grouped_pairs_b,
+                            &sc.moe_mid_b,
+                        ],
+                        &sw_args,
+                    );
+                    let mid_in = if use_rht {
+                        let tot = (batch * self.spec.top_k * self.spec.moe_intermediate_size) as u32;
+                        let ea = ElemArgs { n: tot, _p0: 0, _p1: 0, _p2: 0 };
+                        cmd.dispatch(
+                            self.pipes.rotate_rht64.get(&self.ctx),
+                            (tot / 64, 1, 1),
+                            (32, 1, 1),
+                            &[&sc.moe_mid_b, &sc.moe_mid_rot_b],
+                            &ea,
+                        );
+                        &sc.moe_mid_rot_b
+                    } else {
+                        &sc.moe_mid_b
+                    };
+                    let down_pipe = match (m.bits, m.is_bf16) {
+                        (2, _) => self.pipes.switch_down_grouped_q2.get(&self.ctx),
+                        (3, _) => self.pipes.switch_down_grouped_q3.get(&self.ctx),
+                        (4, true) => self.pipes.switch_down_grouped_q4_bf16.get(&self.ctx),
+                        _ => self.pipes.switch_down_grouped_q4_f16.get(&self.ctx),
+                    };
+                    cmd.dispatch(
+                        down_pipe,
+                        (((self.spec.hidden_size + 3) / 4) as u32, max_active, 1),
+                        (128, 1, 1),
+                        &[
+                            &arena.layer_bufs[l],
+                            mid_in,
+                            &sc.expert_offsets_b,
+                            &sc.active_experts_b,
+                            &sc.active_count_b,
+                            &sc.grouped_pairs_b,
+                            &sc.moe_down_tmp_b,
+                        ],
+                        &sw_args,
+                    );
+                    let is_hc_ffn = matches!(layer.post_norm, LayerNormKind::Hyper(_));
+                    let mut red_args = sw_args;
+                    let dst_buf = if is_hc_ffn {
+                        red_args._pad |= 4u32;
+                        &sc.sub_out_b
+                    } else {
+                        &sc.h_b
+                    };
+                    cmd.dispatch(
+                        self.pipes.moe_reduce_tokens_batch.get(&self.ctx),
+                        ((h_dim + 255) / 256, batch as u32, 1),
+                        (256, 1, 1),
+                        &[
+                            &sc.moe_down_tmp_b,
+                            &sc.top_w_b,
+                            &sc.sh_out_b,
+                            &sc.sh_gate_val_b,
+                            dst_buf,
+                        ],
+                        &red_args,
+                    );
+                    if is_hc_ffn {
+                        self.encode_hc_inject_batch(&mut cmd, sc, batch);
+                    }
+                }
+                LayerFfn::Dense { down: None, .. } => {}
             }
         }
 
-        // 3. Extract last token's hidden state -> `self.h` and run final RMSNorm -> `self.norm_out`!
-        let cp_args = CopyRowArgs { dim: h_dim, src_row: (batch - 1) as u32, _p0: 0, _p1: 0 };
-        cmd.dispatch(self.pipes.copy_row_f32.get(&self.ctx), ((h_dim + 255) / 256, 1, 1), (256, 1, 1), &[&sc.h_b, &self.h], &cp_args);
+        // 3. Extract last token's hidden/hyper state and run final norm/HC mixer -> `self.norm_out`!
+        if self.spec.hc_count > 1 {
+            let hc_dim = (self.spec.hc_count * self.spec.hidden_size) as u32;
+            let cp_args = CopyRowArgs { dim: hc_dim, src_row: (batch - 1) as u32, _p0: 0, _p1: 0 };
+            cmd.dispatch(
+                self.pipes.copy_row_f32.get(&self.ctx),
+                ((hc_dim + 255) / 256, 1, 1),
+                (256, 1, 1),
+                &[&sc.hyper_b, &self.hyper],
+                &cp_args,
+            );
+        } else {
+            let cp_args = CopyRowArgs { dim: h_dim, src_row: (batch - 1) as u32, _p0: 0, _p1: 0 };
+            cmd.dispatch(
+                self.pipes.copy_row_f32.get(&self.ctx),
+                ((h_dim + 255) / 256, 1, 1),
+                (256, 1, 1),
+                &[&sc.h_b, &self.h],
+                &cp_args,
+            );
+        }
         self.encode_final_norm(&mut cmd);
         cmd.commit_and_wait()?;
         self.record_kv_advance(pos_start + batch);

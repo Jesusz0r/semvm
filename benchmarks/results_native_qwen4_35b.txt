@@ -9,21 +9,21 @@ Techniques: Zero-RAM MMAP/NVMe PLE N-gram Lookup (~11.5 GB -> 0 MB GPU RAM) + Co
             + Typed BF16/F32 GatedDeltaNet + Zero-Disk GPU RHT-64 MoE + Single-CmdBuf MTLSharedEvent NVMe Streaming + Causal Centered-RHT-KV
 
 [fast: RHT-Q2 Zero-Disk GPU Repack (256/256 slots) + Zero-RAM PLE — 0 bytes extra on disk]
-  Cold Load        : 10.74 s (on-the-fly Metal SIMD repack from original .safetensors)
+  Cold Load        : 13.17 s (on-the-fly Metal SIMD repack from original .safetensors)
   KV-Cache         : rht4 auto (73.0 MB)
-  Metal Allocated  : 10.96 GB (2.94x smaller than 32.18 GB checkpoint)
+  Metal Allocated  : 11.09 GB (2.90x smaller than 32.18 GB checkpoint)
   Peak RSS         : 2.18 GB
-  Prefill          : 41 tok in 1.35 s (30.36 t/s)
-  Decode           : 64 tok in 2.30 s (27.83 t/s)
+  Prefill          : 41 tok in 0.81 s (50.84 t/s) | 1K ctx kv-bench: 54.7 t/s (NIAH PASS/PASS/PASS, unseen PPL 1.7182)
+  Decode           : 64 tok in 2.28 s (28.12 t/s)
   Held-out PPL     : 1.4205
 
 [quality: RHT-Q3 Zero-Disk GPU Repack (256/256 slots) + Zero-RAM PLE — 0 bytes extra on disk]
-  Cold Load        : 12.45 s (on-the-fly Metal SIMD repack from original .safetensors)
+  Cold Load        : 12.81 s (on-the-fly Metal SIMD repack from original .safetensors)
   KV-Cache         : rht4 auto (73.0 MB)
-  Metal Allocated  : 14.71 GB (2.19x smaller than 32.18 GB checkpoint)
+  Metal Allocated  : 14.84 GB (2.17x smaller than 32.18 GB checkpoint)
   Peak RSS         : 2.18 GB
-  Prefill          : 41 tok in 1.35 s (30.34 t/s)
-  Decode           : 64 tok in 2.36 s (27.16 t/s)
+  Prefill          : 41 tok in 0.83 s (49.11 t/s)
+  Decode           : 64 tok in 2.38 s (26.85 t/s)
   Held-out PPL     : 1.3051
 
 [exact: Direct Safetensors Q4 Zero-Copy NVMe Streaming (60/256 slots, --ram-budget 6.0) + Zero-RAM PLE — 0 bytes extra on disk]
@@ -38,13 +38,13 @@ Techniques: Zero-RAM MMAP/NVMe PLE N-gram Lookup (~11.5 GB -> 0 MB GPU RAM) + Co
   Held-out PPL     : 1.2703
 
 === 2. Dense 9B Hybrid: Ornith-1.5-9B-MLX-4bit (ornith-ai/Ornith-1.5-9B-MLX-4bit) ===
-  exact (Q4, rht4, B=32 Hybrid Prefill)     : load  1.79s | prefill  90.78 t/s | decode  20.87 t/s | metal  4.77 GB | KV  66.5 MB | PPL 1.2747
+  exact (Q4, rht4, B=64 Universal Prefill)  : load  1.93s | prefill 105.55 t/s | decode  20.29 t/s | metal  4.84 GB | KV  66.5 MB | PPL 1.2747
   exact (Q4, fp16, B=32 Hybrid Prefill)     : load  0.94s | prefill  92.81 t/s | decode  21.12 t/s | metal  4.82 GB | KV 114.2 MB | PPL 1.2793
   quality (RHT-Q3 Zero-Disk GPU, rht4)      : load  1.86s | prefill  72.75 t/s | decode  22.52 t/s | metal  4.21 GB | KV  66.5 MB | PPL 1.3620
   fast (RHT-Q2 Zero-Disk GPU, rht4)         : load  1.85s | prefill  71.32 t/s | decode  23.21 t/s | metal  3.65 GB | KV  66.5 MB | PPL 2.5770 (dense 2-bit limit)
-  kv-bench (ctx=2048, NIAH=1024, fp16)      : 114.2 MB KV | 4932.7 MB Metal | 104.1 t/s prefill | 19.29 t/s decode | PPL 1.7095 | NIAH PASS/PASS/PASS
+  kv-bench (ctx=2048, NIAH=1024, fp16)      : 114.2 MB KV | 5004.5 MB Metal | 117.1 t/s prefill | 17.79 t/s decode | PPL 1.7095 | NIAH PASS/PASS/PASS
   kv-bench (ctx=2048, NIAH=1024, q8)        :  82.5 MB KV | 4901.2 MB Metal |  89.8 t/s prefill | 18.64 t/s decode | PPL 1.7110 | NIAH PASS/PASS/PASS
-  kv-bench (ctx=2048, NIAH=1024, rht4)      :  66.5 MB KV | 4885.2 MB Metal |  73.7 t/s prefill | 18.36 t/s decode | PPL 1.6773 | NIAH PASS/PASS/PASS
+  kv-bench (ctx=2048, NIAH=1024, rht4)      :  66.5 MB KV | 4957.0 MB Metal |  79.0 t/s prefill | 16.65 t/s decode | PPL 1.6773 | NIAH PASS/PASS/PASS
 
 === 3. Dense 30B & Small Models ===
   Muse-Glimmer-1.5-30B-4bit (rht4, 4K ctx)  : load 28.23s | prefill  27.62 t/s | decode   5.21 t/s | metal 14.73 GB | KV  36.1 MB | PPL 1.3421

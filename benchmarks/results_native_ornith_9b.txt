@@ -4,15 +4,15 @@ Runtime : 2.0 MB Pure Rust + Apple Metal Standalone Binary (Zero Python, Zero ML
 Model   : ornith-ai/Ornith-1.5-9B-MLX-4bit (qwen3_5, dense hybrid: 24 GatedDeltaNet + 8 Gated Attention, 4.7 GiB on disk, 0 B extra cache)
 Tests   : cargo test --workspace --offline -> 43/43 PASS live on Apple M4 Metal GPU (0 warnings)
 
-=== 1. Profile Comparison (Hybrid GatedDeltaNet Batched Prefill B=32, 41-tok prompt -> 64-tok decode) ===
+=== 1. Profile Comparison (Universal Composable Batched Prefill B=64, 41-tok prompt -> 64-tok decode) ===
 
 [exact + rht4: Native Q4 + Causal Sink-Anchored Centered-RHT-KV (k_mu = k[0]) — Recommended Default]
-  Cold Load        : 1.79 s
+  Cold Load        : 1.93 s
   KV-Cache         : rht4 (66.5 MB total: ~50 MB fixed GDN recurrent state + ~16.5 MB compressed attention KV)
-  Metal Allocated  : 4.77 GB
+  Metal Allocated  : 4.84 GB
   Peak RSS         : 4.99 GB
-  Prefill          : 41 tok in 0.45 s (90.78 t/s)
-  Decode           : 64 tok in 3.07 s (20.87 t/s)
+  Prefill          : 41 tok in 0.39 s (105.55 t/s)
+  Decode           : 64 tok in 3.15 s (20.29 t/s)
   Held-out PPL     : 1.2747
 
 [exact + fp16: Native Q4 + FP16 KV-Cache]
@@ -45,6 +45,6 @@ Tests   : cargo test --workspace --offline -> 43/43 PASS live on Apple M4 Metal 
 === 2. Long-Context Hybrid KV-Cache & NIAH Benchmark (ctx_size=2048, NIAH=1024 tok, Unseen Rust Code PPL ctx=1024 -> 128 tok) ===
 Mode     |   KV RAM |     Metal |    Prefill | Decode@ctx |      PPL | NIAH (10%/50%/90%)
 --------------------------------------------------------------------------------------------
-fp16     | 114.2 MB | 4932.7 MB |  104.1 t/s |  19.29 t/s |   1.7095 | PASS/PASS/PASS
+fp16     | 114.2 MB | 5004.5 MB |  117.1 t/s |  17.79 t/s |   1.7095 | PASS/PASS/PASS
 q8       |  82.5 MB | 4901.2 MB |   89.8 t/s |  18.64 t/s |   1.7110 | PASS/PASS/PASS
-rht4     |  66.5 MB | 4885.2 MB |   73.7 t/s |  18.36 t/s |   1.6773 | PASS/PASS/PASS
+rht4     |  66.5 MB | 4957.0 MB |   79.0 t/s |  16.65 t/s |   1.6773 | PASS/PASS/PASS

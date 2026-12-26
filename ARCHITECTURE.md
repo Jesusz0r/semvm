@@ -3,7 +3,7 @@
 `semvm-native` is a **single `2.0 MB` model-agnostic native binary** written in pure Rust + Objective-C++/MSL (zero Python, zero MLX, zero external crates) designed to break three physical ceilings of local AI on unified-memory Apple Silicon:
 
 1. **Beyond-RAM Execution** (relative to host RAM: e.g., `32.18 GB` `Qwen4-35B-A3B-4bit` on a 24 GB Mac, scaling to 200B–670B+ on 128 GB+ Macs).
-2. **Memory-Bandwidth & Prefill Efficiency** (`simdgroup_half8x8` MMA prefill, Hybrid `GatedDeltaNet` `B=32` prefill, algebraic Q4/GGUF decode, Zero-Disk GPU `RHT-Q3` dense & MoE MLPs, causal sink-anchored `Centered-RHT-KV`, `SpectralLMHead`, and `Adaptive-RMS` sparse SwiGLU).
+2. **Memory-Bandwidth & Prefill Efficiency** (100% composable `B=64` batched prefill across `Attention`, `GatedDeltaNet`, `HyperConnection`, `PLE`, `Dense`, and Zero-CPU-Sync GPU Expert-Grouped `SwitchGLU` MoE; `simdgroup_half8x8` MMA prefill; algebraic Q4/GGUF decode; Zero-Disk GPU `RHT-Q3` dense & MoE MLPs; causal sink-anchored `Centered-RHT-KV`; `SpectralLMHead`; and `Adaptive-RMS` sparse SwiGLU).
 3. **O(1) Persistent Memory & Verified Semantic Execution** (versioned Sherman-Morrison RLS + in-process Rust `TypedPipeVM`, live SQLite `SqlVM`, and OpenAI `ToolCallVM` with algebraic effects, capability policies, byte-level DFA refinements, and `DefCache`).
 
 ---
@@ -52,10 +52,10 @@ Instead of per-model code paths, `ModelSpec::detect()` (for Safetensors) and `Gg
 - **Norms & Residuals (`LayerNormKind`):** Standard `RMSNorm`, Gemma `+1` offset `CenteredRMSNorm`, sandwich `post_attention_layernorm` / `post_feedforward_layernorm`, and multi-stream `HyperConnection` (`hc_count > 1` with `hc_mix_streams` / `hc_inject_streams`, used by Qwen4).
 - **Sequence Mixers (`LayerMixer`):**
   - `Attention`: GQA/MHA with optional `q_norm`/`k_norm`, scaleless QK-norm, `partial_rotary_factor` (`rot_dim <= head_dim`), `NoPE` layers, `sliding_window` per layer, `attn_logit_softcapping`, and sigmoid attention output gates (`q_fused_gate` or `attn_gate_proj`).
-  - `GatedDeltaNet`: Causal `conv1d` + fused `gdn_conv1d_silu_norm_qk` + `RMSNormGated` + recurrent delta-rule update (with strictly typed `F32`/`BF16`/`F16` parameter loaders, optional sigmoid gate, `B=32` batched projection prefill, and `< 1 ms` `EngineStateSnapshot` save/restore for multi-turn prefix reuse).
+  - `GatedDeltaNet`: Causal `conv1d` + fused `gdn_conv1d_silu_norm_qk` + `RMSNormGated` + recurrent delta-rule update (with strictly typed `F32`/`BF16`/`F16` parameter loaders, optional sigmoid gate, `B=64` batched projection prefill, and `< 1 ms` `EngineStateSnapshot` save/restore for multi-turn prefix reuse).
 - **Feed-Forward & MoE (`LayerFfn`):**
   - Dense SwiGLU / GeGLU (native Q4/GGUF, Zero-Disk GPU `RHT-Q3`/`RHT-Q2` via `UniversalLinear::repack_rht_gpu`, or optional `Adaptive-RMS` dynamic neuron compaction + disk-cached `W_down_T`).
-  - Sparse MoE `SwitchGLU` (resident or NVMe-streamed via `MetalSlabArena`, branch-free `switch_down_weighted_add_tmpl`, fused `shared_expert` + `shared_expert_gate`).
+  - Sparse MoE `SwitchGLU` (resident or NVMe-streamed via `MetalSlabArena`, branch-free `switch_down_weighted_add_tmpl`, fused `shared_expert` + `shared_expert_gate`, and Zero-CPU-Sync GPU Expert-Grouped 4-token/8-token weight-reuse `SwitchGLU` batched prefill).
 - **Zero-RAM MMAP/NVMe `PLE` N-Gram Store:**
   - Models with hashed per-layer N-gram embedding tables (e.g., `Qwen4-35B-A3B-4bit`'s `~20.5B` PLE parameters = `~11.5 GB`) read only the active hashed rows per token directly from disk via `pread()`, keeping GPU RAM overhead at **`0 MB`**.
 - **Command-Buffer Lifecycle Safety (`metal.rs`, `metal_bridge.mm`):**
@@ -67,8 +67,8 @@ Instead of per-model code paths, `ModelSpec::detect()` (for Safetensors) and `Gg
 
 ### Zero-Disk Hardware-Relative Planner (`plan_direct_moe_profile`)
 Automatically queries macOS RAM and Metal `recommendedMaxWorkingSetSize` (`17.76 GB` on 24 GB M4, scaling identically to 64 GB / 128 GB / 512 GB Macs) and runs **directly from the original `.safetensors` with `0 bytes` duplicated on disk** (no `.semvm_cache/` required):
-- **`fast` (`RHT-Q2` Zero-Disk GPU):** Streams 1 layer at a time from `.safetensors` through the zero-barrier SIMD-warp Metal kernel `repack_expert_to_rht_affine` straight into **`10.96 GB` Metal** (`2.18 GB` RSS, `27.83 t/s`, `10.74 s` cold load, `PPL 1.4205`).
-- **`quality` (`RHT-Q3` Zero-Disk GPU):** Same on-the-fly GPU repack into **`14.71 GB` Metal** (`2.18 GB` RSS, `27.16 t/s`, `30.34 t/s` prefill, `PPL 1.3051`); also works on dense MLPs (`Ornith-1.5-9B`: `4.21 GB` Metal, `22.52 t/s`, `PPL 1.3620`).
+- **`fast` (`RHT-Q2` Zero-Disk GPU):** Streams 1 layer at a time from `.safetensors` through the zero-barrier SIMD-warp Metal kernel `repack_expert_to_rht_affine` straight into **`11.09 GB` Metal** (`2.18 GB` RSS, `28.12 t/s` decode, `50.84–54.7 t/s` prefill, `3/3` NIAH @ 1K, `PPL 1.4205`).
+- **`quality` (`RHT-Q3` Zero-Disk GPU):** Same on-the-fly GPU repack into **`14.84 GB` Metal** (`2.18 GB` RSS, `26.85 t/s` decode, `49.11 t/s` prefill, `PPL 1.3051`); also works on dense MLPs (`Ornith-1.5-9B`: `4.21 GB` Metal, `22.52 t/s`, `PPL 1.3620`).
 - **`exact` / `--ram-budget` (Direct Safetensors Q4 NVMe Streaming):** Streams exact Q4 expert slices straight from original `.safetensors` shards into **`5.54 GB` Metal** (`60/256` slots per layer, `1.59 s` cold load, `5.24 t/s`, `86.9%` hit rate, `PPL 1.2703`). Pre-packed `.slab` files remain supported via explicit `--slab-manifest`.
 
 ### Single-Command-Buffer `MTLSharedEvent` Direct NVMe Arena
