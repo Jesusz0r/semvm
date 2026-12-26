@@ -148,6 +148,41 @@ struct GdnArgs {
     _p2: u32,
 }
 
+/// Relay T2.2: persistent microblock args (must match `GdnPersistArgs` in
+/// kernels.metal field-for-field).
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct GdnPersistArgs {
+    num_k_heads: u32,
+    num_v_heads: u32,
+    head_k_dim: u32,
+    head_v_dim: u32,
+    dt_bf16: u32,
+    micro: u32,
+    t0: u32,
+    qkv_stride: u32,
+    ab_stride: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+/// Relay T2.2 gate: microblock size from `SEMVM_GDN_MICROBLOCK`
+/// (one of 4/8/16/32/64; anything else, including unset, means sequential).
+fn gdn_microblock_from_env() -> usize {
+    match std::env::var_os("SEMVM_GDN_MICROBLOCK") {
+        Some(v) => match v.to_str() {
+            Some("4") => 4,
+            Some("8") => 8,
+            Some("16") => 16,
+            Some("32") => 32,
+            Some("64") => 64,
+            _ => 0,
+        },
+        None => 0,
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct NormGatedArgs {
@@ -706,6 +741,9 @@ struct PrefillScratch {
     a_b: MetalBuf,
     b_b: MetalBuf,
     gdn_norm_b: MetalBuf,
+    // Relay T2.2 persistent-microblock slices: [batch, conv_dim] / [batch, val_dim]
+    qkv_act_b: MetalBuf,
+    gdn_out_b: MetalBuf,
     sh_out_b: MetalBuf,
     gate_b: MetalBuf,
     up_b: MetalBuf,
@@ -1750,6 +1788,7 @@ struct UniversalPipes {
     gdn_normalize_qk: LazyPipe,
     gdn_conv1d_silu_norm_qk: LazyPipe,
     gdn_gated_delta_step: LazyPipe,
+    gdn_gated_delta_persistent: LazyPipe,
     gdn_rms_norm_gated_silu: LazyPipe,
     split_interleaved_q_gate: LazyPipe,
     mul_sigmoid_inplace: LazyPipe,
@@ -1853,6 +1892,7 @@ impl UniversalPipes {
             gdn_normalize_qk: LazyPipe::new("gdn_normalize_qk"),
             gdn_conv1d_silu_norm_qk: LazyPipe::new("gdn_conv1d_silu_norm_qk"),
             gdn_gated_delta_step: LazyPipe::new("gdn_gated_delta_step"),
+            gdn_gated_delta_persistent: LazyPipe::new("gdn_gated_delta_persistent"),
             gdn_rms_norm_gated_silu: LazyPipe::new("gdn_rms_norm_gated_silu"),
             split_interleaved_q_gate: LazyPipe::new("split_interleaved_q_gate"),
             mul_sigmoid_inplace: LazyPipe::new("mul_sigmoid_inplace"),
@@ -2035,6 +2075,9 @@ pub struct UniversalEngine {
     full_logits: MetalBuf,
     argmax_out: MetalBuf,
     prefill_scratch: Option<PrefillScratch>,
+    /// Relay T2.2: GDN persistent microblock size for batched prefill
+    /// (0 = sequential per-step dispatches, the reference path).
+    gdn_microblock: usize,
 
     // Bidirectional MTLSharedEvents for Single-Command-Buffer GPU <-> CPU <-> NVMe streaming handshake!
     gpu_ready_ev: MetalEvent,
@@ -2253,6 +2296,7 @@ impl UniversalEngine {
             full_logits: ctx.alloc(spec.vocab_size * 4)?,
             argmax_out: ctx.alloc(16)?,
             prefill_scratch: None,
+            gdn_microblock: gdn_microblock_from_env(),
             gpu_ready_ev,
             cpu_ready_ev,
             event_seq: 0,
@@ -2845,6 +2889,7 @@ impl UniversalEngine {
             full_logits: ctx.alloc(spec.vocab_size * 4)?,
             argmax_out: ctx.alloc(16)?,
             prefill_scratch: None,
+            gdn_microblock: gdn_microblock_from_env(),
             gpu_ready_ev,
             cpu_ready_ev,
             event_seq: 0,
@@ -4917,6 +4962,11 @@ impl UniversalEngine {
             a_b: if max_nv > 0 { self.ctx.alloc_uninit(b * max_nv * 4)? } else { self.ctx.alloc(16)? },
             b_b: if max_nv > 0 { self.ctx.alloc_uninit(b * max_nv * 4)? } else { self.ctx.alloc(16)? },
             gdn_norm_b: if max_val_dim > 0 { self.ctx.alloc_uninit(b * max_val_dim * 4)? } else { self.ctx.alloc(16)? },
+            // Relay T2.2: persistent slices only allocated when the path is
+            // enabled (env at load / setter before first prefill); the loop
+            // also capacity-checks before use and falls back to sequential.
+            qkv_act_b: if max_conv_dim > 0 && self.gdn_microblock > 0 { self.ctx.alloc_uninit(b * max_conv_dim * 4)? } else { self.ctx.alloc(16)? },
+            gdn_out_b: if max_val_dim > 0 && self.gdn_microblock > 0 { self.ctx.alloc_uninit(b * max_val_dim * 4)? } else { self.ctx.alloc(16)? },
             sh_out_b: if has_sandwich_or_rht_or_moe { self.ctx.alloc_uninit(b * h_dim * 4)? } else { self.ctx.alloc(16)? },
             gate_b: if has_dense { self.ctx.alloc_uninit((b * d_ff * 4).max(16))? } else { self.ctx.alloc(16)? },
             up_b: if has_dense { self.ctx.alloc_uninit((b * d_ff * 4).max(16))? } else { self.ctx.alloc(16)? },
@@ -5427,6 +5477,99 @@ impl UniversalEngine {
                             | (if self.spec.gdn_gate_sigmoid { 2 } else { 0 }),
                     };
 
+                    // Relay T2.2: optional persistent-microblock control. When
+                    // enabled (dk==128 coverage, batch>=4), restructure per
+                    // microblock: conv for all steps in the block (sequential
+                    // conv_state updates, per-token output slices), ONE
+                    // persistent delta dispatch (state stays in registers),
+                    // then norm-gated per step. Math is identical per step;
+                    // the sequential path below remains the reference/fallback.
+                    let micro = if self.gdn_microblock > 0
+                        && dk == 128
+                        && batch >= 4
+                        && sc.qkv_act_b.len() >= batch * conv_dim * 4
+                        && sc.gdn_out_b.len() >= batch * val_dim * 4
+                    {
+                        self.gdn_microblock
+                    } else {
+                        0
+                    };
+                    if micro > 0 {
+                        for block_start in (0..batch).step_by(micro) {
+                            let m = micro.min(batch - block_start);
+                            // Phase 1: causal conv (+norm) per step -> qkv_act_b[t]
+                            for t in block_start..block_start + m {
+                                let qkv_off = (t * conv_dim * 4) as u64;
+                                let act_off = (t * conv_dim * 4) as u64;
+                                if use_fused_cn {
+                                    cmd.dispatch_with_offsets(
+                                        self.pipes.gdn_conv1d_silu_norm_qk.get(&self.ctx),
+                                        ((2 * n_k + n_v) as u32, 1, 1),
+                                        (128, 1, 1),
+                                        &[(&sc.qkv_b, qkv_off), (conv_state, 0), (conv1d_w, 0), (&sc.qkv_act_b, act_off)],
+                                        &cn_args,
+                                    );
+                                } else {
+                                    cmd.dispatch_with_offsets(
+                                        self.pipes.gdn_conv1d_silu.get(&self.ctx),
+                                        (((conv_dim + 255) / 256) as u32, 1, 1),
+                                        (256, 1, 1),
+                                        &[(&sc.qkv_b, qkv_off), (conv_state, 0), (conv1d_w, 0), (&sc.qkv_act_b, act_off)],
+                                        &c_args,
+                                    );
+                                    cmd.dispatch_with_offsets(
+                                        self.pipes.gdn_normalize_qk.get(&self.ctx),
+                                        ((n_k * 2) as u32, 1, 1),
+                                        (dk.min(128) as u32, 1, 1),
+                                        &[(&sc.qkv_act_b, act_off)],
+                                        &nqk_args,
+                                    );
+                                }
+                            }
+                            // Phase 2: one persistent delta dispatch per microblock.
+                            let pa = GdnPersistArgs {
+                                num_k_heads: n_k as u32,
+                                num_v_heads: n_v as u32,
+                                head_k_dim: dk as u32,
+                                head_v_dim: dv as u32,
+                                dt_bf16: if *dt_bias_bf16 { 1 } else { 0 },
+                                micro: m as u32,
+                                t0: block_start as u32,
+                                qkv_stride: conv_dim as u32,
+                                ab_stride: in_proj_a.out_dim as u32,
+                                _p0: 0,
+                                _p1: 0,
+                                _p2: 0,
+                            };
+                            cmd.dispatch(
+                                self.pipes.gdn_gated_delta_persistent.get(&self.ctx),
+                                (((gdn_rows + 3) / 4) as u32, 1, 1),
+                                (128, 1, 1),
+                                &[
+                                    &sc.qkv_act_b,
+                                    &sc.a_b,
+                                    &sc.b_b,
+                                    a_log,
+                                    dt_bias,
+                                    rec_state,
+                                    &sc.gdn_out_b,
+                                ],
+                                &pa,
+                            );
+                            // Phase 3: norm-gated per step from output slices.
+                            for t in block_start..block_start + m {
+                                let z_off = (t * val_dim * 4) as u64;
+                                let out_off = (t * val_dim * 4) as u64;
+                                cmd.dispatch_with_offsets(
+                                    self.pipes.gdn_rms_norm_gated_silu.get(&self.ctx),
+                                    (n_v as u32, 1, 1),
+                                    (dv.min(128) as u32, 1, 1),
+                                    &[(&sc.gdn_out_b, out_off), (&sc.z_b, z_off), (norm_w, 0), (&sc.gdn_norm_b, z_off)],
+                                    &ng_args,
+                                );
+                            }
+                        }
+                    } else {
                     for t in 0..batch {
                         let qkv_off = (t * conv_dim * 4) as u64;
                         let z_off = (t * val_dim * 4) as u64;
@@ -5477,6 +5620,7 @@ impl UniversalEngine {
                             &[(&self.gdn_out, 0), (&sc.z_b, z_off), (norm_w, 0), (&sc.gdn_norm_b, z_off)],
                             &ng_args,
                         );
+                    }
                     }
 
                     if matches!(layer.in_norm, LayerNormKind::Hyper(_)) {
@@ -6806,6 +6950,77 @@ mod relay_t13_tests {
         assert_eq!(st_logits_forced(&st_a), 0);
         fn st_logits_forced(st: &ConstrainedStats) -> usize {
             st.search_stats.forced_accepted_steps
+        }
+    }
+}
+
+#[cfg(test)]
+mod relay_t22_tests {
+    use super::*;
+    use crate::tokenizer::BpeTokenizer;
+
+    /// Relay T2.2: persistent-microblock GDN prefill must be numerically
+    /// equivalent to the sequential per-step reference (same math, state
+    /// kept in registers instead of DRAM round-trips), for full blocks and
+    /// incomplete tails. Skips when the Ornith fixture or Metal is absent.
+    #[test]
+    fn relay_t22_persistent_microblock_matches_sequential_on_ornith() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/ornith-1.5-9b-4bit");
+        if !dir.exists() || MetalCtx::new().is_err() {
+            return;
+        }
+        let tok = BpeTokenizer::from_path(&dir).unwrap();
+        let mut eng = UniversalEngine::load(
+            &dir,
+            UniversalOptions {
+                max_seq: 512,
+                sparse_alpha: 0.0,
+                use_spectral_head: false,
+                slab_manifest: None,
+                kv_mode: KvCacheMode::Fp16,
+                profile: "auto".into(),
+                ram_budget_gb: None,
+                io_threads: 2,
+            },
+        )
+        .unwrap();
+        // 37-ish tokens: exercises full microblocks AND an incomplete tail.
+        let text = "The capital of France is Paris. The capital of Japan is Tokyo. \
+                    The capital of Brazil is Brasilia. List them again:";
+        let ids = tok.encode(text);
+        assert!(ids.len() >= 17, "fixture prompt too short: {}", ids.len());
+
+        // Force scratch allocation while microblock is enabled so the
+        // persistent slices exist for every run below (sequential runs
+        // simply don't use them).
+        eng.gdn_microblock = 8;
+        eng.ensure_prefill_scratch().unwrap();
+
+        let run = |eng: &mut UniversalEngine, micro: usize| -> (Vec<f32>, Vec<u32>) {
+            eng.gdn_microblock = micro;
+            eng.reset_state();
+            eng.prefill(&ids).unwrap();
+            let logits = eng.current_full_logits().unwrap().to_vec();
+            let mut greedy = Vec::new();
+            let mut cur = eng.current_greedy().unwrap();
+            for _ in 0..8 {
+                greedy.push(cur);
+                cur = eng.step_greedy(cur).unwrap();
+            }
+            (logits, greedy)
+        };
+
+        let (logits_ref, greedy_ref) = run(&mut eng, 0);
+        for micro in [4usize, 8, 16, 64] {
+            let (logits, greedy) = run(&mut eng, micro);
+            let max_diff = logits
+                .iter()
+                .zip(&logits_ref)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("[relay-t2.2] micro={micro} tokens={} max_logit_diff={max_diff:e}", ids.len());
+            assert!(max_diff < 1e-4, "micro={micro}: logits diverged by {max_diff:e}");
+            assert_eq!(greedy, greedy_ref, "micro={micro}: greedy continuation diverged");
         }
     }
 }
