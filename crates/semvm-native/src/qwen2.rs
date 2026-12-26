@@ -144,6 +144,99 @@ struct ArgmaxArgs {
     _p1: u32,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct QmmSimdArgs {
+    out_dim: u32,
+    in_dim: u32,
+    batch: u32,
+    bits: u32,
+    group_size: u32,
+    is_bf16: u32,
+    flags: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct EmbedBatchArgs {
+    batch: u32,
+    hidden_size: u32,
+    bits: u32,
+    group_size: u32,
+    is_bf16: u32,
+    embed_scale: f32,
+    _p0: u32,
+    _p1: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct RmsUniversalArgs {
+    dim: u32,
+    eps: f32,
+    is_bf16: u32,
+    weight_offset: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct UniversalRopeKvArgs {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    rot_dim: u32,
+    pos: u32,
+    max_seq: u32,
+    rope_theta: f32,
+    rms_eps: f32,
+    has_qk_norm: u32,
+    is_bf16: u32,
+    norm_offset: f32,
+    traditional: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct FlashPrefillArgs {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    batch: u32,
+    pos_start: u32,
+    kv_cap: u32,
+    scale: f32,
+    sliding_window: u32,
+    softcap: f32,
+    bq_tile: u32,
+    _p0: u32,
+    _p1: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct CopyRowArgs {
+    dim: u32,
+    src_row: u32,
+    _p0: u32,
+    _p1: u32,
+}
+
+const QWEN2_PREFILL_CHUNK: usize = 256;
+
+struct Qwen2PrefillScratch {
+    tok_ids: MetalBuf,
+    h_b: MetalBuf,
+    norm_b: MetalBuf,
+    q_b: MetalBuf,
+    k_b: MetalBuf,
+    v_b: MetalBuf,
+    attn_out_b: MetalBuf,
+    gate_b: MetalBuf,
+    up_b: MetalBuf,
+    mid_b: MetalBuf,
+}
+
 #[derive(Debug, Clone)]
 pub struct Qwen2Config {
     pub hidden_size: usize,
@@ -272,6 +365,14 @@ struct Qwen2Pipelines {
     strided_bucket_top3: MetalPipeline,
     sparse_lm_head_q4: MetalPipeline,
     argmax_f32: MetalPipeline,
+    qmm_simd_q4: MetalPipeline,
+    qmm_simd_q4_bm64: MetalPipeline,
+    embed_batch_universal: MetalPipeline,
+    rms_norm_batch_universal: MetalPipeline,
+    universal_rope_kv_store_batch: MetalPipeline,
+    gqa_flash_attn_prefill: MetalPipeline,
+    flash_attn_simd_prefill: MetalPipeline,
+    copy_row_f32: MetalPipeline,
 }
 
 #[derive(Debug, Clone)]
@@ -323,6 +424,7 @@ pub struct Qwen2Engine {
     cand_logits: MetalBuf,
     full_logits: MetalBuf,
     argmax_out: MetalBuf,
+    prefill_scratch: Option<Qwen2PrefillScratch>,
 
     pub kv_len: usize,
     pub load_ms: f64,
@@ -484,6 +586,14 @@ impl Qwen2Engine {
             strided_bucket_top3: ctx.pipeline("strided_bucket_top3")?,
             sparse_lm_head_q4: ctx.pipeline("sparse_lm_head_q4")?,
             argmax_f32: ctx.pipeline("argmax_f32")?,
+            qmm_simd_q4: ctx.pipeline("qmm_simd_q4")?,
+            qmm_simd_q4_bm64: ctx.pipeline("qmm_simd_q4_bm64")?,
+            embed_batch_universal: ctx.pipeline("embed_batch_universal")?,
+            rms_norm_batch_universal: ctx.pipeline("rms_norm_batch_universal")?,
+            universal_rope_kv_store_batch: ctx.pipeline("universal_rope_kv_store_batch")?,
+            gqa_flash_attn_prefill: ctx.pipeline("gqa_flash_attn_prefill")?,
+            flash_attn_simd_prefill: ctx.pipeline("flash_attn_simd_prefill")?,
+            copy_row_f32: ctx.pipeline("copy_row_f32")?,
         };
 
         let embed = Q4Linear::load(&store, &ctx, "model.embed_tokens")?;
@@ -617,6 +727,7 @@ impl Qwen2Engine {
             cand_logits: ctx.alloc(max_cands * 4)?,
             full_logits: ctx.alloc(cfg.vocab_size * 4)?,
             argmax_out: ctx.alloc(16)?,
+            prefill_scratch: None,
             ctx,
             cfg,
             opts,
@@ -860,22 +971,214 @@ impl Qwen2Engine {
         );
     }
 
-    /// Prefill prompt tokens cleanly in ONE command buffer per prompt (zero intermediate waits!),
-    /// returning the final normalized hidden state ready for logits or greedy step.
+    fn ensure_prefill_scratch(&mut self) -> Result<(), String> {
+        if self.prefill_scratch.is_some() {
+            return Ok(());
+        }
+        let b = QWEN2_PREFILL_CHUNK;
+        let h_dim = self.cfg.hidden_size;
+        let q_dim = self.cfg.num_attention_heads * self.cfg.head_dim;
+        let kv_dim = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let d_ff = self.cfg.intermediate_size;
+        self.prefill_scratch = Some(Qwen2PrefillScratch {
+            tok_ids: self.ctx.alloc(b * 4)?,
+            h_b: self.ctx.alloc_uninit(b * h_dim * 4)?,
+            norm_b: self.ctx.alloc_uninit(b * h_dim * 4)?,
+            q_b: self.ctx.alloc_uninit(b * q_dim * 4)?,
+            k_b: self.ctx.alloc_uninit(b * kv_dim * 4)?,
+            v_b: self.ctx.alloc_uninit(b * kv_dim * 4)?,
+            attn_out_b: self.ctx.alloc_uninit(b * q_dim * 4)?,
+            gate_b: self.ctx.alloc_uninit(b * d_ff * 4)?,
+            up_b: self.ctx.alloc_uninit(b * d_ff * 4)?,
+            mid_b: self.ctx.alloc_uninit(b * d_ff * 4)?,
+        });
+        Ok(())
+    }
+
+    fn encode_qmm_batch(
+        &self,
+        cmd: &mut MetalCmd,
+        lin: &Q4Linear,
+        x: &MetalBuf,
+        out: &MetalBuf,
+        batch: usize,
+        add_residual: bool,
+    ) {
+        let mut flags = if lin.bias.is_some() { 1u32 } else { 0u32 };
+        if add_residual {
+            flags |= 2u32;
+        }
+        let bias_buf = lin.bias.as_ref().unwrap_or(&self.dummy);
+        let args = QmmSimdArgs {
+            out_dim: lin.out_dim as u32,
+            in_dim: lin.in_dim as u32,
+            batch: batch as u32,
+            bits: 4,
+            group_size: 64,
+            is_bf16: if lin.is_bf16 { 1 } else { 0 },
+            flags,
+            _pad: 0,
+        };
+        if batch > 32 {
+            cmd.dispatch(
+                &self.pipes.qmm_simd_q4_bm64,
+                (((lin.out_dim + 63) / 64) as u32, ((batch + 63) / 64) as u32, 1),
+                (256, 1, 1),
+                &[&lin.w, &lin.s, &lin.b, x, bias_buf, out],
+                &args,
+            );
+        } else {
+            cmd.dispatch(
+                &self.pipes.qmm_simd_q4,
+                (((lin.out_dim + 31) / 32) as u32, ((batch + 31) / 32) as u32, 1),
+                (128, 1, 1),
+                &[&lin.w, &lin.s, &lin.b, x, bias_buf, out],
+                &args,
+            );
+        }
+    }
+
+    fn prefill_chunk_batched(&mut self, chunk: &[u32]) -> Result<(), String> {
+        let batch = chunk.len();
+        let pos_start = self.kv_len;
+        if pos_start + batch > self.opts.max_seq {
+            return Err("KV cache overflow".into());
+        }
+        self.ensure_prefill_scratch()?;
+        {
+            let sc = self.prefill_scratch.as_mut().unwrap();
+            sc.tok_ids.as_mut_slice::<u32>(batch).copy_from_slice(chunk);
+        }
+        let sc = self.prefill_scratch.as_ref().unwrap();
+        let is_bf16 = if self.cfg.is_bf16 { 1u32 } else { 0u32 };
+        let h_dim = self.cfg.hidden_size as u32;
+        let d_ff = self.cfg.intermediate_size as u32;
+
+        let mut cmd = self.ctx.begin_cmd()?;
+        let emb_args = EmbedBatchArgs {
+            batch: batch as u32,
+            hidden_size: h_dim,
+            bits: 4,
+            group_size: 64,
+            is_bf16,
+            embed_scale: 1.0,
+            _p0: 0,
+            _p1: 0,
+        };
+        cmd.dispatch(
+            &self.pipes.embed_batch_universal,
+            ((h_dim + 255) / 256, batch as u32, 1),
+            (256, 1, 1),
+            &[&self.embed.w, &self.embed.s, &self.embed.b, &sc.tok_ids, &sc.h_b],
+            &emb_args,
+        );
+
+        let rms_args = RmsUniversalArgs {
+            dim: h_dim,
+            eps: self.cfg.rms_norm_eps,
+            is_bf16,
+            weight_offset: 0.0,
+        };
+        let rope_args = UniversalRopeKvArgs {
+            n_heads: self.cfg.num_attention_heads as u32,
+            n_kv_heads: self.cfg.num_key_value_heads as u32,
+            head_dim: self.cfg.head_dim as u32,
+            rot_dim: self.cfg.head_dim as u32,
+            pos: pos_start as u32,
+            max_seq: self.opts.max_seq as u32,
+            rope_theta: self.cfg.rope_theta,
+            rms_eps: self.cfg.rms_norm_eps,
+            has_qk_norm: 0,
+            is_bf16,
+            norm_offset: 0.0,
+            traditional: 0,
+        };
+        let bq_tile = if self.cfg.head_dim <= 128 { 4u32 } else { 1u32 };
+        let fa_args = FlashPrefillArgs {
+            n_heads: self.cfg.num_attention_heads as u32,
+            n_kv_heads: self.cfg.num_key_value_heads as u32,
+            head_dim: self.cfg.head_dim as u32,
+            batch: batch as u32,
+            pos_start: pos_start as u32,
+            kv_cap: self.opts.max_seq as u32,
+            scale: 1.0 / (self.cfg.head_dim as f32).sqrt(),
+            sliding_window: 0,
+            softcap: 0.0,
+            bq_tile,
+            _p0: 0,
+            _p1: 0,
+        };
+
+        for layer in &self.layers {
+            cmd.dispatch(&self.pipes.rms_norm_batch_universal, (batch as u32, 1, 1), (256, 1, 1), &[&sc.h_b, &layer.in_norm, &sc.norm_b], &rms_args);
+            self.encode_qmm_batch(&mut cmd, &layer.q_proj, &sc.norm_b, &sc.q_b, batch, false);
+            self.encode_qmm_batch(&mut cmd, &layer.k_proj, &sc.norm_b, &sc.k_b, batch, false);
+            self.encode_qmm_batch(&mut cmd, &layer.v_proj, &sc.norm_b, &sc.v_b, batch, false);
+            cmd.dispatch(
+                &self.pipes.universal_rope_kv_store_batch,
+                ((self.cfg.num_attention_heads + self.cfg.num_key_value_heads) as u32, batch as u32, 1),
+                (self.cfg.head_dim as u32, 1, 1),
+                &[&sc.q_b, &sc.k_b, &sc.v_b, &self.dummy, &self.dummy, &layer.k_cache, &layer.v_cache],
+                &rope_args,
+            );
+            if self.cfg.head_dim <= 128 && batch >= 8 {
+                cmd.dispatch(
+                    &self.pipes.flash_attn_simd_prefill,
+                    (self.cfg.num_attention_heads as u32, ((batch as u32) + 15) / 16, 1),
+                    (128, 1, 1),
+                    &[&sc.q_b, &layer.k_cache, &layer.v_cache, &sc.attn_out_b],
+                    &fa_args,
+                );
+            } else {
+                cmd.dispatch(
+                    &self.pipes.gqa_flash_attn_prefill,
+                    (self.cfg.num_attention_heads as u32, ((batch as u32) + bq_tile - 1) / bq_tile, 1),
+                    (256, 1, 1),
+                    &[&sc.q_b, &layer.k_cache, &layer.v_cache, &sc.attn_out_b],
+                    &fa_args,
+                );
+            }
+            self.encode_qmm_batch(&mut cmd, &layer.o_proj, &sc.attn_out_b, &sc.h_b, batch, true);
+            cmd.dispatch(&self.pipes.rms_norm_batch_universal, (batch as u32, 1, 1), (256, 1, 1), &[&sc.h_b, &layer.post_norm, &sc.norm_b], &rms_args);
+            self.encode_qmm_batch(&mut cmd, &layer.gate_proj, &sc.norm_b, &sc.gate_b, batch, false);
+            self.encode_qmm_batch(&mut cmd, &layer.up_proj, &sc.norm_b, &sc.up_b, batch, false);
+            let n_ff = d_ff * batch as u32;
+            let e_args = ElemArgs { n: n_ff, _p0: 0, _p1: 0, _p2: 0 };
+            cmd.dispatch(&self.pipes.silu_mul, ((n_ff + 255) / 256, 1, 1), (256, 1, 1), &[&sc.gate_b, &sc.up_b, &sc.mid_b], &e_args);
+            self.encode_qmm_batch(&mut cmd, &layer.down_proj, &sc.mid_b, &sc.h_b, batch, true);
+        }
+
+        let cp_args = CopyRowArgs { dim: h_dim, src_row: (batch - 1) as u32, _p0: 0, _p1: 0 };
+        cmd.dispatch(&self.pipes.copy_row_f32, ((h_dim + 255) / 256, 1, 1), (256, 1, 1), &[&sc.h_b, &self.h], &cp_args);
+        let single_rms = RmsArgs { dim: h_dim, eps: self.cfg.rms_norm_eps, is_bf16, _pad: 0 };
+        cmd.dispatch(&self.pipes.rms_norm, (1, 1, 1), (256, 1, 1), &[&self.h, &self.final_norm, &self.norm_out], &single_rms);
+        cmd.commit_and_wait()?;
+        self.kv_len += batch;
+        Ok(())
+    }
+
+    /// Batched `simdgroup_half8x8` + Online FlashAttention-Metal Prefill!
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), String> {
         if tokens.is_empty() {
             return Ok(());
         }
-        let mut cmd = self.ctx.begin_cmd()?;
-        for &tok in tokens {
-            let pos = self.kv_len;
-            if pos >= self.opts.max_seq {
-                return Err("KV cache overflow".into());
+        for chunk in tokens.chunks(QWEN2_PREFILL_CHUNK) {
+            if chunk.len() >= 4 {
+                self.prefill_chunk_batched(chunk)?;
+            } else {
+                let mut cmd = self.ctx.begin_cmd()?;
+                for &tok in chunk {
+                    let pos = self.kv_len;
+                    if pos >= self.opts.max_seq {
+                        return Err("KV cache overflow".into());
+                    }
+                    self.encode_backbone(&mut cmd, tok, pos);
+                    self.kv_len += 1;
+                }
+                cmd.commit_and_wait()?;
             }
-            self.encode_backbone(&mut cmd, tok, pos);
-            self.kv_len += 1;
         }
-        cmd.commit_and_wait()
+        Ok(())
     }
 
     /// Compute full-vocabulary exact logits from current `self.norm_out` (or after advancing 1 token).

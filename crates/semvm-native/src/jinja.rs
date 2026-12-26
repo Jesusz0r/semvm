@@ -1,0 +1,1418 @@
+//! Zero-Dependency Pure-Rust Jinja2 AST Compiler & Evaluator for HuggingFace / GGUF Chat Templates.
+//!
+//! Supports the full subset used by 2025/2026 frontier models (`Qwen2.5`, `Qwen3`, `Qwen3.5`,
+//! `Meta Muse-Glimmer / Llama-4`, `Gemma-3`, `Mistral`, `DeepSeek`):
+//!   - Whitespace control (`{{-`, `-}}`, `{%-`, `-%}`, `{#- ... -#}`)
+//!   - `if / elif / else / endif`, `for ... in ... / endfor` (incl. `for k, v in d.items()`, `loop.*`)
+//!   - `set var = expr`, mutable `namespace(...)` (`set ns.field = expr`)
+//!   - `macro name(args) ... endmacro`
+//!   - `generation / endgeneration` (HF training marker passthrough)
+//!   - Expressions: arithmetic, `~` concat, comparisons, `in`/`not in`, `and`/`or`/`not`,
+//!     ternary `a if cond else b`, `is [not] defined|none|string|mapping|boolean|iterable|number|sameas`,
+//!     indexing, negative indexing, slicing `a[1:]` / `a[:-1]`
+//!   - Filters: `default`, `tojson`, `trim`, `lower`, `upper`, `string`, `length`, `replace`,
+//!     `join`, `unique`, `sort`, `list`, `first`, `last`
+//!   - Methods: `.get()`, `.items()`, `.keys()`, `.values()`, `.strip()`, `.startswith()`,
+//!     `.endswith()`, `.split()`, `.replace()`, `.lower()`, `.upper()`
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use crate::json::Json;
+
+#[derive(Debug, Clone)]
+pub enum Val {
+    Undefined,
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    List(Vec<Val>),
+    Map(BTreeMap<String, Val>),
+    Namespace(Rc<RefCell<BTreeMap<String, Val>>>),
+}
+
+impl Val {
+    pub fn from_json(j: &Json) -> Self {
+        match j {
+            Json::Null => Val::None,
+            Json::Bool(b) => Val::Bool(*b),
+            Json::Num(n) => {
+                if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
+                    Val::Int(*n as i64)
+                } else {
+                    Val::Float(*n)
+                }
+            }
+            Json::Str(s) => Val::Str(s.clone()),
+            Json::Arr(a) => Val::List(a.iter().map(Val::from_json).collect()),
+            Json::Obj(m) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in m {
+                    out.insert(k.clone(), Val::from_json(v));
+                }
+                Val::Map(out)
+            }
+        }
+    }
+
+    pub fn is_truthy(&self) -> bool {
+        match self {
+            Val::Undefined | Val::None => false,
+            Val::Bool(b) => *b,
+            Val::Int(i) => *i != 0,
+            Val::Float(f) => *f != 0.0 && !f.is_nan(),
+            Val::Str(s) => !s.is_empty(),
+            Val::List(v) => !v.is_empty(),
+            Val::Map(m) => !m.is_empty(),
+            Val::Namespace(_) => true,
+        }
+    }
+
+    pub fn is_defined(&self) -> bool {
+        !matches!(self, Val::Undefined)
+    }
+
+    pub fn to_render_string(&self) -> String {
+        match self {
+            Val::Undefined | Val::None => String::new(),
+            Val::Bool(b) => if *b { "True" } else { "False" }.into(),
+            Val::Int(i) => i.to_string(),
+            Val::Float(f) => format!("{}", f),
+            Val::Str(s) => s.clone(),
+            Val::List(_) | Val::Map(_) | Val::Namespace(_) => self.to_json_string(),
+        }
+    }
+
+    pub fn to_json_string(&self) -> String {
+        match self {
+            Val::Undefined | Val::None => "null".into(),
+            Val::Bool(b) => if *b { "true" } else { "false" }.into(),
+            Val::Int(i) => i.to_string(),
+            Val::Float(f) => {
+                if f.is_finite() {
+                    format!("{}", f)
+                } else {
+                    "null".into()
+                }
+            }
+            Val::Str(s) => {
+                let mut out = String::with_capacity(s.len() + 2);
+                out.push('"');
+                for ch in s.chars() {
+                    match ch {
+                        '"' => out.push_str("\\\""),
+                        '\\' => out.push_str("\\\\"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\t' => out.push_str("\\t"),
+                        c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                        c => out.push(c),
+                    }
+                }
+                out.push('"');
+                out
+            }
+            Val::List(items) => {
+                let parts: Vec<String> = items.iter().map(|v| v.to_json_string()).collect();
+                format!("[{}]", parts.join(", "))
+            }
+            Val::Map(map) => {
+                let parts: Vec<String> = map
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", Val::Str(k.clone()).to_json_string(), v.to_json_string()))
+                    .collect();
+                format!("{{{}}}", parts.join(", "))
+            }
+            Val::Namespace(ns) => {
+                let b = ns.borrow();
+                let parts: Vec<String> = b
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", Val::Str(k.clone()).to_json_string(), v.to_json_string()))
+                    .collect();
+                format!("{{{}}}", parts.join(", "))
+            }
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Val::Int(i) => Some(*i as f64),
+            Val::Float(f) => Some(*f),
+            Val::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+            _ => None,
+        }
+    }
+
+    fn eq_val(&self, other: &Val) -> bool {
+        match (self, other) {
+            (Val::None, Val::None) | (Val::Undefined, Val::Undefined) => true,
+            (Val::Bool(a), Val::Bool(b)) => a == b,
+            (Val::Int(a), Val::Int(b)) => a == b,
+            (Val::Float(a), Val::Float(b)) => (a - b).abs() < 1e-12,
+            (Val::Int(a), Val::Float(b)) | (Val::Float(b), Val::Int(a)) => ((*a as f64) - b).abs() < 1e-12,
+            (Val::Str(a), Val::Str(b)) => a == b,
+            (Val::List(a), Val::List(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_val(y)),
+            _ => false,
+        }
+    }
+
+    fn get_attr(&self, key: &str) -> Val {
+        match self {
+            Val::Map(m) => m.get(key).cloned().unwrap_or(Val::Undefined),
+            Val::Namespace(ns) => ns.borrow().get(key).cloned().unwrap_or(Val::Undefined),
+            _ => Val::Undefined,
+        }
+    }
+
+    fn get_index(&self, idx: &Val) -> Val {
+        match (self, idx) {
+            (Val::List(v), Val::Int(i)) => {
+                let len = v.len() as i64;
+                let ii = if *i < 0 { len + *i } else { *i };
+                if ii >= 0 && (ii as usize) < v.len() {
+                    v[ii as usize].clone()
+                } else {
+                    Val::Undefined
+                }
+            }
+            (Val::Str(s), Val::Int(i)) => {
+                let chars: Vec<char> = s.chars().collect();
+                let len = chars.len() as i64;
+                let ii = if *i < 0 { len + *i } else { *i };
+                if ii >= 0 && (ii as usize) < chars.len() {
+                    Val::Str(chars[ii as usize].to_string())
+                } else {
+                    Val::Undefined
+                }
+            }
+            (Val::Map(m), Val::Str(k)) => m.get(k).cloned().unwrap_or(Val::Undefined),
+            (Val::Namespace(ns), Val::Str(k)) => ns.borrow().get(k).cloned().unwrap_or(Val::Undefined),
+            _ => Val::Undefined,
+        }
+    }
+
+    fn slice(&self, start: Option<i64>, end: Option<i64>) -> Val {
+        let resolve = |opt: Option<i64>, len: i64, default: i64| -> usize {
+            let mut i = opt.unwrap_or(default);
+            if i < 0 {
+                i += len;
+            }
+            i.clamp(0, len) as usize
+        };
+        match self {
+            Val::List(v) => {
+                let len = v.len() as i64;
+                let s = resolve(start, len, 0);
+                let e = resolve(end, len, len);
+                if s >= e { Val::List(Vec::new()) } else { Val::List(v[s..e].to_vec()) }
+            }
+            Val::Str(s_val) => {
+                let chars: Vec<char> = s_val.chars().collect();
+                let len = chars.len() as i64;
+                let s = resolve(start, len, 0);
+                let e = resolve(end, len, len);
+                if s >= e {
+                    Val::Str(String::new())
+                } else {
+                    Val::Str(chars[s..e].iter().collect())
+                }
+            }
+            _ => Val::Undefined,
+        }
+    }
+}
+
+// ============================================================================
+// Template Lexer (Splits raw text, `{{ ... }}`, `{% ... %}`, `{# ... #}`)
+// ============================================================================
+#[derive(Debug, Clone)]
+enum Chunk {
+    Text(String),
+    Expr(String),
+    Stmt(String),
+}
+
+fn tokenize_template(src: &str) -> Result<Vec<Chunk>, String> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut raw_tokens: Vec<(bool, bool, Chunk)> = Vec::new(); // (trim_left, trim_right, chunk)
+
+    let mut text_buf = String::new();
+    while i < n {
+        if i + 1 < n && bytes[i] == b'{' && matches!(bytes[i + 1], b'{' | b'%' | b'#') {
+            let open = bytes[i + 1];
+            let close_byte = match open {
+                b'{' => b'}',
+                b'%' => b'%',
+                _ => b'#',
+            };
+            if !text_buf.is_empty() {
+                raw_tokens.push((false, false, Chunk::Text(std::mem::take(&mut text_buf))));
+            }
+            i += 2;
+            let trim_left = i < n && bytes[i] == b'-';
+            if trim_left {
+                i += 1;
+            }
+            let start = i;
+            let mut in_str: Option<u8> = None;
+            let mut end_pos = None;
+            while i + 1 < n {
+                if let Some(q) = in_str {
+                    if bytes[i] == b'\\' && i + 1 < n {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        in_str = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if open != b'#' && (bytes[i] == b'\'' || bytes[i] == b'"') {
+                    in_str = Some(bytes[i]);
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == close_byte && bytes[i + 1] == b'}' {
+                    end_pos = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let Some(ep) = end_pos else {
+                return Err("unclosed Jinja2 tag".into());
+            };
+            let mut inner_end = ep;
+            let mut trim_right = false;
+            if inner_end > start && bytes[inner_end - 1] == b'-' {
+                trim_right = true;
+                inner_end -= 1;
+            }
+            let body = src[start..inner_end].trim().to_string();
+            i = ep + 2;
+            if open == b'#' {
+                raw_tokens.push((trim_left, trim_right, Chunk::Text(String::new())));
+            } else if open == b'{' {
+                raw_tokens.push((trim_left, trim_right, Chunk::Expr(body)));
+            } else {
+                raw_tokens.push((trim_left, trim_right, Chunk::Stmt(body)));
+            }
+        } else {
+            let ch = src[i..].chars().next().unwrap();
+            text_buf.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if !text_buf.is_empty() {
+        raw_tokens.push((false, false, Chunk::Text(text_buf)));
+    }
+
+    // Apply whitespace trimming (`-`) cleanly to adjacent Text chunks
+    let len = raw_tokens.len();
+    for idx in 0..len {
+        let (tl, tr, _) = (raw_tokens[idx].0, raw_tokens[idx].1, ());
+        if tl && idx > 0 {
+            if let Chunk::Text(ref mut s) = raw_tokens[idx - 1].2 {
+                let trimmed = s.trim_end().to_string();
+                *s = trimmed;
+            }
+        }
+        if tr && idx + 1 < len {
+            if let Chunk::Text(ref mut s) = raw_tokens[idx + 1].2 {
+                let trimmed = s.trim_start().to_string();
+                *s = trimmed;
+            }
+        }
+    }
+
+    Ok(raw_tokens
+        .into_iter()
+        .filter_map(|(_, _, c)| match c {
+            Chunk::Text(ref s) if s.is_empty() => None,
+            other => Some(other),
+        })
+        .collect())
+}
+
+// ============================================================================
+// Expression Lexer & Recursive-Descent Parser
+// ============================================================================
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Ident(String),
+    Str(String),
+    Int(i64),
+    Float(f64),
+    LParen,
+    RParen,
+    LBrack,
+    RBrack,
+    LBrace,
+    RBrace,
+    Dot,
+    Comma,
+    Colon,
+    Pipe,
+    Tilde,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Eq,
+    EqEq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eof,
+}
+
+fn lex_expr(s: &str) -> Result<Vec<Tok>, String> {
+    let b = s.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < n {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'\'' || c == b'"' {
+            let q = c;
+            i += 1;
+            let mut val = String::new();
+            while i < n && b[i] != q {
+                if b[i] == b'\\' && i + 1 < n {
+                    i += 1;
+                    match b[i] {
+                        b'n' => val.push('\n'),
+                        b'r' => val.push('\r'),
+                        b't' => val.push('\t'),
+                        b'\\' => val.push('\\'),
+                        b'\'' => val.push('\''),
+                        b'"' => val.push('"'),
+                        other => val.push(other as char),
+                    }
+                    i += 1;
+                } else {
+                    let ch = s[i..].chars().next().unwrap();
+                    val.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if i < n {
+                i += 1;
+            }
+            out.push(Tok::Str(val));
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let start = i;
+            let mut is_float = false;
+            while i < n && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i + 1 < n && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+                is_float = true;
+                i += 1;
+                while i < n && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            let num_s = &s[start..i];
+            if is_float {
+                out.push(Tok::Float(num_s.parse().map_err(|_| format!("bad float {}", num_s))?));
+            } else {
+                out.push(Tok::Int(num_s.parse().map_err(|_| format!("bad int {}", num_s))?));
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            out.push(Tok::Ident(s[start..i].to_string()));
+            continue;
+        }
+        let two = if i + 1 < n { &s[i..i + 2] } else { "" };
+        match two {
+            "==" => { out.push(Tok::EqEq); i += 2; continue; }
+            "!=" => { out.push(Tok::Neq); i += 2; continue; }
+            "<=" => { out.push(Tok::Le); i += 2; continue; }
+            ">=" => { out.push(Tok::Ge); i += 2; continue; }
+            _ => {}
+        }
+        match c {
+            b'(' => out.push(Tok::LParen),
+            b')' => out.push(Tok::RParen),
+            b'[' => out.push(Tok::LBrack),
+            b']' => out.push(Tok::RBrack),
+            b'{' => out.push(Tok::LBrace),
+            b'}' => out.push(Tok::RBrace),
+            b'.' => out.push(Tok::Dot),
+            b',' => out.push(Tok::Comma),
+            b':' => out.push(Tok::Colon),
+            b'|' => out.push(Tok::Pipe),
+            b'~' => out.push(Tok::Tilde),
+            b'+' => out.push(Tok::Plus),
+            b'-' => out.push(Tok::Minus),
+            b'*' => out.push(Tok::Star),
+            b'/' => out.push(Tok::Slash),
+            b'%' => out.push(Tok::Percent),
+            b'=' => out.push(Tok::Eq),
+            b'<' => out.push(Tok::Lt),
+            b'>' => out.push(Tok::Gt),
+            other => return Err(format!("unexpected char '{}' in Jinja expr '{}'", other as char, s)),
+        }
+        i += 1;
+    }
+    out.push(Tok::Eof);
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+enum Expr {
+    Lit(Val),
+    Var(String),
+    List(Vec<Expr>),
+    Dict(Vec<(Expr, Expr)>),
+    UnaryNeg(Box<Expr>),
+    UnaryNot(Box<Expr>),
+    Bin(BinOp, Box<Expr>, Box<Expr>),
+    IsTest { expr: Box<Expr>, negated: bool, test: String, arg: Option<Box<Expr>> },
+    Ternary { cond: Box<Expr>, then_e: Box<Expr>, else_e: Box<Expr> },
+    Attr(Box<Expr>, String),
+    Index(Box<Expr>, Box<Expr>),
+    Slice(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>),
+    Call { callee: Box<Expr>, args: Vec<Expr>, kwargs: Vec<(String, Expr)> },
+    Filter { expr: Box<Expr>, name: String, args: Vec<Expr>, kwargs: Vec<(String, Expr)> },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BinOp {
+    Or, And, Eq, Neq, Lt, Le, Gt, Ge, In, NotIn, Add, Sub, Concat, Mul, Div, Mod,
+}
+
+struct ExprParser {
+    toks: Vec<Tok>,
+    pos: usize,
+}
+
+impl ExprParser {
+    fn new(s: &str) -> Result<Self, String> {
+        Ok(Self { toks: lex_expr(s)?, pos: 0 })
+    }
+    fn peek(&self) -> &Tok {
+        self.toks.get(self.pos).unwrap_or(&Tok::Eof)
+    }
+    fn peek_next(&self) -> &Tok {
+        self.toks.get(self.pos + 1).unwrap_or(&Tok::Eof)
+    }
+    fn next(&mut self) -> Tok {
+        let t = self.peek().clone();
+        if self.pos < self.toks.len() { self.pos += 1; }
+        t
+    }
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if matches!(self.peek(), Tok::Ident(s) if s == kw) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, String> {
+        let e = self.parse_or()?;
+        if self.eat_kw("if") {
+            let cond = self.parse_or()?;
+            let else_e = if self.eat_kw("else") {
+                self.parse_expr()?
+            } else {
+                Expr::Lit(Val::Str(String::new()))
+            };
+            return Ok(Expr::Ternary {
+                cond: Box::new(cond),
+                then_e: Box::new(e),
+                else_e: Box::new(else_e),
+            });
+        }
+        Ok(e)
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_and()?;
+        while self.eat_kw("or") {
+            let right = self.parse_and()?;
+            left = Expr::Bin(BinOp::Or, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_not()?;
+        while self.eat_kw("and") {
+            let right = self.parse_not()?;
+            left = Expr::Bin(BinOp::And, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_not(&mut self) -> Result<Expr, String> {
+        if self.eat_kw("not") {
+            let inner = self.parse_not()?;
+            return Ok(Expr::UnaryNot(Box::new(inner)));
+        }
+        self.parse_cmp()
+    }
+
+    fn parse_cmp(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_concat()?;
+        loop {
+            if matches!(self.peek(), Tok::Ident(s) if s == "is") {
+                self.next();
+                let negated = self.eat_kw("not");
+                let test = match self.next() {
+                    Tok::Ident(name) => name,
+                    other => return Err(format!("expected test name after 'is', got {:?}", other)),
+                };
+                let arg = if test == "sameas" {
+                    Some(Box::new(self.parse_concat()?))
+                } else {
+                    None
+                };
+                left = Expr::IsTest { expr: Box::new(left), negated, test, arg };
+                continue;
+            }
+            let op = match self.peek() {
+                Tok::EqEq => { self.next(); Some(BinOp::Eq) }
+                Tok::Neq => { self.next(); Some(BinOp::Neq) }
+                Tok::Lt => { self.next(); Some(BinOp::Lt) }
+                Tok::Le => { self.next(); Some(BinOp::Le) }
+                Tok::Gt => { self.next(); Some(BinOp::Gt) }
+                Tok::Ge => { self.next(); Some(BinOp::Ge) }
+                Tok::Ident(s) if s == "in" => { self.next(); Some(BinOp::In) }
+                Tok::Ident(s) if s == "not" && matches!(self.peek_next(), Tok::Ident(s2) if s2 == "in") => {
+                    self.next();
+                    self.next();
+                    Some(BinOp::NotIn)
+                }
+                _ => None,
+            };
+            if let Some(op) = op {
+                let right = self.parse_concat()?;
+                left = Expr::Bin(op, Box::new(left), Box::new(right));
+            } else {
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn parse_concat(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_add()?;
+        while matches!(self.peek(), Tok::Tilde) {
+            self.next();
+            let right = self.parse_add()?;
+            left = Expr::Bin(BinOp::Concat, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_add(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_mul()?;
+        loop {
+            match self.peek() {
+                Tok::Plus => { self.next(); let r = self.parse_mul()?; left = Expr::Bin(BinOp::Add, Box::new(left), Box::new(r)); }
+                Tok::Minus => { self.next(); let r = self.parse_mul()?; left = Expr::Bin(BinOp::Sub, Box::new(left), Box::new(r)); }
+                _ => break,
+            }
+        }
+        Ok(left)
+    }
+
+    fn parse_mul(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_unary()?;
+        loop {
+            match self.peek() {
+                Tok::Star => { self.next(); let r = self.parse_unary()?; left = Expr::Bin(BinOp::Mul, Box::new(left), Box::new(r)); }
+                Tok::Slash => { self.next(); let r = self.parse_unary()?; left = Expr::Bin(BinOp::Div, Box::new(left), Box::new(r)); }
+                Tok::Percent => { self.next(); let r = self.parse_unary()?; left = Expr::Bin(BinOp::Mod, Box::new(left), Box::new(r)); }
+                _ => break,
+            }
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        if matches!(self.peek(), Tok::Minus) {
+            self.next();
+            return Ok(Expr::UnaryNeg(Box::new(self.parse_unary()?)));
+        }
+        self.parse_filter()
+    }
+
+    fn parse_filter(&mut self) -> Result<Expr, String> {
+        let mut e = self.parse_postfix()?;
+        while matches!(self.peek(), Tok::Pipe) {
+            self.next();
+            let name = match self.next() {
+                Tok::Ident(s) => s,
+                other => return Err(format!("expected filter name after '|', got {:?}", other)),
+            };
+            let (args, kwargs) = if matches!(self.peek(), Tok::LParen) {
+                self.parse_call_args()?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            e = Expr::Filter { expr: Box::new(e), name, args, kwargs };
+        }
+        Ok(e)
+    }
+
+    fn parse_call_args(&mut self) -> Result<(Vec<Expr>, Vec<(String, Expr)>), String> {
+        self.next(); // '('
+        let mut args = Vec::new();
+        let mut kwargs = Vec::new();
+        while !matches!(self.peek(), Tok::RParen | Tok::Eof) {
+            if let (Tok::Ident(k), Tok::Eq) = (self.peek().clone(), self.peek_next().clone()) {
+                self.next();
+                self.next();
+                let v = self.parse_expr()?;
+                kwargs.push((k, v));
+            } else {
+                args.push(self.parse_expr()?);
+            }
+            if matches!(self.peek(), Tok::Comma) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        if matches!(self.peek(), Tok::RParen) {
+            self.next();
+        }
+        Ok((args, kwargs))
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let mut e = self.parse_primary()?;
+        loop {
+            match self.peek() {
+                Tok::Dot => {
+                    self.next();
+                    let attr = match self.next() {
+                        Tok::Ident(s) => s,
+                        other => return Err(format!("expected attribute name, got {:?}", other)),
+                    };
+                    e = Expr::Attr(Box::new(e), attr);
+                }
+                Tok::LBrack => {
+                    self.next();
+                    if matches!(self.peek(), Tok::Colon) {
+                        self.next();
+                        let end = if matches!(self.peek(), Tok::RBrack) {
+                            None
+                        } else {
+                            Some(Box::new(self.parse_expr()?))
+                        };
+                        if matches!(self.peek(), Tok::RBrack) { self.next(); }
+                        e = Expr::Slice(Box::new(e), None, end);
+                    } else {
+                        let first = self.parse_expr()?;
+                        if matches!(self.peek(), Tok::Colon) {
+                            self.next();
+                            let end = if matches!(self.peek(), Tok::RBrack) {
+                                None
+                            } else {
+                                Some(Box::new(self.parse_expr()?))
+                            };
+                            if matches!(self.peek(), Tok::RBrack) { self.next(); }
+                            e = Expr::Slice(Box::new(e), Some(Box::new(first)), end);
+                        } else {
+                            if matches!(self.peek(), Tok::RBrack) { self.next(); }
+                            e = Expr::Index(Box::new(e), Box::new(first));
+                        }
+                    }
+                }
+                Tok::LParen => {
+                    let (args, kwargs) = self.parse_call_args()?;
+                    e = Expr::Call { callee: Box::new(e), args, kwargs };
+                }
+                _ => break,
+            }
+        }
+        Ok(e)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        match self.next() {
+            Tok::Str(s) => Ok(Expr::Lit(Val::Str(s))),
+            Tok::Int(i) => Ok(Expr::Lit(Val::Int(i))),
+            Tok::Float(f) => Ok(Expr::Lit(Val::Float(f))),
+            Tok::Ident(s) => match s.as_str() {
+                "true" | "True" => Ok(Expr::Lit(Val::Bool(true))),
+                "false" | "False" => Ok(Expr::Lit(Val::Bool(false))),
+                "none" | "None" => Ok(Expr::Lit(Val::None)),
+                _ => Ok(Expr::Var(s)),
+            },
+            Tok::LParen => {
+                let inner = self.parse_expr()?;
+                if matches!(self.peek(), Tok::RParen) { self.next(); }
+                Ok(inner)
+            }
+            Tok::LBrack => {
+                let mut items = Vec::new();
+                while !matches!(self.peek(), Tok::RBrack | Tok::Eof) {
+                    items.push(self.parse_expr()?);
+                    if matches!(self.peek(), Tok::Comma) { self.next(); } else { break; }
+                }
+                if matches!(self.peek(), Tok::RBrack) { self.next(); }
+                Ok(Expr::List(items))
+            }
+            Tok::LBrace => {
+                let mut pairs = Vec::new();
+                while !matches!(self.peek(), Tok::RBrace | Tok::Eof) {
+                    let k = self.parse_expr()?;
+                    if matches!(self.peek(), Tok::Colon) { self.next(); }
+                    let v = self.parse_expr()?;
+                    pairs.push((k, v));
+                    if matches!(self.peek(), Tok::Comma) { self.next(); } else { break; }
+                }
+                if matches!(self.peek(), Tok::RBrace) { self.next(); }
+                Ok(Expr::Dict(pairs))
+            }
+            other => Err(format!("unexpected token {:?} in Jinja expression", other)),
+        }
+    }
+}
+
+// ============================================================================
+// Template AST & Statement Parser
+// ============================================================================
+#[derive(Debug, Clone)]
+enum Node {
+    Text(String),
+    Print(Expr),
+    If {
+        branches: Vec<(Expr, Vec<Node>)>,
+        else_body: Vec<Node>,
+    },
+    For {
+        vars: Vec<String>,
+        iter: Expr,
+        body: Vec<Node>,
+    },
+    SetVar {
+        name: String,
+        expr: Expr,
+    },
+    SetAttr {
+        target: String,
+        attr: String,
+        expr: Expr,
+    },
+    Macro {
+        name: String,
+        params: Vec<String>,
+        body: Vec<Node>,
+    },
+}
+
+fn parse_nodes(chunks: &[Chunk], pos: &mut usize, stop_kws: &[&str]) -> Result<(Vec<Node>, Option<String>), String> {
+    let mut nodes = Vec::new();
+    while *pos < chunks.len() {
+        match &chunks[*pos] {
+            Chunk::Text(s) => {
+                nodes.push(Node::Text(s.clone()));
+                *pos += 1;
+            }
+            Chunk::Expr(e) => {
+                let parsed = ExprParser::new(e)?.parse_expr()?;
+                nodes.push(Node::Print(parsed));
+                *pos += 1;
+            }
+            Chunk::Stmt(stmt) => {
+                let kw = stmt.split_whitespace().next().unwrap_or("");
+                if stop_kws.contains(&kw) {
+                    return Ok((nodes, Some(stmt.clone())));
+                }
+                *pos += 1;
+                match kw {
+                    "if" => {
+                        let cond_s = stmt[2..].trim();
+                        let mut branches = Vec::new();
+                        let cond = ExprParser::new(cond_s)?.parse_expr()?;
+                        let (body, mut stopper) = parse_nodes(chunks, pos, &["elif", "else", "endif"])?;
+                        branches.push((cond, body));
+                        let mut else_body = Vec::new();
+                        while let Some(st) = stopper {
+                            *pos += 1;
+                            let skw = st.split_whitespace().next().unwrap_or("");
+                            if skw == "elif" {
+                                let c = ExprParser::new(st[4..].trim())?.parse_expr()?;
+                                let (b, next_s) = parse_nodes(chunks, pos, &["elif", "else", "endif"])?;
+                                branches.push((c, b));
+                                stopper = next_s;
+                            } else if skw == "else" {
+                                let (b, next_s) = parse_nodes(chunks, pos, &["endif"])?;
+                                else_body = b;
+                                stopper = next_s;
+                            } else {
+                                break;
+                            }
+                        }
+                        nodes.push(Node::If { branches, else_body });
+                    }
+                    "for" => {
+                        let rest = stmt[3..].trim();
+                        let in_idx = rest
+                            .find(" in ")
+                            .ok_or_else(|| format!("malformed for loop: '{}'", stmt))?;
+                        let vars: Vec<String> = rest[..in_idx]
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .collect();
+                        let iter = ExprParser::new(rest[in_idx + 4..].trim())?.parse_expr()?;
+                        let (body, stopper) = parse_nodes(chunks, pos, &["endfor"])?;
+                        if stopper.is_some() {
+                            *pos += 1;
+                        }
+                        nodes.push(Node::For { vars, iter, body });
+                    }
+                    "set" => {
+                        let rest = stmt[3..].trim();
+                        let eq_idx = rest
+                            .find('=')
+                            .ok_or_else(|| format!("malformed set: '{}'", stmt))?;
+                        let lhs = rest[..eq_idx].trim();
+                        let rhs = ExprParser::new(rest[eq_idx + 1..].trim())?.parse_expr()?;
+                        if let Some((obj, attr)) = lhs.split_once('.') {
+                            nodes.push(Node::SetAttr {
+                                target: obj.trim().to_string(),
+                                attr: attr.trim().to_string(),
+                                expr: rhs,
+                            });
+                        } else {
+                            nodes.push(Node::SetVar {
+                                name: lhs.to_string(),
+                                expr: rhs,
+                            });
+                        }
+                    }
+                    "macro" => {
+                        let rest = stmt[5..].trim();
+                        let lp = rest.find('(').ok_or_else(|| format!("bad macro '{}'", stmt))?;
+                        let rp = rest.rfind(')').ok_or_else(|| format!("bad macro '{}'", stmt))?;
+                        let name = rest[..lp].trim().to_string();
+                        let params: Vec<String> = rest[lp + 1..rp]
+                            .split(',')
+                            .map(|p| p.split('=').next().unwrap_or("").trim().to_string())
+                            .filter(|p| !p.is_empty())
+                            .collect();
+                        let (body, stopper) = parse_nodes(chunks, pos, &["endmacro"])?;
+                        if stopper.is_some() {
+                            *pos += 1;
+                        }
+                        nodes.push(Node::Macro { name, params, body });
+                    }
+                    "generation" => {
+                        // HuggingFace training marker: simply render inner body transparently!
+                        let (body, stopper) = parse_nodes(chunks, pos, &["endgeneration"])?;
+                        if stopper.is_some() {
+                            *pos += 1;
+                        }
+                        nodes.extend(body);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok((nodes, None))
+}
+
+// ============================================================================
+// Runtime Evaluator
+// ============================================================================
+#[derive(Clone)]
+struct MacroDef {
+    params: Vec<String>,
+    body: Vec<Node>,
+}
+
+struct Env {
+    scopes: Vec<BTreeMap<String, Val>>,
+    macros: BTreeMap<String, MacroDef>,
+}
+
+impl Env {
+    fn new(globals: BTreeMap<String, Val>) -> Self {
+        Self {
+            scopes: vec![globals],
+            macros: BTreeMap::new(),
+        }
+    }
+    fn get(&self, name: &str) -> Val {
+        for sc in self.scopes.iter().rev() {
+            if let Some(v) = sc.get(name) {
+                return v.clone();
+            }
+        }
+        Val::Undefined
+    }
+    fn set(&mut self, name: String, val: Val) {
+        if let Some(sc) = self.scopes.last_mut() {
+            sc.insert(name, val);
+        }
+    }
+    fn push_scope(&mut self) {
+        self.scopes.push(BTreeMap::new());
+    }
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+}
+
+fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Val, String> {
+    match expr {
+        Expr::Lit(v) => Ok(v.clone()),
+        Expr::Var(name) => Ok(env.get(name)),
+        Expr::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                out.push(eval_expr(it, env)?);
+            }
+            Ok(Val::List(out))
+        }
+        Expr::Dict(pairs) => {
+            let mut m = BTreeMap::new();
+            for (k, v) in pairs {
+                let ks = eval_expr(k, env)?.to_render_string();
+                let vv = eval_expr(v, env)?;
+                m.insert(ks, vv);
+            }
+            Ok(Val::Map(m))
+        }
+        Expr::UnaryNeg(e) => match eval_expr(e, env)? {
+            Val::Int(i) => Ok(Val::Int(-i)),
+            Val::Float(f) => Ok(Val::Float(-f)),
+            _ => Ok(Val::Int(0)),
+        },
+        Expr::UnaryNot(e) => Ok(Val::Bool(!eval_expr(e, env)?.is_truthy())),
+        Expr::Ternary { cond, then_e, else_e } => {
+            if eval_expr(cond, env)?.is_truthy() {
+                eval_expr(then_e, env)
+            } else {
+                eval_expr(else_e, env)
+            }
+        }
+        Expr::Bin(op, lhs, rhs) => {
+            if matches!(op, BinOp::And) {
+                let l = eval_expr(lhs, env)?;
+                return if !l.is_truthy() { Ok(l) } else { eval_expr(rhs, env) };
+            }
+            if matches!(op, BinOp::Or) {
+                let l = eval_expr(lhs, env)?;
+                return if l.is_truthy() { Ok(l) } else { eval_expr(rhs, env) };
+            }
+            let l = eval_expr(lhs, env)?;
+            let r = eval_expr(rhs, env)?;
+            match op {
+                BinOp::Eq => Ok(Val::Bool(l.eq_val(&r))),
+                BinOp::Neq => Ok(Val::Bool(!l.eq_val(&r))),
+                BinOp::Lt => Ok(Val::Bool(l.as_f64() < r.as_f64())),
+                BinOp::Le => Ok(Val::Bool(l.as_f64() <= r.as_f64())),
+                BinOp::Gt => Ok(Val::Bool(l.as_f64() > r.as_f64())),
+                BinOp::Ge => Ok(Val::Bool(l.as_f64() >= r.as_f64())),
+                BinOp::Concat => Ok(Val::Str(format!("{}{}", l.to_render_string(), r.to_render_string()))),
+                BinOp::Add => match (l, r) {
+                    (Val::Int(a), Val::Int(b)) => Ok(Val::Int(a + b)),
+                    (Val::Str(a), Val::Str(b)) => Ok(Val::Str(a + &b)),
+                    (Val::List(mut a), Val::List(b)) => { a.extend(b); Ok(Val::List(a)) }
+                    (a, b) => {
+                        if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
+                            Ok(Val::Float(fa + fb))
+                        } else {
+                            Ok(Val::Str(format!("{}{}", a.to_render_string(), b.to_render_string())))
+                        }
+                    }
+                },
+                BinOp::Sub => match (l, r) {
+                    (Val::Int(a), Val::Int(b)) => Ok(Val::Int(a - b)),
+                    (a, b) => Ok(Val::Float(a.as_f64().unwrap_or(0.0) - b.as_f64().unwrap_or(0.0))),
+                },
+                BinOp::Mul => match (l, r) {
+                    (Val::Int(a), Val::Int(b)) => Ok(Val::Int(a * b)),
+                    (Val::Str(s), Val::Int(n)) => Ok(Val::Str(s.repeat(n.max(0) as usize))),
+                    (a, b) => Ok(Val::Float(a.as_f64().unwrap_or(0.0) * b.as_f64().unwrap_or(0.0))),
+                },
+                BinOp::Div => Ok(Val::Float(l.as_f64().unwrap_or(0.0) / r.as_f64().unwrap_or(1.0))),
+                BinOp::Mod => match (l, r) {
+                    (Val::Int(a), Val::Int(b)) if b != 0 => Ok(Val::Int(a % b)),
+                    _ => Ok(Val::Int(0)),
+                },
+                BinOp::In | BinOp::NotIn => {
+                    let found = match (&l, &r) {
+                        (Val::Str(needle), Val::Str(hay)) => hay.contains(needle.as_str()),
+                        (v, Val::List(items)) => items.iter().any(|x| x.eq_val(v)),
+                        (Val::Str(k), Val::Map(m)) => m.contains_key(k),
+                        (Val::Str(k), Val::Namespace(ns)) => ns.borrow().contains_key(k),
+                        _ => false,
+                    };
+                    Ok(Val::Bool(if matches!(op, BinOp::In) { found } else { !found }))
+                }
+                BinOp::And | BinOp::Or => unreachable!(),
+            }
+        }
+        Expr::IsTest { expr, negated, test, arg } => {
+            let v = eval_expr(expr, env)?;
+            let res = match test.as_str() {
+                "defined" => v.is_defined(),
+                "undefined" => !v.is_defined(),
+                "none" => matches!(v, Val::None),
+                "string" => matches!(v, Val::Str(_)),
+                "mapping" => matches!(v, Val::Map(_) | Val::Namespace(_)),
+                "boolean" => matches!(v, Val::Bool(_)),
+                "number" => matches!(v, Val::Int(_) | Val::Float(_)),
+                "iterable" => matches!(v, Val::List(_) | Val::Map(_) | Val::Str(_)),
+                "sameas" => {
+                    let av = if let Some(a) = arg { eval_expr(a, env)? } else { Val::None };
+                    match (&v, &av) {
+                        (Val::Bool(a), Val::Bool(b)) => a == b,
+                        (Val::None, Val::None) => true,
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            Ok(Val::Bool(if *negated { !res } else { res }))
+        }
+        Expr::Attr(obj, attr) => {
+            let v = eval_expr(obj, env)?;
+            Ok(v.get_attr(attr))
+        }
+        Expr::Index(obj, idx) => {
+            let v = eval_expr(obj, env)?;
+            let iv = eval_expr(idx, env)?;
+            Ok(v.get_index(&iv))
+        }
+        Expr::Slice(obj, s, e) => {
+            let v = eval_expr(obj, env)?;
+            let si = match s {
+                Some(se) => match eval_expr(se, env)? { Val::Int(i) => Some(i), _ => None },
+                None => None,
+            };
+            let ei = match e {
+                Some(ee) => match eval_expr(ee, env)? { Val::Int(i) => Some(i), _ => None },
+                None => None,
+            };
+            Ok(v.slice(si, ei))
+        }
+        Expr::Filter { expr, name, args, kwargs } => {
+            let v = eval_expr(expr, env)?;
+            let mut ev_args = Vec::with_capacity(args.len());
+            for a in args { ev_args.push(eval_expr(a, env)?); }
+            let mut ev_kw = BTreeMap::new();
+            for (k, kv) in kwargs { ev_kw.insert(k.clone(), eval_expr(kv, env)?); }
+            Ok(apply_filter(v, name, &ev_args, &ev_kw))
+        }
+        Expr::Call { callee, args, kwargs } => {
+            // Check method call `obj.method(...)`
+            if let Expr::Attr(obj_e, method) = callee.as_ref() {
+                let obj = eval_expr(obj_e, env)?;
+                let mut ev_args = Vec::with_capacity(args.len());
+                for a in args { ev_args.push(eval_expr(a, env)?); }
+                return Ok(eval_method(obj, method, &ev_args));
+            }
+            if let Expr::Var(fname) = callee.as_ref() {
+                let mut ev_args = Vec::with_capacity(args.len());
+                for a in args { ev_args.push(eval_expr(a, env)?); }
+                let mut ev_kw = BTreeMap::new();
+                for (k, kv) in kwargs { ev_kw.insert(k.clone(), eval_expr(kv, env)?); }
+                if fname == "namespace" {
+                    return Ok(Val::Namespace(Rc::new(RefCell::new(ev_kw))));
+                }
+                if fname == "raise_exception" {
+                    let msg = ev_args.first().map(|v| v.to_render_string()).unwrap_or_default();
+                    return Err(format!("Jinja template exception: {}", msg));
+                }
+                if fname == "strftime_now" {
+                    return Ok(Val::Str("2026-12-26".into()));
+                }
+                if fname == "len" {
+                    let n = match ev_args.first() {
+                        Some(Val::List(v)) => v.len() as i64,
+                        Some(Val::Str(s)) => s.chars().count() as i64,
+                        Some(Val::Map(m)) => m.len() as i64,
+                        _ => 0,
+                    };
+                    return Ok(Val::Int(n));
+                }
+                if let Some(mdef) = env.macros.get(fname).cloned() {
+                    env.push_scope();
+                    for (idx, pname) in mdef.params.iter().enumerate() {
+                        let v = ev_args
+                            .get(idx)
+                            .cloned()
+                            .or_else(|| ev_kw.get(pname).cloned())
+                            .unwrap_or(Val::Undefined);
+                        env.set(pname.clone(), v);
+                    }
+                    let mut out = String::new();
+                    eval_nodes(&mdef.body, env, &mut out)?;
+                    env.pop_scope();
+                    return Ok(Val::Str(out));
+                }
+            }
+            Ok(Val::Undefined)
+        }
+    }
+}
+
+fn eval_method(obj: Val, method: &str, args: &[Val]) -> Val {
+    match (&obj, method) {
+        (Val::Map(m), "get") => {
+            let k = args.first().map(|v| v.to_render_string()).unwrap_or_default();
+            m.get(&k).cloned().unwrap_or_else(|| args.get(1).cloned().unwrap_or(Val::None))
+        }
+        (Val::Map(m), "items") => {
+            Val::List(m.iter().map(|(k, v)| Val::List(vec![Val::Str(k.clone()), v.clone()])).collect())
+        }
+        (Val::Map(m), "keys") => Val::List(m.keys().map(|k| Val::Str(k.clone())).collect()),
+        (Val::Map(m), "values") => Val::List(m.values().cloned().collect()),
+        (Val::Str(s), "strip") => Val::Str(s.trim().to_string()),
+        (Val::Str(s), "lower") => Val::Str(s.to_lowercase()),
+        (Val::Str(s), "upper") => Val::Str(s.to_uppercase()),
+        (Val::Str(s), "startswith") => {
+            let p = args.first().map(|v| v.to_render_string()).unwrap_or_default();
+            Val::Bool(s.starts_with(&p))
+        }
+        (Val::Str(s), "endswith") => {
+            let p = args.first().map(|v| v.to_render_string()).unwrap_or_default();
+            Val::Bool(s.ends_with(&p))
+        }
+        (Val::Str(s), "replace") => {
+            let a = args.first().map(|v| v.to_render_string()).unwrap_or_default();
+            let b = args.get(1).map(|v| v.to_render_string()).unwrap_or_default();
+            Val::Str(s.replace(&a, &b))
+        }
+        (Val::Str(s), "split") => {
+            if let Some(sep) = args.first().map(|v| v.to_render_string()) {
+                Val::List(s.split(&sep).map(|p| Val::Str(p.to_string())).collect())
+            } else {
+                Val::List(s.split_whitespace().map(|p| Val::Str(p.to_string())).collect())
+            }
+        }
+        _ => Val::Undefined,
+    }
+}
+
+fn apply_filter(v: Val, name: &str, args: &[Val], kwargs: &BTreeMap<String, Val>) -> Val {
+    match name {
+        "default" | "d" => {
+            let def = args.first().cloned().unwrap_or(Val::Str(String::new()));
+            let boolean = args.get(1).map(|x| x.is_truthy()).unwrap_or(false);
+            if !v.is_defined() || (boolean && !v.is_truthy()) { def } else { v }
+        }
+        "tojson" => Val::Str(v.to_json_string()),
+        "string" => Val::Str(v.to_render_string()),
+        "trim" => Val::Str(v.to_render_string().trim().to_string()),
+        "lower" => Val::Str(v.to_render_string().to_lowercase()),
+        "upper" => Val::Str(v.to_render_string().to_uppercase()),
+        "length" => {
+            let n = match &v {
+                Val::List(a) => a.len() as i64,
+                Val::Map(m) => m.len() as i64,
+                Val::Str(s) => s.chars().count() as i64,
+                _ => 0,
+            };
+            Val::Int(n)
+        }
+        "replace" => {
+            let a = args.first().map(|x| x.to_render_string()).unwrap_or_default();
+            let b = args.get(1).map(|x| x.to_render_string()).unwrap_or_default();
+            Val::Str(v.to_render_string().replace(&a, &b))
+        }
+        "join" => {
+            let sep = args.first().map(|x| x.to_render_string()).unwrap_or_default();
+            if let Val::List(items) = v {
+                let ss: Vec<String> = items.iter().map(|x| x.to_render_string()).collect();
+                Val::Str(ss.join(&sep))
+            } else {
+                Val::Str(v.to_render_string())
+            }
+        }
+        "unique" => {
+            let cs = kwargs.get("case_sensitive").map(|x| x.is_truthy()).unwrap_or(false);
+            if let Val::List(items) = v {
+                let mut out: Vec<Val> = Vec::new();
+                for it in items {
+                    let s = it.to_render_string();
+                    let dup = out.iter().any(|x| {
+                        if cs { x.to_render_string() == s } else { x.to_render_string().eq_ignore_ascii_case(&s) }
+                    });
+                    if !dup { out.push(it); }
+                }
+                Val::List(out)
+            } else {
+                v
+            }
+        }
+        "sort" => {
+            let cs = kwargs.get("case_sensitive").map(|x| x.is_truthy()).unwrap_or(false);
+            if let Val::List(mut items) = v {
+                items.sort_by(|a, b| {
+                    let sa = a.to_render_string();
+                    let sb = b.to_render_string();
+                    if cs { sa.cmp(&sb) } else { sa.to_lowercase().cmp(&sb.to_lowercase()) }
+                });
+                Val::List(items)
+            } else {
+                v
+            }
+        }
+        "first" => match v {
+            Val::List(a) => a.into_iter().next().unwrap_or(Val::Undefined),
+            _ => Val::Undefined,
+        },
+        "last" => match v {
+            Val::List(a) => a.into_iter().last().unwrap_or(Val::Undefined),
+            _ => Val::Undefined,
+        },
+        "list" => match v {
+            Val::List(a) => Val::List(a),
+            Val::Str(s) => Val::List(s.chars().map(|c| Val::Str(c.to_string())).collect()),
+            _ => Val::List(Vec::new()),
+        },
+        _ => v,
+    }
+}
+
+fn eval_nodes(nodes: &[Node], env: &mut Env, out: &mut String) -> Result<(), String> {
+    for node in nodes {
+        match node {
+            Node::Text(s) => out.push_str(s),
+            Node::Print(e) => {
+                let v = eval_expr(e, env)?;
+                out.push_str(&v.to_render_string());
+            }
+            Node::If { branches, else_body } => {
+                let mut matched = false;
+                for (cond, body) in branches {
+                    if eval_expr(cond, env)?.is_truthy() {
+                        eval_nodes(body, env, out)?;
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    eval_nodes(else_body, env, out)?;
+                }
+            }
+            Node::For { vars, iter, body } => {
+                let seq = eval_expr(iter, env)?;
+                let items: Vec<Val> = match seq {
+                    Val::List(a) => a,
+                    Val::Map(m) => m.keys().map(|k| Val::Str(k.clone())).collect(),
+                    _ => Vec::new(),
+                };
+                let len = items.len();
+                for (idx, item) in items.into_iter().enumerate() {
+                    env.push_scope();
+                    let mut lp = BTreeMap::new();
+                    lp.insert("index0".into(), Val::Int(idx as i64));
+                    lp.insert("index".into(), Val::Int((idx + 1) as i64));
+                    lp.insert("first".into(), Val::Bool(idx == 0));
+                    lp.insert("last".into(), Val::Bool(idx + 1 == len));
+                    lp.insert("length".into(), Val::Int(len as i64));
+                    env.set("loop".into(), Val::Map(lp));
+                    if vars.len() == 1 {
+                        env.set(vars[0].clone(), item);
+                    } else if let Val::List(tuple) = item {
+                        for (vi, vn) in vars.iter().enumerate() {
+                            env.set(vn.clone(), tuple.get(vi).cloned().unwrap_or(Val::Undefined));
+                        }
+                    }
+                    eval_nodes(body, env, out)?;
+                    env.pop_scope();
+                }
+            }
+            Node::SetVar { name, expr } => {
+                let v = eval_expr(expr, env)?;
+                env.set(name.clone(), v);
+            }
+            Node::SetAttr { target, attr, expr } => {
+                let v = eval_expr(expr, env)?;
+                if let Val::Namespace(ns) = env.get(target) {
+                    ns.borrow_mut().insert(attr.clone(), v);
+                }
+            }
+            Node::Macro { name, params, body } => {
+                env.macros.insert(
+                    name.clone(),
+                    MacroDef {
+                        params: params.clone(),
+                        body: body.clone(),
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compiled Jinja2 chat template ready for zero-overhead rendering!
+#[derive(Debug, Clone)]
+pub struct JinjaTemplate {
+    ast: Vec<Node>,
+}
+
+impl JinjaTemplate {
+    pub fn parse(src: &str) -> Result<Self, String> {
+        let chunks = tokenize_template(src)?;
+        let mut pos = 0usize;
+        let (ast, _) = parse_nodes(&chunks, &mut pos, &[])?;
+        Ok(Self { ast })
+    }
+
+    pub fn render_chat(
+        &self,
+        messages: &[Json],
+        tools: Option<&[Json]>,
+        bos_token: &str,
+        eos_token: &str,
+        add_generation_prompt: bool,
+        enable_thinking: bool,
+    ) -> Result<String, String> {
+        let mut globals = BTreeMap::new();
+        globals.insert("messages".into(), Val::List(messages.iter().map(Val::from_json).collect()));
+        if let Some(t) = tools {
+            if !t.is_empty() {
+                globals.insert("tools".into(), Val::List(t.iter().map(Val::from_json).collect()));
+            } else {
+                globals.insert("tools".into(), Val::None);
+            }
+        } else {
+            globals.insert("tools".into(), Val::None);
+        }
+        globals.insert("bos_token".into(), Val::Str(bos_token.to_string()));
+        globals.insert("eos_token".into(), Val::Str(eos_token.to_string()));
+        globals.insert("add_generation_prompt".into(), Val::Bool(add_generation_prompt));
+        globals.insert("enable_thinking".into(), Val::Bool(enable_thinking));
+        globals.insert("reasoning_effort".into(), Val::Str("low".into()));
+        let mut env = Env::new(globals);
+        let mut out = String::new();
+        eval_nodes(&self.ast, &mut env, &mut out)?;
+        Ok(out)
+    }
+}

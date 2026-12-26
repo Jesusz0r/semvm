@@ -1,0 +1,22 @@
+
+=== End-to-End HTTP Tool-Calling & Multi-Turn Suite: Qwen2.5-Coder-1.5B (MLX Safetensors) ===
+  /health OK: model=qwen2.5-coder-1.5b-4bit type=qwen2 metal=848.2MB
+  Task 1: free=FAIL | SemVM-ToolVM=PASS (bt=0) -> get_weather({'city': 'Tokyo', 'days': 5, 'unit': 'celsius'})
+  Task 2: free=FAIL | SemVM-ToolVM=PASS (bt=0) -> get_weather({'city': 'Madrid', 'days': 3, 'unit': 'fahrenheit'})
+  Task 3: free=FAIL | SemVM-ToolVM=PASS (bt=0) -> transfer_funds({'amount': 250.5, 'from_account': 'checking', 'to_account': 'savings', 'urgent': True})
+  Task 4: free=FAIL | SemVM-ToolVM=PASS (bt=0) -> transfer_funds({'amount': 100, 'from_account': 'ops', 'to_account': 'payroll', 'urgent': False})
+  Task 5: free=FAIL | SemVM-ToolVM=PASS (bt=0) -> schedule_job({'job_name': 'nightly_backup', 'priority': 'high', 'retries': 3})
+  Task 6: free=FAIL | SemVM-ToolVM=PASS (bt=0) -> schedule_job({'job_name': 'index_rebuild', 'priority': 'low', 'retries': 1})
+  SCORE (Qwen2.5-Coder-1.5B (MLX Safetensors)): Unconstrained=0/6 (0.0%) vs SemVM ToolCallVM=6/6 (100.0%)
+  Multi-turn Prefix KV Reuse: Turn1='Tokyo is the capital of Japan.' | Turn2 reused=25 prompt tokens | Turn2='Tokyo has a population of approximately 13.9 million people.'
+
+=== End-to-End HTTP Tool-Calling & Multi-Turn Suite: Qwen3-1.7B-Q4_K_M (Native GGUF) ===
+  /health OK: model=Qwen3-1.7B-Q4_K_M.gguf type=gguf:qwen3 metal=1109.5MB
+  Task 1: free=FAIL | SemVM-ToolVM=PASS (bt=0) -> get_weather({'city': 'Tokyo', 'days': 5, 'unit': 'celsius'})
+  Task 2: free=FAIL | SemVM-ToolVM=PASS (bt=0) -> get_weather({'city': 'Madrid', 'days': 3, 'unit': 'fahrenheit'})
+  Task 3: free=FAIL | SemVM-ToolVM=PASS (bt=0) -> transfer_funds({'amount': 250.5, 'from_account': 'checking', 'to_account': 'savings', 'urgent': True})
+  Task 4: free=FAIL | SemVM-ToolVM=PASS (bt=0) -> transfer_funds({'amount': 100, 'from_account': 'ops', 'to_account': 'payroll'})
+  Task 5: free=FAIL | SemVM-ToolVM=PASS (bt=0) -> schedule_job({'job_name': 'nightly_backup', 'priority': 'high', 'retries': 3})
+  Task 6: free=FAIL | SemVM-ToolVM=PASS (bt=0) -> schedule_job({'job_name': 'index_rebuild', 'priority': 'low', 'retries': 1})
+  SCORE (Qwen3-1.7B-Q4_K_M (Native GGUF)): Unconstrained=0/6 (0.0%) vs SemVM ToolCallVM=6/6 (100.0%)
+  Multi-turn Prefix KV Reuse: Turn1='<think>\n</think>\n\nThe capital of Japan is Tokyo.' | Turn2 reused=26 prompt tokens | Turn2="<think>\nOkay, the user asked for the capital of Japan, and I provided Tokyo. Now they're asking about the population. I need to give the current"

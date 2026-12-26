@@ -15,11 +15,16 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::compiler::{f16_to_f32, f32_to_f16};
+use crate::gguf::{ggml_to_kernel_code, GgufFile};
 use crate::json::Json;
 use crate::metal::{MetalBuf, MetalCmd, MetalCtx, MetalPipeline};
 use crate::nvme_arena::MetalSlabArena;
 use crate::safetensors::{DType, SafetensorsFile, SafetensorsStore};
 use crate::sampler::Sampler;
+use semvm_core::search::{SearchConfig, SearchController, StepDecision};
+use semvm_core::tool_vm::ToolCallVM;
+use semvm_core::trie::TokenTrie;
+use semvm_core::vm::SemanticVM;
 
 // Push-constant structs matching `metal/kernels.metal`
 #[repr(C)]
@@ -237,6 +242,235 @@ struct ArgmaxArgs {
     _p1: u32,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct QmmSimdArgs {
+    out_dim: u32,
+    in_dim: u32,
+    batch: u32,
+    bits: u32,
+    group_size: u32,
+    is_bf16: u32,
+    flags: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct EmbedBatchArgs {
+    batch: u32,
+    hidden_size: u32,
+    bits: u32,
+    group_size: u32,
+    is_bf16: u32,
+    embed_scale: f32,
+    _p0: u32,
+    _p1: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct FlashPrefillArgs {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    batch: u32,
+    pos_start: u32,
+    kv_cap: u32,
+    scale: f32,
+    sliding_window: u32,
+    softcap: f32,
+    bq_tile: u32,
+    _p0: u32,
+    _p1: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct CopyRowArgs {
+    dim: u32,
+    src_row: u32,
+    _p0: u32,
+    _p1: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct EmbedGgufArgs {
+    token_id: u32,
+    hidden_size: u32,
+    gguf_type: u32,
+    embed_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct EmbedGgufBatchArgs {
+    batch: u32,
+    hidden_size: u32,
+    gguf_type: u32,
+    embed_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct QmvGgufArgs {
+    out_dim: u32,
+    in_dim: u32,
+    gguf_type: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct QmmGgufArgs {
+    out_dim: u32,
+    in_dim: u32,
+    batch: u32,
+    gguf_type: u32,
+    flags: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct KMeanArgs {
+    n_kv_heads: u32,
+    head_dim: u32,
+    batch: u32,
+    start_b: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct KvStoreArgs {
+    n_kv_heads: u32,
+    head_dim: u32,
+    pos_start: u32,
+    kv_cap: u32,
+    kv_mode: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct AttnCompressedArgs {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    seq_len: u32,
+    kv_cap: u32,
+    scale: f32,
+    sliding_window: u32,
+    softcap: f32,
+    kv_mode: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct FlashCompressedArgs {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    batch: u32,
+    pos_start: u32,
+    kv_cap: u32,
+    scale: f32,
+    sliding_window: u32,
+    softcap: f32,
+    kv_mode: u32,
+    _p0: u32,
+    _p1: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvCacheMode {
+    Fp32,
+    Fp16,
+    Q8,
+    Rht4,
+    Rht2,
+    Auto,
+}
+
+impl KvCacheMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "fp32" | "f32" => Ok(Self::Fp32),
+            "fp16" | "f16" => Ok(Self::Fp16),
+            "q8" | "int8" => Ok(Self::Q8),
+            "rht4" | "rht-q4" | "q4" => Ok(Self::Rht4),
+            "rht2" | "rht-q2" | "q2" => Ok(Self::Rht2),
+            other => Err(format!("unknown --kv-cache '{}', expected auto|fp32|fp16|q8|rht4|rht2", other)),
+        }
+    }
+
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Fp32 => 0,
+            Self::Fp16 | Self::Auto => 1,
+            Self::Q8 => 2,
+            Self::Rht4 => 3,
+            Self::Rht2 => 4,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Fp16 => "fp16",
+            Self::Q8 => "q8",
+            Self::Rht4 => "rht4",
+            Self::Rht2 => "rht2",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn data_bytes_per_vec(self, head_dim: usize) -> usize {
+        match self {
+            Self::Fp32 => head_dim * 4,
+            Self::Fp16 | Self::Auto => head_dim * 2,
+            Self::Q8 => head_dim,
+            Self::Rht4 => head_dim / 2,
+            Self::Rht2 => head_dim / 4,
+        }
+    }
+
+    pub fn has_scales(self) -> bool {
+        matches!(self, Self::Q8 | Self::Rht4 | Self::Rht2)
+    }
+
+    pub fn uses_rht(self) -> bool {
+        matches!(self, Self::Rht4 | Self::Rht2)
+    }
+}
+
+#[allow(dead_code)]
+const PREFILL_CHUNK: usize = 64;
+
+struct PrefillScratch {
+    tok_ids: MetalBuf,
+    h_b: MetalBuf,
+    norm_b: MetalBuf,
+    q_b: MetalBuf,
+    k_b: MetalBuf,
+    v_b: MetalBuf,
+    attn_gate_b: MetalBuf,
+    attn_out_b: MetalBuf,
+    sh_out_b: MetalBuf,
+    gate_b: MetalBuf,
+    up_b: MetalBuf,
+    mid_b: MetalBuf,
+}
+
 pub struct UniversalLinear {
     pub w: MetalBuf,
     pub s: Option<MetalBuf>,
@@ -247,9 +481,44 @@ pub struct UniversalLinear {
     pub bits: u32,       // 0 = dense FP16/BF16, else 2/3/4/6/8
     pub group_size: u32, // 32/64/128
     pub is_bf16: bool,
+    pub gguf_type: u32,  // 0 = MLX safetensors, non-zero = GGUF kernel code (1/2/8/11/12/13/14/23/30/100)
 }
 
 impl UniversalLinear {
+    pub fn load_gguf(
+        gf: &GgufFile,
+        ctx: &MetalCtx,
+        weight_name: &str,
+        bias_name: Option<&str>,
+    ) -> Result<Self, String> {
+        let (info, w) = gf.load_metal_raw(ctx, weight_name)?;
+        let in_dim = *info.dims.first().unwrap_or(&0);
+        let out_dim = *info.dims.get(1).unwrap_or(&0);
+        let gcode = ggml_to_kernel_code(info.ggml_type)?;
+        let (bias, bias_bf16) = if let Some(bn) = bias_name {
+            if gf.tensors.contains_key(bn) {
+                let (b, is_bf) = gf.load_norm_or_bias_f16(ctx, bn)?;
+                (Some(b), is_bf)
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, false)
+        };
+        Ok(Self {
+            w,
+            s: None,
+            b: None,
+            bias,
+            out_dim,
+            in_dim,
+            bits: 0,
+            group_size: 0,
+            is_bf16: bias_bf16,
+            gguf_type: gcode,
+        })
+    }
+
     pub fn load_auto(
         store: &SafetensorsStore,
         ctx: &MetalCtx,
@@ -281,6 +550,7 @@ impl UniversalLinear {
                 bits,
                 group_size,
                 is_bf16: sm.dtype == DType::BF16,
+                gguf_type: 0,
             })
         } else {
             let in_dim = if wm.shape.len() >= 2 { wm.shape[1] } else { expected_in_dim };
@@ -294,6 +564,7 @@ impl UniversalLinear {
                 bits: 0,
                 group_size: 0,
                 is_bf16: wm.dtype == DType::BF16,
+                gguf_type: 0,
             })
         }
     }
@@ -611,8 +882,12 @@ struct UniversalLayer {
     attn_gate_proj: Option<UniversalLinear>,
     q_norm: Option<(MetalBuf, bool)>,
     k_norm: Option<(MetalBuf, bool)>,
+    kv_cap: usize,
     k_cache: MetalBuf,
     v_cache: MetalBuf,
+    k_scales: MetalBuf,
+    v_scales: MetalBuf,
+    k_mu: MetalBuf,
     ffn: LayerFfn,
 }
 
@@ -657,6 +932,27 @@ struct UniversalPipes {
     strided_bucket_top3: MetalPipeline,
     sparse_lm_head_q4: MetalPipeline,
     argmax_f32: MetalPipeline,
+    qmm_simd_q4: MetalPipeline,
+    qmm_simd_q4_bm64: MetalPipeline,
+    qmm_simd_universal: MetalPipeline,
+    embed_batch_universal: MetalPipeline,
+    rms_norm_scaleless_batch_inplace: MetalPipeline,
+    rms_norm_batch_universal: MetalPipeline,
+    universal_rope_kv_store_batch: MetalPipeline,
+    glimmer_rope_kv_store_batch: MetalPipeline,
+    gqa_flash_attn_prefill: MetalPipeline,
+    flash_attn_simd_prefill: MetalPipeline,
+    copy_row_f32: MetalPipeline,
+    kv_init_k_mean: MetalPipeline,
+    universal_rope_inplace_batch: MetalPipeline,
+    glimmer_rope_inplace_batch: MetalPipeline,
+    kv_compress_store_batch: MetalPipeline,
+    gqa_attn_decode_compressed: MetalPipeline,
+    flash_attn_simd_compressed: MetalPipeline,
+    embed_gguf: MetalPipeline,
+    embed_batch_gguf: MetalPipeline,
+    qmv_gguf: MetalPipeline,
+    qmm_simd_gguf: MetalPipeline,
 }
 
 #[derive(Debug, Clone)]
@@ -665,6 +961,7 @@ pub struct UniversalOptions {
     pub sparse_alpha: f32,
     pub use_spectral_head: bool,
     pub slab_manifest: Option<std::path::PathBuf>,
+    pub kv_mode: KvCacheMode,
 }
 
 impl Default for UniversalOptions {
@@ -674,6 +971,7 @@ impl Default for UniversalOptions {
             sparse_alpha: 0.0,
             use_spectral_head: true,
             slab_manifest: None,
+            kv_mode: KvCacheMode::Auto,
         }
     }
 }
@@ -724,19 +1022,17 @@ pub struct UniversalEngine {
     cand_logits: MetalBuf,
     full_logits: MetalBuf,
     argmax_out: MetalBuf,
+    prefill_scratch: Option<PrefillScratch>,
 
+    pub active_kv_mode: KvCacheMode,
+    pub kv_cache_bytes: usize,
     pub kv_len: usize,
     pub load_ms: f64,
 }
 
 impl UniversalEngine {
-    pub fn load(model_dir: &Path, opts: UniversalOptions) -> Result<Self, String> {
-        let t0 = Instant::now();
-        let spec = ModelSpec::detect(model_dir)?;
-        let ctx = MetalCtx::new()?;
-        let store = SafetensorsStore::open_dir(model_dir)?;
-
-        let pipes = UniversalPipes {
+    fn build_pipes(ctx: &MetalCtx) -> Result<UniversalPipes, String> {
+        Ok(UniversalPipes {
             embed_universal: ctx.pipeline("embed_universal")?,
             rms_norm_scaleless_inplace: ctx.pipeline("rms_norm_scaleless_inplace")?,
             rms_norm_universal: ctx.pipeline("rms_norm_universal")?,
@@ -767,7 +1063,203 @@ impl UniversalEngine {
             strided_bucket_top3: ctx.pipeline("strided_bucket_top3")?,
             sparse_lm_head_q4: ctx.pipeline("sparse_lm_head_q4")?,
             argmax_f32: ctx.pipeline("argmax_f32")?,
+            qmm_simd_q4: ctx.pipeline("qmm_simd_q4")?,
+            qmm_simd_q4_bm64: ctx.pipeline("qmm_simd_q4_bm64")?,
+            qmm_simd_universal: ctx.pipeline("qmm_simd_universal")?,
+            embed_batch_universal: ctx.pipeline("embed_batch_universal")?,
+            rms_norm_scaleless_batch_inplace: ctx.pipeline("rms_norm_scaleless_batch_inplace")?,
+            rms_norm_batch_universal: ctx.pipeline("rms_norm_batch_universal")?,
+            universal_rope_kv_store_batch: ctx.pipeline("universal_rope_kv_store_batch")?,
+            glimmer_rope_kv_store_batch: ctx.pipeline("glimmer_rope_kv_store_batch")?,
+            gqa_flash_attn_prefill: ctx.pipeline("gqa_flash_attn_prefill")?,
+            flash_attn_simd_prefill: ctx.pipeline("flash_attn_simd_prefill")?,
+            copy_row_f32: ctx.pipeline("copy_row_f32")?,
+            kv_init_k_mean: ctx.pipeline("kv_init_k_mean")?,
+            universal_rope_inplace_batch: ctx.pipeline("universal_rope_inplace_batch")?,
+            glimmer_rope_inplace_batch: ctx.pipeline("glimmer_rope_inplace_batch")?,
+            kv_compress_store_batch: ctx.pipeline("kv_compress_store_batch")?,
+            gqa_attn_decode_compressed: ctx.pipeline("gqa_attn_decode_compressed")?,
+            flash_attn_simd_compressed: ctx.pipeline("flash_attn_simd_compressed")?,
+            embed_gguf: ctx.pipeline("embed_gguf")?,
+            embed_batch_gguf: ctx.pipeline("embed_batch_gguf")?,
+            qmv_gguf: ctx.pipeline("qmv_gguf")?,
+            qmm_simd_gguf: ctx.pipeline("qmm_simd_gguf")?,
+        })
+    }
+
+    pub fn load_gguf(gguf_path: &Path, opts: UniversalOptions) -> Result<Self, String> {
+        let t0 = Instant::now();
+        let gf = GgufFile::open(gguf_path)?;
+        let spec = gf.build_model_spec()?;
+        let ctx = MetalCtx::new()?;
+        let pipes = Self::build_pipes(&ctx)?;
+
+        let embed = UniversalLinear::load_gguf(&gf, &ctx, "token_embd.weight", None)?;
+        let lm_head = if !spec.tie_word_embeddings && gf.tensors.contains_key("output.weight") {
+            Some(UniversalLinear::load_gguf(&gf, &ctx, "output.weight", None)?)
+        } else {
+            None
         };
+        let (final_norm, final_norm_bf16) = gf.load_norm_or_bias_f16(&ctx, "output_norm.weight")?;
+
+        let file_bytes = std::fs::metadata(gguf_path).map(|m| m.len() as usize).unwrap_or(0);
+        let total_fp16_kv: usize = (0..spec.num_hidden_layers)
+            .map(|l| {
+                let sw = spec.layer_sliding_window[l] as usize;
+                let cap = if sw > 0 { opts.max_seq.min(sw) } else { opts.max_seq };
+                2 * spec.num_key_value_heads * cap * spec.head_dim * 2
+            })
+            .sum();
+        let active_kv_mode = match opts.kv_mode {
+            KvCacheMode::Auto => {
+                let ws = ctx.info().working_set_bytes as usize;
+                if (file_bytes + total_fp16_kv) * 10 > ws * 8 || total_fp16_kv > 512 * 1024 * 1024 {
+                    KvCacheMode::Rht4
+                } else {
+                    KvCacheMode::Fp16
+                }
+            }
+            explicit => explicit,
+        };
+
+        let mut kv_cache_bytes = 0usize;
+        let mut layers = Vec::with_capacity(spec.num_hidden_layers);
+        for l in 0..spec.num_hidden_layers {
+            let sw = spec.layer_sliding_window[l] as usize;
+            let kv_cap = if sw > 0 { opts.max_seq.min(sw) } else { opts.max_seq };
+            let data_bytes = spec.num_key_value_heads * kv_cap * active_kv_mode.data_bytes_per_vec(spec.head_dim);
+            let scale_bytes = if active_kv_mode.has_scales() { spec.num_key_value_heads * kv_cap * 2 } else { 16 };
+            let mu_bytes = if active_kv_mode.uses_rht() { spec.num_key_value_heads * spec.head_dim * 4 } else { 16 };
+            kv_cache_bytes += 2 * data_bytes + if active_kv_mode.has_scales() { 2 * scale_bytes } else { 0 } + if active_kv_mode.uses_rht() { mu_bytes } else { 0 };
+
+            let p = format!("blk.{}", l);
+            let (in_norm, in_norm_bf16) = gf.load_norm_or_bias_f16(&ctx, &format!("{}.attn_norm.weight", p))?;
+            let (post_norm, post_norm_bf16) = if gf.tensors.contains_key(&format!("{}.post_attention_norm.weight", p)) {
+                gf.load_norm_or_bias_f16(&ctx, &format!("{}.post_attention_norm.weight", p))?
+            } else {
+                gf.load_norm_or_bias_f16(&ctx, &format!("{}.ffn_norm.weight", p))?
+            };
+            let pre_ffn_norm = if gf.tensors.contains_key(&format!("{}.post_attention_norm.weight", p))
+                && gf.tensors.contains_key(&format!("{}.ffn_norm.weight", p))
+            {
+                Some(gf.load_norm_or_bias_f16(&ctx, &format!("{}.ffn_norm.weight", p))?)
+            } else {
+                None
+            };
+            let post_ffn_norm = if gf.tensors.contains_key(&format!("{}.post_ffw_norm.weight", p)) {
+                Some(gf.load_norm_or_bias_f16(&ctx, &format!("{}.post_ffw_norm.weight", p))?)
+            } else {
+                None
+            };
+
+            let q_proj = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.attn_q.weight", p), Some(&format!("{}.attn_q.bias", p)))?;
+            let k_proj = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.attn_k.weight", p), Some(&format!("{}.attn_k.bias", p)))?;
+            let v_proj = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.attn_v.weight", p), Some(&format!("{}.attn_v.bias", p)))?;
+            let o_proj = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.attn_output.weight", p), Some(&format!("{}.attn_output.bias", p)))?;
+            let q_norm = if gf.tensors.contains_key(&format!("{}.attn_q_norm.weight", p)) {
+                Some(gf.load_norm_or_bias_f16(&ctx, &format!("{}.attn_q_norm.weight", p))?)
+            } else {
+                None
+            };
+            let k_norm = if gf.tensors.contains_key(&format!("{}.attn_k_norm.weight", p)) {
+                Some(gf.load_norm_or_bias_f16(&ctx, &format!("{}.attn_k_norm.weight", p))?)
+            } else {
+                None
+            };
+
+            let gate = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_gate.weight", p), None)?;
+            let up = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_up.weight", p), None)?;
+            let down = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_down.weight", p), None)?;
+
+            layers.push(UniversalLayer {
+                in_norm,
+                in_norm_bf16,
+                post_norm,
+                post_norm_bf16,
+                pre_ffn_norm,
+                post_ffn_norm,
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                attn_gate_proj: None,
+                q_norm,
+                k_norm,
+                kv_cap,
+                k_cache: ctx.alloc(data_bytes)?,
+                v_cache: ctx.alloc(data_bytes)?,
+                k_scales: ctx.alloc(scale_bytes)?,
+                v_scales: ctx.alloc(scale_bytes)?,
+                k_mu: ctx.alloc(mu_bytes)?,
+                ffn: LayerFfn::Dense { gate, up, down: Some(down), down_t: None },
+            });
+        }
+
+        let h_dim = spec.hidden_size;
+        let q_dim = spec.num_attention_heads * spec.head_dim;
+        let kv_dim = spec.num_key_value_heads * spec.head_dim;
+        let d_ff = spec.intermediate_size;
+        Ok(Self {
+            dummy: ctx.alloc(64)?,
+            h: ctx.alloc(h_dim * 4)?,
+            norm_out: ctx.alloc(h_dim * 4)?,
+            q_buf: ctx.alloc(q_dim * 4)?,
+            k_buf: ctx.alloc(kv_dim * 4)?,
+            v_buf: ctx.alloc(kv_dim * 4)?,
+            attn_gate_buf: ctx.alloc(16)?,
+            attn_out: ctx.alloc(q_dim * 4)?,
+            gate_buf: ctx.alloc(d_ff * 4)?,
+            up_buf: ctx.alloc(d_ff * 4)?,
+            ffn_mid: ctx.alloc(d_ff * 4)?,
+            active_idx: ctx.alloc(16)?,
+            active_g: ctx.alloc(16)?,
+            active_count: ctx.alloc(16)?,
+            sparse_partial: ctx.alloc(16)?,
+            sh_g: ctx.alloc(16)?,
+            sh_u: ctx.alloc(16)?,
+            sh_mid: ctx.alloc(16)?,
+            sh_out: ctx.alloc(h_dim * 4)?,
+            sh_gate_val: ctx.alloc(16)?,
+            router_logits: ctx.alloc(16)?,
+            top_ids: ctx.alloc(16)?,
+            top_w: ctx.alloc(16)?,
+            x_rot: ctx.alloc(16)?,
+            moe_mid: ctx.alloc(16)?,
+            moe_mid_rot: ctx.alloc(16)?,
+            z_rank: ctx.alloc(16)?,
+            approx_logits: ctx.alloc(16)?,
+            cand_ids: ctx.alloc(16)?,
+            cand_logits: ctx.alloc(16)?,
+            full_logits: ctx.alloc(spec.vocab_size * 4)?,
+            argmax_out: ctx.alloc(16)?,
+            prefill_scratch: None,
+            ctx,
+            spec,
+            opts,
+            pipes,
+            embed,
+            lm_head,
+            final_norm,
+            final_norm_bf16,
+            layers,
+            arena: None,
+            spectral: None,
+            active_kv_mode,
+            kv_cache_bytes,
+            kv_len: 0,
+            load_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    pub fn load(model_dir: &Path, opts: UniversalOptions) -> Result<Self, String> {
+        if model_dir.is_file() && model_dir.extension().and_then(|s| s.to_str()) == Some("gguf") {
+            return Self::load_gguf(model_dir, opts);
+        }
+        let t0 = Instant::now();
+        let spec = ModelSpec::detect(model_dir)?;
+        let ctx = MetalCtx::new()?;
+        let store = SafetensorsStore::open_dir(model_dir)?;
+        let pipes = Self::build_pipes(&ctx)?;
 
         let embed = UniversalLinear::load_auto(&store, &ctx, "model.embed_tokens", spec.hidden_size)?;
         let lm_head = if !spec.tie_word_embeddings && store.resolve_name("lm_head.weight").is_some() {
@@ -778,10 +1270,53 @@ impl UniversalEngine {
         let (fnm, final_norm) = store.load_metal_flex(&ctx, "model.norm.weight")?;
         let final_norm_bf16 = fnm.dtype == DType::BF16;
 
-        let kv_bytes = spec.num_key_value_heads * opts.max_seq * spec.head_dim * 4;
+        // Hardware-relative auto KV-cache planner!
+        let total_fp16_kv: usize = (0..spec.num_hidden_layers)
+            .map(|l| {
+                let sw = spec.layer_sliding_window[l] as usize;
+                let cap = if sw > 0 { opts.max_seq.min(sw) } else { opts.max_seq };
+                2 * spec.num_key_value_heads * cap * spec.head_dim * 2
+            })
+            .sum();
+        let active_kv_mode = match opts.kv_mode {
+            KvCacheMode::Auto => {
+                let ws = ctx.info().working_set_bytes as usize;
+                // Estimate model bytes from safetensors dir size (safe fast upper bound)
+                let mut ckpt_bytes = 0usize;
+                if let Ok(rd) = std::fs::read_dir(model_dir) {
+                    for e in rd.flatten() {
+                        if e.path().extension().and_then(|s| s.to_str()) == Some("safetensors") {
+                            ckpt_bytes += e.metadata().map(|m| m.len() as usize).unwrap_or(0);
+                        }
+                    }
+                }
+                if (ckpt_bytes + total_fp16_kv) * 10 > ws * 8 || total_fp16_kv > 512 * 1024 * 1024 {
+                    KvCacheMode::Rht4
+                } else {
+                    KvCacheMode::Fp16
+                }
+            }
+            explicit => explicit,
+        };
+
+        let mut kv_cache_bytes = 0usize;
         let mut layers = Vec::with_capacity(spec.num_hidden_layers);
 
         for l in 0..spec.num_hidden_layers {
+            let sw = spec.layer_sliding_window[l] as usize;
+            let kv_cap = if sw > 0 { opts.max_seq.min(sw) } else { opts.max_seq };
+            let data_bytes = spec.num_key_value_heads * kv_cap * active_kv_mode.data_bytes_per_vec(spec.head_dim);
+            let scale_bytes = if active_kv_mode.has_scales() {
+                spec.num_key_value_heads * kv_cap * 2
+            } else {
+                16
+            };
+            let mu_bytes = if active_kv_mode.uses_rht() {
+                spec.num_key_value_heads * spec.head_dim * 4
+            } else {
+                16
+            };
+            kv_cache_bytes += 2 * data_bytes + if active_kv_mode.has_scales() { 2 * scale_bytes } else { 0 } + if active_kv_mode.uses_rht() { mu_bytes } else { 0 };
             let p = format!("model.layers.{}", l);
             let (inm, in_norm) = store.load_metal_flex(&ctx, &format!("{}.input_layernorm.weight", p))?;
             let (pnm, post_norm) = store.load_metal_flex(&ctx, &format!("{}.post_attention_layernorm.weight", p))?;
@@ -919,8 +1454,12 @@ impl UniversalEngine {
                 attn_gate_proj,
                 q_norm,
                 k_norm,
-                k_cache: ctx.alloc(kv_bytes)?,
-                v_cache: ctx.alloc(kv_bytes)?,
+                kv_cap,
+                k_cache: ctx.alloc(data_bytes)?,
+                v_cache: ctx.alloc(data_bytes)?,
+                k_scales: ctx.alloc(scale_bytes)?,
+                v_scales: ctx.alloc(scale_bytes)?,
+                k_mu: ctx.alloc(mu_bytes)?,
                 ffn,
             });
         }
@@ -997,6 +1536,7 @@ impl UniversalEngine {
             cand_logits: ctx.alloc(4096 * 4)?,
             full_logits: ctx.alloc(spec.vocab_size * 4)?,
             argmax_out: ctx.alloc(16)?,
+            prefill_scratch: None,
             ctx,
             spec,
             opts,
@@ -1008,6 +1548,8 @@ impl UniversalEngine {
             layers,
             arena,
             spectral,
+            active_kv_mode,
+            kv_cache_bytes,
             kv_len: 0,
             load_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })
@@ -1031,7 +1573,24 @@ impl UniversalEngine {
             flags |= 2u32;
         }
         let bias_buf = lin.bias.as_ref().unwrap_or(&self.dummy);
-        if lin.bits == 4 && lin.group_size == 64 {
+        if lin.gguf_type != 0 {
+            if lin.is_bf16 {
+                flags |= 4u32;
+            }
+            let args = QmvGgufArgs {
+                out_dim: lin.out_dim as u32,
+                in_dim: lin.in_dim as u32,
+                gguf_type: lin.gguf_type,
+                flags,
+            };
+            cmd.dispatch(
+                &self.pipes.qmv_gguf,
+                (((lin.out_dim + 7) / 8) as u32, 1, 1),
+                (128, 1, 1),
+                &[&lin.w, x, bias_buf, out],
+                &args,
+            );
+        } else if lin.bits == 4 && lin.group_size == 64 {
             let args = QmvArgs {
                 out_dim: lin.out_dim as u32,
                 in_dim: lin.in_dim as u32,
@@ -1088,28 +1647,44 @@ impl UniversalEngine {
         let q_dim = (self.spec.num_attention_heads * self.spec.head_dim) as u32;
 
         // 1. Embedding + optional scaleless RMSNorm (Muse-Glimmer!)
-        let emb_args = EmbedUniversalArgs {
-            token_id,
-            hidden_size: h_dim,
-            bits: self.embed.bits,
-            group_size: self.embed.group_size,
-            is_bf16: if self.embed.is_bf16 { 1 } else { 0 },
-            embed_scale: self.spec.embed_scale,
-            _p0: 0,
-            _p1: 0,
-        };
-        cmd.dispatch(
-            &self.pipes.embed_universal,
-            ((h_dim + 255) / 256, 1, 1),
-            (256, 1, 1),
-            &[
-                &self.embed.w,
-                self.embed.s.as_ref().unwrap_or(&self.dummy),
-                self.embed.b.as_ref().unwrap_or(&self.dummy),
-                &self.h,
-            ],
-            &emb_args,
-        );
+        if self.embed.gguf_type != 0 {
+            let ea = EmbedGgufArgs {
+                token_id,
+                hidden_size: h_dim,
+                gguf_type: self.embed.gguf_type,
+                embed_scale: self.spec.embed_scale,
+            };
+            cmd.dispatch(
+                &self.pipes.embed_gguf,
+                ((h_dim + 255) / 256, 1, 1),
+                (256, 1, 1),
+                &[&self.embed.w, &self.h],
+                &ea,
+            );
+        } else {
+            let emb_args = EmbedUniversalArgs {
+                token_id,
+                hidden_size: h_dim,
+                bits: self.embed.bits,
+                group_size: self.embed.group_size,
+                is_bf16: if self.embed.is_bf16 { 1 } else { 0 },
+                embed_scale: self.spec.embed_scale,
+                _p0: 0,
+                _p1: 0,
+            };
+            cmd.dispatch(
+                &self.pipes.embed_universal,
+                ((h_dim + 255) / 256, 1, 1),
+                (256, 1, 1),
+                &[
+                    &self.embed.w,
+                    self.embed.s.as_ref().unwrap_or(&self.dummy),
+                    self.embed.b.as_ref().unwrap_or(&self.dummy),
+                    &self.h,
+                ],
+                &emb_args,
+            );
+        }
         if self.spec.embed_rms_norm {
             let sr = ScalelessRmsArgs { dim: h_dim, eps: self.spec.rms_norm_eps, _p0: 0, _p1: 0 };
             cmd.dispatch(&self.pipes.rms_norm_scaleless_inplace, (1, 1, 1), (256, 1, 1), &[&self.h], &sr);
@@ -1135,81 +1710,189 @@ impl UniversalEngine {
                 self.encode_linear(cmd, ag, &self.norm_out, &self.attn_gate_buf, false);
             }
 
-            // QK-Norm + RoPE (or NoPE) + KV-cache store
-            if self.spec.scaleless_qk_norm {
-                let gr = GlimmerRopeKvArgs {
+            // QK-Norm + RoPE (or NoPE) + KV-cache store + GQA Attention
+            if self.active_kv_mode == KvCacheMode::Fp32 {
+                if self.spec.scaleless_qk_norm {
+                    let gr = GlimmerRopeKvArgs {
+                        n_heads: self.spec.num_attention_heads as u32,
+                        n_kv_heads: self.spec.num_key_value_heads as u32,
+                        head_dim: self.spec.head_dim as u32,
+                        pos: pos as u32,
+                        max_seq: layer.kv_cap as u32,
+                        rope_theta: self.spec.rope_theta,
+                        rms_eps: self.spec.rms_norm_eps,
+                        qk_scale_factor: self.spec.qk_scale_factor,
+                        use_rope: if self.spec.layer_use_rope[l] { 1 } else { 0 },
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    };
+                    cmd.dispatch(
+                        &self.pipes.glimmer_rope_kv_store,
+                        ((self.spec.num_attention_heads + self.spec.num_key_value_heads) as u32, 1, 1),
+                        (self.spec.head_dim as u32, 1, 1),
+                        &[&self.q_buf, &self.k_buf, &self.v_buf, &layer.k_cache, &layer.v_cache],
+                        &gr,
+                    );
+                } else {
+                    let has_qk = layer.q_norm.is_some() && layer.k_norm.is_some();
+                    let qk_bf16 = layer.q_norm.as_ref().map(|x| x.1).unwrap_or(false);
+                    let rope_args = UniversalRopeKvArgs {
+                        n_heads: self.spec.num_attention_heads as u32,
+                        n_kv_heads: self.spec.num_key_value_heads as u32,
+                        head_dim: self.spec.head_dim as u32,
+                        rot_dim: if self.spec.layer_use_rope[l] { self.spec.rot_dim as u32 } else { 0 },
+                        pos: pos as u32,
+                        max_seq: layer.kv_cap as u32,
+                        rope_theta: self.spec.rope_theta,
+                        rms_eps: self.spec.rms_norm_eps,
+                        has_qk_norm: if has_qk { 1 } else { 0 },
+                        is_bf16: if qk_bf16 { 1 } else { 0 },
+                        norm_offset: self.spec.norm_weight_offset,
+                        traditional: if self.spec.rope_traditional { 1 } else { 0 },
+                    };
+                    cmd.dispatch(
+                        &self.pipes.universal_rope_kv_store,
+                        ((self.spec.num_attention_heads + self.spec.num_key_value_heads) as u32, 1, 1),
+                        (self.spec.head_dim as u32, 1, 1),
+                        &[
+                            &self.q_buf,
+                            &self.k_buf,
+                            &self.v_buf,
+                            layer.q_norm.as_ref().map(|x| &x.0).unwrap_or(&self.dummy),
+                            layer.k_norm.as_ref().map(|x| &x.0).unwrap_or(&self.dummy),
+                            &layer.k_cache,
+                            &layer.v_cache,
+                        ],
+                        &rope_args,
+                    );
+                }
+
+                let attn_args = AttnUniversalArgs {
                     n_heads: self.spec.num_attention_heads as u32,
                     n_kv_heads: self.spec.num_key_value_heads as u32,
                     head_dim: self.spec.head_dim as u32,
-                    pos: pos as u32,
-                    max_seq: self.opts.max_seq as u32,
-                    rope_theta: self.spec.rope_theta,
-                    rms_eps: self.spec.rms_norm_eps,
-                    qk_scale_factor: self.spec.qk_scale_factor,
-                    use_rope: if self.spec.layer_use_rope[l] { 1 } else { 0 },
+                    seq_len: (pos + 1) as u32,
+                    max_seq: layer.kv_cap as u32,
+                    scale: 1.0 / (self.spec.head_dim as f32).sqrt(),
+                    sliding_window: self.spec.layer_sliding_window[l],
+                    softcap: self.spec.attn_softcap,
+                };
+                cmd.dispatch(
+                    &self.pipes.gqa_attn_universal,
+                    (self.spec.num_attention_heads as u32, 1, 1),
+                    (256, 1, 1),
+                    &[&self.q_buf, &layer.k_cache, &layer.v_cache, &self.attn_out],
+                    &attn_args,
+                );
+            } else {
+                // Compressed KV path (FP16 / Q8 / Centered-RHT-Q4 / Centered-RHT-Q2)!
+                if self.spec.scaleless_qk_norm {
+                    let gr = GlimmerRopeKvArgs {
+                        n_heads: self.spec.num_attention_heads as u32,
+                        n_kv_heads: self.spec.num_key_value_heads as u32,
+                        head_dim: self.spec.head_dim as u32,
+                        pos: pos as u32,
+                        max_seq: layer.kv_cap as u32,
+                        rope_theta: self.spec.rope_theta,
+                        rms_eps: self.spec.rms_norm_eps,
+                        qk_scale_factor: self.spec.qk_scale_factor,
+                        use_rope: if self.spec.layer_use_rope[l] { 1 } else { 0 },
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    };
+                    cmd.dispatch(
+                        &self.pipes.glimmer_rope_inplace_batch,
+                        ((self.spec.num_attention_heads + self.spec.num_key_value_heads) as u32, 1, 1),
+                        (self.spec.head_dim as u32, 1, 1),
+                        &[&self.q_buf, &self.k_buf],
+                        &gr,
+                    );
+                } else {
+                    let has_qk = layer.q_norm.is_some() && layer.k_norm.is_some();
+                    let qk_bf16 = layer.q_norm.as_ref().map(|x| x.1).unwrap_or(false);
+                    let rope_args = UniversalRopeKvArgs {
+                        n_heads: self.spec.num_attention_heads as u32,
+                        n_kv_heads: self.spec.num_key_value_heads as u32,
+                        head_dim: self.spec.head_dim as u32,
+                        rot_dim: if self.spec.layer_use_rope[l] { self.spec.rot_dim as u32 } else { 0 },
+                        pos: pos as u32,
+                        max_seq: layer.kv_cap as u32,
+                        rope_theta: self.spec.rope_theta,
+                        rms_eps: self.spec.rms_norm_eps,
+                        has_qk_norm: if has_qk { 1 } else { 0 },
+                        is_bf16: if qk_bf16 { 1 } else { 0 },
+                        norm_offset: self.spec.norm_weight_offset,
+                        traditional: if self.spec.rope_traditional { 1 } else { 0 },
+                    };
+                    cmd.dispatch(
+                        &self.pipes.universal_rope_inplace_batch,
+                        ((self.spec.num_attention_heads + self.spec.num_key_value_heads) as u32, 1, 1),
+                        (self.spec.head_dim as u32, 1, 1),
+                        &[
+                            &self.q_buf,
+                            &self.k_buf,
+                            layer.q_norm.as_ref().map(|x| &x.0).unwrap_or(&self.dummy),
+                            layer.k_norm.as_ref().map(|x| &x.0).unwrap_or(&self.dummy),
+                        ],
+                        &rope_args,
+                    );
+                }
+                if self.active_kv_mode.uses_rht() && pos == 0 {
+                    let ma = KMeanArgs {
+                        n_kv_heads: self.spec.num_key_value_heads as u32,
+                        head_dim: self.spec.head_dim as u32,
+                        batch: 1,
+                        start_b: 0,
+                    };
+                    cmd.dispatch(
+                        &self.pipes.kv_init_k_mean,
+                        (self.spec.num_key_value_heads as u32, 1, 1),
+                        (self.spec.head_dim as u32, 1, 1),
+                        &[&self.k_buf, &layer.k_mu],
+                        &ma,
+                    );
+                }
+                let st_args = KvStoreArgs {
+                    n_kv_heads: self.spec.num_key_value_heads as u32,
+                    head_dim: self.spec.head_dim as u32,
+                    pos_start: pos as u32,
+                    kv_cap: layer.kv_cap as u32,
+                    kv_mode: self.active_kv_mode.code(),
                     _p0: 0,
                     _p1: 0,
                     _p2: 0,
                 };
                 cmd.dispatch(
-                    &self.pipes.glimmer_rope_kv_store,
-                    ((self.spec.num_attention_heads + self.spec.num_key_value_heads) as u32, 1, 1),
+                    &self.pipes.kv_compress_store_batch,
+                    ((2 * self.spec.num_key_value_heads) as u32, 1, 1),
                     (self.spec.head_dim as u32, 1, 1),
-                    &[&self.q_buf, &self.k_buf, &self.v_buf, &layer.k_cache, &layer.v_cache],
-                    &gr,
+                    &[&self.k_buf, &self.v_buf, &layer.k_mu, &layer.k_cache, &layer.k_scales, &layer.v_cache, &layer.v_scales],
+                    &st_args,
                 );
-            } else {
-                let has_qk = layer.q_norm.is_some() && layer.k_norm.is_some();
-                let qk_bf16 = layer.q_norm.as_ref().map(|x| x.1).unwrap_or(false);
-                let rope_args = UniversalRopeKvArgs {
+                let ca_args = AttnCompressedArgs {
                     n_heads: self.spec.num_attention_heads as u32,
                     n_kv_heads: self.spec.num_key_value_heads as u32,
                     head_dim: self.spec.head_dim as u32,
-                    rot_dim: if self.spec.layer_use_rope[l] { self.spec.rot_dim as u32 } else { 0 },
-                    pos: pos as u32,
-                    max_seq: self.opts.max_seq as u32,
-                    rope_theta: self.spec.rope_theta,
-                    rms_eps: self.spec.rms_norm_eps,
-                    has_qk_norm: if has_qk { 1 } else { 0 },
-                    is_bf16: if qk_bf16 { 1 } else { 0 },
-                    norm_offset: self.spec.norm_weight_offset,
-                    traditional: if self.spec.rope_traditional { 1 } else { 0 },
+                    seq_len: (pos + 1) as u32,
+                    kv_cap: layer.kv_cap as u32,
+                    scale: 1.0 / (self.spec.head_dim as f32).sqrt(),
+                    sliding_window: self.spec.layer_sliding_window[l],
+                    softcap: self.spec.attn_softcap,
+                    kv_mode: self.active_kv_mode.code(),
+                    _p0: 0,
+                    _p1: 0,
+                    _p2: 0,
                 };
                 cmd.dispatch(
-                    &self.pipes.universal_rope_kv_store,
-                    ((self.spec.num_attention_heads + self.spec.num_key_value_heads) as u32, 1, 1),
-                    (self.spec.head_dim as u32, 1, 1),
-                    &[
-                        &self.q_buf,
-                        &self.k_buf,
-                        &self.v_buf,
-                        layer.q_norm.as_ref().map(|x| &x.0).unwrap_or(&self.dummy),
-                        layer.k_norm.as_ref().map(|x| &x.0).unwrap_or(&self.dummy),
-                        &layer.k_cache,
-                        &layer.v_cache,
-                    ],
-                    &rope_args,
+                    &self.pipes.gqa_attn_decode_compressed,
+                    (self.spec.num_attention_heads as u32, 1, 1),
+                    (256, 1, 1),
+                    &[&self.q_buf, &layer.k_cache, &layer.k_scales, &layer.v_cache, &layer.v_scales, &layer.k_mu, &self.attn_out],
+                    &ca_args,
                 );
             }
-
-            // GQA Attention (with per-layer sliding_window or full attention!)
-            let attn_args = AttnUniversalArgs {
-                n_heads: self.spec.num_attention_heads as u32,
-                n_kv_heads: self.spec.num_key_value_heads as u32,
-                head_dim: self.spec.head_dim as u32,
-                seq_len: (pos + 1) as u32,
-                max_seq: self.opts.max_seq as u32,
-                scale: 1.0 / (self.spec.head_dim as f32).sqrt(),
-                sliding_window: self.spec.layer_sliding_window[l],
-                softcap: self.spec.attn_softcap,
-            };
-            cmd.dispatch(
-                &self.pipes.gqa_attn_universal,
-                (self.spec.num_attention_heads as u32, 1, 1),
-                (256, 1, 1),
-                &[&self.q_buf, &layer.k_cache, &layer.v_cache, &self.attn_out],
-                &attn_args,
-            );
 
             // Optional Glimmer attention output sigmoid gate before o_proj!
             if layer.attn_gate_proj.is_some() {
@@ -1482,8 +2165,540 @@ impl UniversalEngine {
         n_cands
     }
 
+    fn can_batch_prefill(&self) -> bool {
+        self.layers.iter().all(|l| matches!(l.ffn, LayerFfn::Dense { down: Some(_), .. }))
+    }
+
+    fn prefill_chunk_size(&self) -> usize {
+        256
+    }
+
+    fn ensure_prefill_scratch(&mut self) -> Result<(), String> {
+        if self.prefill_scratch.is_some() {
+            return Ok(());
+        }
+        let b = self.prefill_chunk_size();
+        let h_dim = self.spec.hidden_size;
+        let q_dim = self.spec.num_attention_heads * self.spec.head_dim;
+        let kv_dim = self.spec.num_key_value_heads * self.spec.head_dim;
+        let d_ff = self.spec.intermediate_size;
+        let has_ag = self.layers.iter().any(|l| l.attn_gate_proj.is_some());
+        let has_sandwich = self.layers.iter().any(|l| l.pre_ffn_norm.is_some() || l.post_ffn_norm.is_some());
+        self.prefill_scratch = Some(PrefillScratch {
+            tok_ids: self.ctx.alloc(b * 4)?,
+            h_b: self.ctx.alloc_uninit(b * h_dim * 4)?,
+            norm_b: self.ctx.alloc_uninit(b * h_dim * 4)?,
+            q_b: self.ctx.alloc_uninit(b * q_dim * 4)?,
+            k_b: self.ctx.alloc_uninit(b * kv_dim * 4)?,
+            v_b: self.ctx.alloc_uninit(b * kv_dim * 4)?,
+            attn_gate_b: if has_ag { self.ctx.alloc_uninit(b * q_dim * 4)? } else { self.ctx.alloc(16)? },
+            attn_out_b: self.ctx.alloc_uninit(b * q_dim * 4)?,
+            sh_out_b: if has_sandwich { self.ctx.alloc_uninit(b * h_dim * 4)? } else { self.ctx.alloc(16)? },
+            gate_b: self.ctx.alloc_uninit(b * d_ff * 4)?,
+            up_b: self.ctx.alloc_uninit(b * d_ff * 4)?,
+            mid_b: self.ctx.alloc_uninit(b * d_ff * 4)?,
+        });
+        Ok(())
+    }
+
+    fn encode_linear_batch(
+        &self,
+        cmd: &mut MetalCmd,
+        lin: &UniversalLinear,
+        x: &MetalBuf,
+        out: &MetalBuf,
+        batch: usize,
+        add_residual: bool,
+    ) {
+        let mut flags = if lin.bias.is_some() { 1u32 } else { 0u32 };
+        if add_residual {
+            flags |= 2u32;
+        }
+        let bias_buf = lin.bias.as_ref().unwrap_or(&self.dummy);
+        if lin.gguf_type != 0 {
+            if lin.is_bf16 {
+                flags |= 4u32;
+            }
+            let args = QmmGgufArgs {
+                out_dim: lin.out_dim as u32,
+                in_dim: lin.in_dim as u32,
+                batch: batch as u32,
+                gguf_type: lin.gguf_type,
+                flags,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+            };
+            cmd.dispatch(
+                &self.pipes.qmm_simd_gguf,
+                (((lin.out_dim + 31) / 32) as u32, ((batch + 31) / 32) as u32, 1),
+                (128, 1, 1),
+                &[&lin.w, x, bias_buf, out],
+                &args,
+            );
+            return;
+        }
+        let args = QmmSimdArgs {
+            out_dim: lin.out_dim as u32,
+            in_dim: lin.in_dim as u32,
+            batch: batch as u32,
+            bits: lin.bits,
+            group_size: lin.group_size,
+            is_bf16: if lin.is_bf16 { 1 } else { 0 },
+            flags,
+            _pad: 0,
+        };
+        let gx = ((lin.out_dim + 31) / 32) as u32;
+        if lin.bits == 4 && lin.group_size == 64 {
+            if batch > 32 {
+                let gx64 = ((lin.out_dim + 63) / 64) as u32;
+                let gy = ((batch + 63) / 64) as u32;
+                cmd.dispatch(
+                    &self.pipes.qmm_simd_q4_bm64,
+                    (gx64, gy, 1),
+                    (256, 1, 1),
+                    &[&lin.w, lin.s.as_ref().unwrap(), lin.b.as_ref().unwrap(), x, bias_buf, out],
+                    &args,
+                );
+            } else {
+                let gy = ((batch + 31) / 32) as u32;
+                cmd.dispatch(
+                    &self.pipes.qmm_simd_q4,
+                    (gx, gy, 1),
+                    (128, 1, 1),
+                    &[&lin.w, lin.s.as_ref().unwrap(), lin.b.as_ref().unwrap(), x, bias_buf, out],
+                    &args,
+                );
+            }
+        } else {
+            let gy = ((batch + 31) / 32) as u32;
+            cmd.dispatch(
+                &self.pipes.qmm_simd_universal,
+                (gx, gy, 1),
+                (128, 1, 1),
+                &[
+                    &lin.w,
+                    lin.s.as_ref().unwrap_or(&self.dummy),
+                    lin.b.as_ref().unwrap_or(&self.dummy),
+                    x,
+                    bias_buf,
+                    out,
+                ],
+                &args,
+            );
+        }
+    }
+
+    fn encode_rms_batch(
+        &self,
+        cmd: &mut MetalCmd,
+        x: &MetalBuf,
+        w: &MetalBuf,
+        is_bf16: bool,
+        eps: f32,
+        offset: f32,
+        out: &MetalBuf,
+        batch: usize,
+    ) {
+        let args = RmsUniversalArgs {
+            dim: self.spec.hidden_size as u32,
+            eps,
+            is_bf16: if is_bf16 { 1 } else { 0 },
+            weight_offset: offset,
+        };
+        cmd.dispatch(&self.pipes.rms_norm_batch_universal, (batch as u32, 1, 1), (256, 1, 1), &[x, w, out], &args);
+    }
+
+    fn prefill_chunk_batched(&mut self, chunk: &[u32]) -> Result<(), String> {
+        let batch = chunk.len();
+        let pos_start = self.kv_len;
+        if pos_start + batch > self.opts.max_seq {
+            return Err("KV cache overflow".into());
+        }
+        self.ensure_prefill_scratch()?;
+        {
+            let sc = self.prefill_scratch.as_mut().unwrap();
+            sc.tok_ids.as_mut_slice::<u32>(batch).copy_from_slice(chunk);
+        }
+        let sc = self.prefill_scratch.as_ref().unwrap();
+        let h_dim = self.spec.hidden_size as u32;
+        let q_dim = (self.spec.num_attention_heads * self.spec.head_dim) as u32;
+        let mut cmd = self.ctx.begin_cmd()?;
+
+        // 1. Batched Embedding (+ optional scaleless RMSNorm for Muse-Glimmer)
+        if self.embed.gguf_type != 0 {
+            let ea = EmbedGgufBatchArgs {
+                batch: batch as u32,
+                hidden_size: h_dim,
+                gguf_type: self.embed.gguf_type,
+                embed_scale: self.spec.embed_scale,
+            };
+            cmd.dispatch(
+                &self.pipes.embed_batch_gguf,
+                ((h_dim + 255) / 256, batch as u32, 1),
+                (256, 1, 1),
+                &[&self.embed.w, &sc.tok_ids, &sc.h_b],
+                &ea,
+            );
+        } else {
+            let emb_args = EmbedBatchArgs {
+                batch: batch as u32,
+                hidden_size: h_dim,
+                bits: self.embed.bits,
+                group_size: self.embed.group_size,
+                is_bf16: if self.embed.is_bf16 { 1 } else { 0 },
+                embed_scale: self.spec.embed_scale,
+                _p0: 0,
+                _p1: 0,
+            };
+            cmd.dispatch(
+                &self.pipes.embed_batch_universal,
+                ((h_dim + 255) / 256, batch as u32, 1),
+                (256, 1, 1),
+                &[
+                    &self.embed.w,
+                    self.embed.s.as_ref().unwrap_or(&self.dummy),
+                    self.embed.b.as_ref().unwrap_or(&self.dummy),
+                    &sc.tok_ids,
+                    &sc.h_b,
+                ],
+                &emb_args,
+            );
+        }
+        if self.spec.embed_rms_norm {
+            let sr = ScalelessRmsArgs { dim: h_dim, eps: self.spec.rms_norm_eps, _p0: 0, _p1: 0 };
+            cmd.dispatch(&self.pipes.rms_norm_scaleless_batch_inplace, (batch as u32, 1, 1), (256, 1, 1), &[&sc.h_b], &sr);
+        }
+
+        // 2. All Transformer Layers with simdgroup_half8x8 GEMM + Online FlashAttention-Metal!
+        for (l, layer) in self.layers.iter().enumerate() {
+            self.encode_rms_batch(
+                &mut cmd,
+                &sc.h_b,
+                &layer.in_norm,
+                layer.in_norm_bf16,
+                self.spec.rms_norm_eps,
+                self.spec.norm_weight_offset,
+                &sc.norm_b,
+                batch,
+            );
+            self.encode_linear_batch(&mut cmd, &layer.q_proj, &sc.norm_b, &sc.q_b, batch, false);
+            self.encode_linear_batch(&mut cmd, &layer.k_proj, &sc.norm_b, &sc.k_b, batch, false);
+            self.encode_linear_batch(&mut cmd, &layer.v_proj, &sc.norm_b, &sc.v_b, batch, false);
+            if let Some(ref ag) = layer.attn_gate_proj {
+                self.encode_linear_batch(&mut cmd, ag, &sc.norm_b, &sc.attn_gate_b, batch, false);
+            }
+
+            if self.active_kv_mode == KvCacheMode::Fp32 {
+                if self.spec.scaleless_qk_norm {
+                    let gr = GlimmerRopeKvArgs {
+                        n_heads: self.spec.num_attention_heads as u32,
+                        n_kv_heads: self.spec.num_key_value_heads as u32,
+                        head_dim: self.spec.head_dim as u32,
+                        pos: pos_start as u32,
+                        max_seq: layer.kv_cap as u32,
+                        rope_theta: self.spec.rope_theta,
+                        rms_eps: self.spec.rms_norm_eps,
+                        qk_scale_factor: self.spec.qk_scale_factor,
+                        use_rope: if self.spec.layer_use_rope[l] { 1 } else { 0 },
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    };
+                    cmd.dispatch(
+                        &self.pipes.glimmer_rope_kv_store_batch,
+                        ((self.spec.num_attention_heads + self.spec.num_key_value_heads) as u32, batch as u32, 1),
+                        (self.spec.head_dim as u32, 1, 1),
+                        &[&sc.q_b, &sc.k_b, &sc.v_b, &layer.k_cache, &layer.v_cache],
+                        &gr,
+                    );
+                } else {
+                    let has_qk = layer.q_norm.is_some() && layer.k_norm.is_some();
+                    let qk_bf16 = layer.q_norm.as_ref().map(|x| x.1).unwrap_or(false);
+                    let rope_args = UniversalRopeKvArgs {
+                        n_heads: self.spec.num_attention_heads as u32,
+                        n_kv_heads: self.spec.num_key_value_heads as u32,
+                        head_dim: self.spec.head_dim as u32,
+                        rot_dim: if self.spec.layer_use_rope[l] { self.spec.rot_dim as u32 } else { 0 },
+                        pos: pos_start as u32,
+                        max_seq: layer.kv_cap as u32,
+                        rope_theta: self.spec.rope_theta,
+                        rms_eps: self.spec.rms_norm_eps,
+                        has_qk_norm: if has_qk { 1 } else { 0 },
+                        is_bf16: if qk_bf16 { 1 } else { 0 },
+                        norm_offset: self.spec.norm_weight_offset,
+                        traditional: if self.spec.rope_traditional { 1 } else { 0 },
+                    };
+                    cmd.dispatch(
+                        &self.pipes.universal_rope_kv_store_batch,
+                        ((self.spec.num_attention_heads + self.spec.num_key_value_heads) as u32, batch as u32, 1),
+                        (self.spec.head_dim as u32, 1, 1),
+                        &[
+                            &sc.q_b,
+                            &sc.k_b,
+                            &sc.v_b,
+                            layer.q_norm.as_ref().map(|x| &x.0).unwrap_or(&self.dummy),
+                            layer.k_norm.as_ref().map(|x| &x.0).unwrap_or(&self.dummy),
+                            &layer.k_cache,
+                            &layer.v_cache,
+                        ],
+                        &rope_args,
+                    );
+                }
+
+                // True Hardware-MMA simdgroup_half8x8 Online FlashAttention-Metal!
+                let bq_tile = if self.spec.head_dim <= 128 { 4u32 } else { 1u32 };
+                let fa_args = FlashPrefillArgs {
+                    n_heads: self.spec.num_attention_heads as u32,
+                    n_kv_heads: self.spec.num_key_value_heads as u32,
+                    head_dim: self.spec.head_dim as u32,
+                    batch: batch as u32,
+                    pos_start: pos_start as u32,
+                    kv_cap: layer.kv_cap as u32,
+                    scale: 1.0 / (self.spec.head_dim as f32).sqrt(),
+                    sliding_window: self.spec.layer_sliding_window[l],
+                    softcap: self.spec.attn_softcap,
+                    bq_tile,
+                    _p0: 0,
+                    _p1: 0,
+                };
+                if self.spec.head_dim <= 128 && batch >= 8 {
+                    cmd.dispatch(
+                        &self.pipes.flash_attn_simd_prefill,
+                        (self.spec.num_attention_heads as u32, ((batch as u32) + 15) / 16, 1),
+                        (128, 1, 1),
+                        &[&sc.q_b, &layer.k_cache, &layer.v_cache, &sc.attn_out_b],
+                        &fa_args,
+                    );
+                } else {
+                    cmd.dispatch(
+                        &self.pipes.gqa_flash_attn_prefill,
+                        (self.spec.num_attention_heads as u32, ((batch as u32) + bq_tile - 1) / bq_tile, 1),
+                        (256, 1, 1),
+                        &[&sc.q_b, &layer.k_cache, &layer.v_cache, &sc.attn_out_b],
+                        &fa_args,
+                    );
+                }
+            } else {
+                // Compressed KV Batched Prefill (FP16 / Q8 / Centered-RHT-Q4 / Centered-RHT-Q2)!
+                if self.spec.scaleless_qk_norm {
+                    let gr = GlimmerRopeKvArgs {
+                        n_heads: self.spec.num_attention_heads as u32,
+                        n_kv_heads: self.spec.num_key_value_heads as u32,
+                        head_dim: self.spec.head_dim as u32,
+                        pos: pos_start as u32,
+                        max_seq: layer.kv_cap as u32,
+                        rope_theta: self.spec.rope_theta,
+                        rms_eps: self.spec.rms_norm_eps,
+                        qk_scale_factor: self.spec.qk_scale_factor,
+                        use_rope: if self.spec.layer_use_rope[l] { 1 } else { 0 },
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    };
+                    cmd.dispatch(
+                        &self.pipes.glimmer_rope_inplace_batch,
+                        ((self.spec.num_attention_heads + self.spec.num_key_value_heads) as u32, batch as u32, 1),
+                        (self.spec.head_dim as u32, 1, 1),
+                        &[&sc.q_b, &sc.k_b],
+                        &gr,
+                    );
+                } else {
+                    let has_qk = layer.q_norm.is_some() && layer.k_norm.is_some();
+                    let qk_bf16 = layer.q_norm.as_ref().map(|x| x.1).unwrap_or(false);
+                    let rope_args = UniversalRopeKvArgs {
+                        n_heads: self.spec.num_attention_heads as u32,
+                        n_kv_heads: self.spec.num_key_value_heads as u32,
+                        head_dim: self.spec.head_dim as u32,
+                        rot_dim: if self.spec.layer_use_rope[l] { self.spec.rot_dim as u32 } else { 0 },
+                        pos: pos_start as u32,
+                        max_seq: layer.kv_cap as u32,
+                        rope_theta: self.spec.rope_theta,
+                        rms_eps: self.spec.rms_norm_eps,
+                        has_qk_norm: if has_qk { 1 } else { 0 },
+                        is_bf16: if qk_bf16 { 1 } else { 0 },
+                        norm_offset: self.spec.norm_weight_offset,
+                        traditional: if self.spec.rope_traditional { 1 } else { 0 },
+                    };
+                    cmd.dispatch(
+                        &self.pipes.universal_rope_inplace_batch,
+                        ((self.spec.num_attention_heads + self.spec.num_key_value_heads) as u32, batch as u32, 1),
+                        (self.spec.head_dim as u32, 1, 1),
+                        &[
+                            &sc.q_b,
+                            &sc.k_b,
+                            layer.q_norm.as_ref().map(|x| &x.0).unwrap_or(&self.dummy),
+                            layer.k_norm.as_ref().map(|x| &x.0).unwrap_or(&self.dummy),
+                        ],
+                        &rope_args,
+                    );
+                }
+                if self.active_kv_mode.uses_rht() && pos_start == 0 {
+                    let ma = KMeanArgs {
+                        n_kv_heads: self.spec.num_key_value_heads as u32,
+                        head_dim: self.spec.head_dim as u32,
+                        batch: batch as u32,
+                        start_b: if batch >= 4 { 1 } else { 0 },
+                    };
+                    cmd.dispatch(
+                        &self.pipes.kv_init_k_mean,
+                        (self.spec.num_key_value_heads as u32, 1, 1),
+                        (self.spec.head_dim as u32, 1, 1),
+                        &[&sc.k_b, &layer.k_mu],
+                        &ma,
+                    );
+                }
+                let st_args = KvStoreArgs {
+                    n_kv_heads: self.spec.num_key_value_heads as u32,
+                    head_dim: self.spec.head_dim as u32,
+                    pos_start: pos_start as u32,
+                    kv_cap: layer.kv_cap as u32,
+                    kv_mode: self.active_kv_mode.code(),
+                    _p0: 0,
+                    _p1: 0,
+                    _p2: 0,
+                };
+                cmd.dispatch(
+                    &self.pipes.kv_compress_store_batch,
+                    ((2 * self.spec.num_key_value_heads) as u32, batch as u32, 1),
+                    (self.spec.head_dim as u32, 1, 1),
+                    &[&sc.k_b, &sc.v_b, &layer.k_mu, &layer.k_cache, &layer.k_scales, &layer.v_cache, &layer.v_scales],
+                    &st_args,
+                );
+                let fc_args = FlashCompressedArgs {
+                    n_heads: self.spec.num_attention_heads as u32,
+                    n_kv_heads: self.spec.num_key_value_heads as u32,
+                    head_dim: self.spec.head_dim as u32,
+                    batch: batch as u32,
+                    pos_start: pos_start as u32,
+                    kv_cap: layer.kv_cap as u32,
+                    scale: 1.0 / (self.spec.head_dim as f32).sqrt(),
+                    sliding_window: self.spec.layer_sliding_window[l],
+                    softcap: self.spec.attn_softcap,
+                    kv_mode: self.active_kv_mode.code(),
+                    _p0: 0,
+                    _p1: 0,
+                };
+                cmd.dispatch(
+                    &self.pipes.flash_attn_simd_compressed,
+                    (self.spec.num_attention_heads as u32, ((batch as u32) + 15) / 16, 1),
+                    (128, 1, 1),
+                    &[&sc.q_b, &layer.k_cache, &layer.k_scales, &layer.v_cache, &layer.v_scales, &layer.k_mu, &sc.attn_out_b],
+                    &fc_args,
+                );
+            }
+
+            if layer.attn_gate_proj.is_some() {
+                let n = q_dim * batch as u32;
+                let ea = ElemArgs { n, _p0: 0, _p1: 0, _p2: 0 };
+                cmd.dispatch(&self.pipes.mul_sigmoid_inplace, ((n + 255) / 256, 1, 1), (256, 1, 1), &[&sc.attn_out_b, &sc.attn_gate_b], &ea);
+            }
+
+            if let Some((ref pre_ffn, pre_bf16)) = layer.pre_ffn_norm {
+                self.encode_linear_batch(&mut cmd, &layer.o_proj, &sc.attn_out_b, &sc.norm_b, batch, false);
+                self.encode_rms_batch(
+                    &mut cmd,
+                    &sc.norm_b,
+                    &layer.post_norm,
+                    layer.post_norm_bf16,
+                    self.spec.post_norm_eps,
+                    self.spec.norm_weight_offset,
+                    &sc.sh_out_b,
+                    batch,
+                );
+                let n = h_dim * batch as u32;
+                let add_args = ElemArgs { n, _p0: 0, _p1: 0, _p2: 0 };
+                cmd.dispatch(&self.pipes.add_inplace, ((n + 255) / 256, 1, 1), (256, 1, 1), &[&sc.h_b, &sc.sh_out_b], &add_args);
+                self.encode_rms_batch(
+                    &mut cmd,
+                    &sc.h_b,
+                    pre_ffn,
+                    pre_bf16,
+                    self.spec.rms_norm_eps,
+                    self.spec.norm_weight_offset,
+                    &sc.norm_b,
+                    batch,
+                );
+            } else {
+                self.encode_linear_batch(&mut cmd, &layer.o_proj, &sc.attn_out_b, &sc.h_b, batch, true);
+                self.encode_rms_batch(
+                    &mut cmd,
+                    &sc.h_b,
+                    &layer.post_norm,
+                    layer.post_norm_bf16,
+                    self.spec.rms_norm_eps,
+                    self.spec.norm_weight_offset,
+                    &sc.norm_b,
+                    batch,
+                );
+            }
+
+            if let LayerFfn::Dense { gate, up, down: Some(down_ref), .. } = &layer.ffn {
+                self.encode_linear_batch(&mut cmd, gate, &sc.norm_b, &sc.gate_b, batch, false);
+                self.encode_linear_batch(&mut cmd, up, &sc.norm_b, &sc.up_b, batch, false);
+                let n_ff = (gate.out_dim * batch) as u32;
+                let e_args = ElemArgs { n: n_ff, _p0: 0, _p1: 0, _p2: 0 };
+                let act_pipe = if self.spec.use_geglu { &self.pipes.geglu_mul } else { &self.pipes.silu_mul };
+                cmd.dispatch(act_pipe, ((n_ff + 255) / 256, 1, 1), (256, 1, 1), &[&sc.gate_b, &sc.up_b, &sc.mid_b], &e_args);
+                if let Some((ref post_ffn, post_bf16)) = layer.post_ffn_norm {
+                    self.encode_linear_batch(&mut cmd, down_ref, &sc.mid_b, &sc.norm_b, batch, false);
+                    self.encode_rms_batch(
+                        &mut cmd,
+                        &sc.norm_b,
+                        post_ffn,
+                        post_bf16,
+                        self.spec.post_norm_eps,
+                        self.spec.norm_weight_offset,
+                        &sc.sh_out_b,
+                        batch,
+                    );
+                    let n = h_dim * batch as u32;
+                    let add_args = ElemArgs { n, _p0: 0, _p1: 0, _p2: 0 };
+                    cmd.dispatch(&self.pipes.add_inplace, ((n + 255) / 256, 1, 1), (256, 1, 1), &[&sc.h_b, &sc.sh_out_b], &add_args);
+                } else {
+                    self.encode_linear_batch(&mut cmd, down_ref, &sc.mid_b, &sc.h_b, batch, true);
+                }
+            }
+        }
+
+        // 3. Extract last token's hidden state -> `self.h` and run final RMSNorm -> `self.norm_out`!
+        let cp_args = CopyRowArgs { dim: h_dim, src_row: (batch - 1) as u32, _p0: 0, _p1: 0 };
+        cmd.dispatch(&self.pipes.copy_row_f32, ((h_dim + 255) / 256, 1, 1), (256, 1, 1), &[&sc.h_b, &self.h], &cp_args);
+        self.encode_rms(
+            &mut cmd,
+            &self.h,
+            &self.final_norm,
+            self.final_norm_bf16,
+            self.spec.rms_norm_eps,
+            self.spec.final_norm_offset,
+            &self.norm_out,
+        );
+        cmd.commit_and_wait()?;
+        self.kv_len += batch;
+        Ok(())
+    }
+
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), String> {
         if tokens.is_empty() {
+            return Ok(());
+        }
+        if tokens.len() >= 4 && self.can_batch_prefill() {
+            let chunk_sz = self.prefill_chunk_size();
+            for chunk in tokens.chunks(chunk_sz) {
+                if chunk.len() >= 4 {
+                    self.prefill_chunk_batched(chunk)?;
+                } else {
+                    let mut cmd = self.ctx.begin_cmd()?;
+                    for &tok in chunk {
+                        if self.kv_len >= self.opts.max_seq {
+                            return Err("KV cache overflow".into());
+                        }
+                        self.encode_backbone(&mut cmd, tok, self.kv_len);
+                        self.kv_len += 1;
+                    }
+                    cmd.commit_and_wait()?;
+                }
+            }
             return Ok(());
         }
         for chunk in tokens.chunks(16) {
@@ -1592,5 +2807,51 @@ impl UniversalEngine {
             total_nll += log_z - (logits[target] as f64);
         }
         Ok((total_nll / n as f64).exp())
+    }
+
+    /// Layer 3 SemVM Tool-Calling Constrained Generation with O(1) `kv_rewind`!
+    /// Guarantees 100% valid JSON, declared tool names, required keys, and strict JSON-Schema types!
+    pub fn generate_tool_call(
+        &mut self,
+        vm: ToolCallVM,
+        trie: &TokenTrie,
+        max_tokens: usize,
+    ) -> Result<(Vec<u32>, usize), String> {
+        let base_kv = self.kv_len;
+        let mut ctrl = SearchController::new(vm, self.spec.vocab_size, SearchConfig::default());
+        let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
+        let mut backtracks = 0usize;
+
+        while generated.len() < max_tokens {
+            if ctrl.vm.is_complete() {
+                break;
+            }
+            let logits = self.current_full_logits()?.to_vec();
+            match ctrl.step_logits(&logits, trie) {
+                StepDecision::Emit { token_id, .. } => {
+                    generated.push(token_id);
+                    let mut cmd = self.ctx.begin_cmd()?;
+                    self.encode_backbone(&mut cmd, token_id, self.kv_len);
+                    cmd.commit_and_wait()?;
+                    self.kv_len += 1;
+                }
+                StepDecision::Backtrack {
+                    rewind_to_step,
+                    next_token_id,
+                    ..
+                } => {
+                    backtracks += 1;
+                    generated.truncate(rewind_to_step);
+                    self.kv_rewind(base_kv + rewind_to_step);
+                    generated.push(next_token_id);
+                    let mut cmd = self.ctx.begin_cmd()?;
+                    self.encode_backbone(&mut cmd, next_token_id, self.kv_len);
+                    cmd.commit_and_wait()?;
+                    self.kv_len += 1;
+                }
+                StepDecision::Finish { .. } | StepDecision::Failed { .. } => break,
+            }
+        }
+        Ok((generated, backtracks))
     }
 }

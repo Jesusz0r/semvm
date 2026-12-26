@@ -1,0 +1,19 @@
+=== 1. Qwen2.5-Coder-1.5B Prefill Head-to-Head (128 / 1024 / 4096 tok) ===
+[semvm-native universal] type=qwen2 | kv=fp16 (56.0MB) | load=563.4ms | prefill=112 tok (178.7ms, 626.7 t/s) | decode=16 tok (95.16 t/s) | spectral=false | sparse_a=0.00 | metal=922.5MB | rss=1829.5MB
+[semvm-native universal] type=qwen2 | kv=rht4 (14.5MB) | load=149.5ms | prefill=112 tok (154.7ms, 724.2 t/s) | decode=16 tok (96.12 t/s) | spectral=false | sparse_a=0.00 | metal=880.9MB | rss=1788.4MB
+[semvm-native universal] type=qwen2 | kv=fp16 (56.0MB) | load=146.0ms | prefill=1008 tok (1171.0ms, 860.8 t/s) | decode=16 tok (88.04 t/s) | spectral=false | sparse_a=0.00 | metal=922.5MB | rss=1829.4MB
+[semvm-native universal] type=qwen2 | kv=rht4 (14.5MB) | load=141.4ms | prefill=1008 tok (1229.2ms, 820.0 t/s) | decode=16 tok (86.01 t/s) | spectral=false | sparse_a=0.00 | metal=880.9MB | rss=1787.8MB
+[semvm-native universal] type=qwen2 | kv=fp16 (126.0MB) | load=143.8ms | prefill=4032 tok (5903.1ms, 683.0 t/s) | decode=16 tok (64.64 t/s) | spectral=false | sparse_a=0.00 | metal=992.5MB | rss=1899.5MB
+[semvm-native universal] type=qwen2 | kv=rht4 (32.5MB) | load=140.6ms | prefill=4032 tok (6407.3ms, 629.3 t/s) | decode=16 tok (61.03 t/s) | spectral=false | sparse_a=0.00 | metal=899.8MB | rss=1806.7MB
+
+=== 2. Qwen2.5-Coder-1.5B 32K Context Capacity Check (Centered-RHT-Q4 & RHT-Q2) ===
+
+    while left <= right:
+        mid
+
+[semvm-native universal] type=qwen2 | kv=rht4 (231.0MB) | load=166.2ms | prefill=7 tok (58.3ms, 120.1 t/s) | decode=24 tok (94.54 t/s) | spectral=false | sparse_a=0.00 | metal=1097.5MB | rss=2004.5MB
+
+    while low <= high:
+       
+
+[semvm-native universal] type=qwen2 | kv=rht2 (119.0MB) | load=149.1ms | prefill=7 tok (60.7ms, 115.4 t/s) | decode=24 tok (94.40 t/s) | spectral=false | sparse_a=0.00 | metal=985.5MB | rss=1892.4MB

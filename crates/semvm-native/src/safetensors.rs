@@ -80,7 +80,8 @@ impl TensorMeta {
 struct MmapFile {
     ptr: *mut u8,
     len: usize,
-    _file: File,
+    file: File,
+    use_nocache_pread: bool,
 }
 
 unsafe impl Send for MmapFile {}
@@ -91,6 +92,7 @@ impl MmapFile {
         const PROT_READ: i32 = 0x1;
         const MAP_PRIVATE: i32 = 0x2;
         const MAP_FAILED: *mut std::ffi::c_void = !0usize as *mut std::ffi::c_void;
+        const F_NOCACHE: i32 = 48; // macOS direct-I/O flag: bypasses UBC page-cache duplication!
         extern "C" {
             fn mmap(
                 addr: *mut std::ffi::c_void,
@@ -100,6 +102,7 @@ impl MmapFile {
                 fd: i32,
                 offset: i64,
             ) -> *mut std::ffi::c_void;
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         }
         let file = File::open(path).map_err(|e| format!("open {:?}: {}", path, e))?;
         let len = file
@@ -109,20 +112,51 @@ impl MmapFile {
         if len == 0 {
             return Err(format!("empty safetensors file {:?}", path));
         }
-        let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+        // For large shards (> 1 GB), bypass macOS page cache via F_NOCACHE + pread directly into MTLBuffer
+        // so loading a 15-20 GB model never creates a 35 GB double-buffered UBC+MTLBuffer RAM spike!
+        let use_nocache_pread = len > (1024 * 1024 * 1024);
+        if use_nocache_pread {
+            unsafe { fcntl(file.as_raw_fd(), F_NOCACHE, 1) };
+        }
+        let map_len = if use_nocache_pread { len.min(16 * 1024 * 1024) } else { len };
+        let ptr = unsafe { mmap(std::ptr::null_mut(), map_len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
         if ptr == MAP_FAILED {
             return Err(format!("mmap failed on {:?}", path));
         }
         Ok(Self {
             ptr: ptr as *mut u8,
-            len,
-            _file: file,
+            len: map_len,
+            file,
+            use_nocache_pread,
         })
     }
 
     #[inline]
     fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    fn read_exact_at(&self, offset: usize, dst: *mut u8, len: usize) -> Result<(), String> {
+        extern "C" {
+            fn pread(fd: i32, buf: *mut std::ffi::c_void, count: usize, offset: i64) -> isize;
+        }
+        let fd = self.file.as_raw_fd();
+        let mut done = 0usize;
+        while done < len {
+            let n = unsafe {
+                pread(
+                    fd,
+                    dst.add(done) as *mut std::ffi::c_void,
+                    len - done,
+                    (offset + done) as i64,
+                )
+            };
+            if n <= 0 {
+                return Err(format!("pread failed at offset {} (read {})", offset + done, n));
+            }
+            done += n as usize;
+        }
+        Ok(())
     }
 }
 
@@ -213,11 +247,21 @@ impl SafetensorsFile {
     }
 
     pub fn load_metal(&self, ctx: &MetalCtx, name: &str) -> Result<(TensorMeta, MetalBuf), String> {
-        let (meta, bytes) = self.tensor_bytes(name)?;
-        let mut buf = ctx.alloc_uninit(bytes.len())?;
-        if !bytes.is_empty() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr(), bytes.len());
+        let meta = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("tensor '{}' not found", name))?;
+        let nbytes = meta.data_end - meta.data_start;
+        let mut buf = ctx.alloc_uninit(nbytes)?;
+        if nbytes > 0 {
+            let file_off = self.data_base + meta.data_start;
+            if self.mmap.use_nocache_pread {
+                self.mmap.read_exact_at(file_off, buf.as_mut_ptr(), nbytes)?;
+            } else {
+                let bytes = &self.mmap.bytes()[file_off..file_off + nbytes];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr(), nbytes);
+                }
             }
         }
         Ok((meta.clone(), buf))

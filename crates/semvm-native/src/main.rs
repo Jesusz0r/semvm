@@ -3,6 +3,8 @@
 //! Supports Dense models (`Qwen2.5-Coder-1.5B`) AND Beyond-RAM MoE models (`Qwen3.5-35B-A3B`).
 
 mod compiler;
+mod gguf;
+mod jinja;
 mod json;
 mod memory;
 mod metal;
@@ -30,7 +32,7 @@ use crate::qwen35::{plan_qwen35_profile, Qwen35Engine, Qwen35Options};
 use crate::server::{run_server, ServeConfig};
 use crate::sqlite::{sqlite_version, SqliteDb};
 use crate::tokenizer::BpeTokenizer;
-use crate::universal::{ModelSpec, UniversalEngine, UniversalOptions};
+use crate::universal::{KvCacheMode, ModelSpec, UniversalEngine, UniversalOptions};
 
 const HELD_OUT_DIJKSTRA: &str = "def dijkstra(graph, start):
     import heapq
@@ -57,8 +59,9 @@ fn print_usage() {
 USAGE:
   semvm-native inspect [model_dir]
   semvm-native compile <model_dir> --mode rht_q2|rht_q3|q4
-  semvm-native serve   <model_dir> [--host 127.0.0.1] [--port 8080] [--ctx-size 4096] [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--sparse-alpha F] [--no-spectral] [--universal]
-  semvm-native run     <model_dir> --prompt <text> [--max-tokens N] [--ctx-size N] [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--sparse-alpha F] [--no-spectral] [--universal] [--chat]
+  semvm-native serve   <model_dir> [--host 127.0.0.1] [--port 8080] [--ctx-size 4096] [--kv-cache auto|fp32|fp16|q8|rht4|rht2] [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--sparse-alpha F] [--no-spectral] [--universal]
+  semvm-native run     <model_dir> --prompt <text> [--max-tokens N] [--ctx-size N] [--kv-cache auto|fp32|fp16|q8|rht4|rht2] [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--sparse-alpha F] [--no-spectral] [--universal] [--chat]
+  semvm-native kv-bench <model_dir> [--ctx-size 4096] [--kv-cache fp16,q8,rht4,rht2] [--niah-len 2048]
   semvm-native parity  <model_dir> --prompt <text> [--max-tokens N]
   semvm-native sql     <model_dir> [--db <path.db>] --question <text> [--max-tokens N]
   semvm-native memory  <store_base> <write key val | recall key | bench N>
@@ -77,8 +80,12 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
-fn detect_model_type(dir: &Path) -> Result<String, String> {
-    let txt = std::fs::read_to_string(dir.join("config.json"))
+fn detect_model_type(path: &Path) -> Result<String, String> {
+    if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("gguf") {
+        let gf = crate::gguf::GgufFile::open(path)?;
+        return Ok(format!("gguf:{}", gf.arch()));
+    }
+    let txt = std::fs::read_to_string(path.join("config.json"))
         .map_err(|e| format!("read config.json: {}", e))?;
     let j = Json::parse(&txt)?;
     Ok(j.get("model_type")
@@ -109,7 +116,9 @@ fn cmd_inspect(model_dir: Option<&Path>) -> Result<(), String> {
     if let Some(dir) = model_dir {
         let mtype = detect_model_type(dir)?;
         let mut total_bytes = 0u64;
-        if let Ok(rd) = std::fs::read_dir(dir) {
+        if dir.is_file() {
+            total_bytes = dir.metadata().map(|m| m.len()).unwrap_or(0);
+        } else if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
                 if e.path().extension().and_then(|s| s.to_str()) == Some("safetensors") {
                     total_bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
@@ -165,7 +174,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let use_chat = has_flag(args, "--chat");
 
     let t_start = Instant::now();
-    let tok = BpeTokenizer::from_dir(&dir)?;
+    let tok = BpeTokenizer::from_path(&dir)?;
 
     if mtype == "qwen3_5_moe" {
         let profile = arg_val(args, "--profile").unwrap_or_else(|| "auto".into());
@@ -235,7 +244,13 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
+    let kv_mode = if let Some(km) = arg_val(args, "--kv-cache") {
+        KvCacheMode::parse(&km)?
+    } else {
+        KvCacheMode::Auto
+    };
     let use_universal = has_flag(args, "--universal")
+        || arg_val(args, "--kv-cache").is_some()
         || (mtype != "qwen2" && mtype != "qwen3_5_moe");
     if use_universal {
         let ctx_size: usize = arg_val(args, "--ctx-size").and_then(|s| s.parse().ok()).unwrap_or(2048);
@@ -248,10 +263,15 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 sparse_alpha,
                 use_spectral_head: use_spectral,
                 slab_manifest: slab_opt,
+                kv_mode,
             },
         )?;
         let prompt = if use_chat {
-            tok.format_chat("You are a concise expert assistant.", &prompt_raw, false)
+            let msgs = vec![
+                Json::parse("{\"role\":\"system\",\"content\":\"You are a concise expert assistant.\"}")?,
+                Json::parse(&format!("{{\"role\":\"user\",\"content\":{}}}", crate::jinja::Val::Str(prompt_raw.clone()).to_json_string()))?,
+            ];
+            tok.apply_chat_template(&msgs, None, true, false)
         } else {
             prompt_raw
         };
@@ -278,8 +298,10 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         let dec_s = td.elapsed().as_secs_f64();
         println!("{}", tok.decode(&out_ids, true));
         eprintln!(
-            "\n[semvm-native universal] type={} | load={:.1}ms | prefill={} tok ({:.1}ms, {:.1} t/s) | decode={} tok ({:.2} t/s) | spectral={} | sparse_a={:.2} | metal={:.1}MB | rss={:.1}MB",
+            "\n[semvm-native universal] type={} | kv={} ({:.1}MB) | load={:.1}ms | prefill={} tok ({:.1}ms, {:.1} t/s) | decode={} tok ({:.2} t/s) | spectral={} | sparse_a={:.2} | metal={:.1}MB | rss={:.1}MB",
             engine.spec.model_type,
+            engine.active_kv_mode.name(),
+            engine.kv_cache_bytes as f64 / (1024.0 * 1024.0),
             engine.load_ms,
             ids.len(),
             prefill_ms,
@@ -295,13 +317,14 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
 
     // Default fast-path: Dense Qwen2 (with Layer 1 Adaptive-RMS + SpectralLMHead)
+    let ctx_size: usize = arg_val(args, "--ctx-size").and_then(|s| s.parse().ok()).unwrap_or(2048);
     let sparse_alpha: f32 = arg_val(args, "--sparse-alpha")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0.0);
     let mut engine = Qwen2Engine::load(
         &dir,
         Qwen2Options {
-            max_seq: 2048,
+            max_seq: ctx_size,
             sparse_alpha,
             use_spectral_head: use_spectral,
         },
@@ -548,7 +571,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let max_tokens: usize = arg_val(args, "--max-tokens")
         .and_then(|s| s.parse().ok())
         .unwrap_or(if mtype == "qwen3_5_moe" { 64 } else { 128 });
-    let tok = BpeTokenizer::from_dir(&dir)?;
+    let tok = BpeTokenizer::from_path(&dir)?;
 
     if mtype == "qwen3_5_moe" {
         let profile = arg_val(args, "--profile").unwrap_or_else(|| "fast".into());
@@ -631,6 +654,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         let use_spectral = !has_flag(args, "--no-spectral");
         let do_ppl = has_flag(args, "--ppl");
         let slab_opt = arg_val(args, "--slab-manifest").map(PathBuf::from);
+        let kv_mode = if let Some(km) = arg_val(args, "--kv-cache") {
+            KvCacheMode::parse(&km)?
+        } else {
+            KvCacheMode::Auto
+        };
         let mut engine = UniversalEngine::load(
             &dir,
             UniversalOptions {
@@ -638,6 +666,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 sparse_alpha,
                 use_spectral_head: use_spectral,
                 slab_manifest: slab_opt,
+                kv_mode,
             },
         )?;
         let ppl_val = if do_ppl {
@@ -743,6 +772,11 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         .or_else(|| arg_val(args, "--num-ctx"))
         .and_then(|s| s.parse().ok())
         .unwrap_or(4096);
+    let kv_mode = if let Some(km) = arg_val(args, "--kv-cache") {
+        KvCacheMode::parse(&km)?
+    } else {
+        KvCacheMode::Auto
+    };
     let profile = arg_val(args, "--profile").unwrap_or_else(|| "auto".into());
     let ram_budget_gb = arg_val(args, "--ram-budget").and_then(|s| s.parse::<f64>().ok());
     let sparse_alpha: f32 = arg_val(args, "--sparse-alpha").and_then(|s| s.parse().ok()).unwrap_or(0.0);
@@ -754,6 +788,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             host,
             port,
             ctx_size,
+            kv_mode,
             profile,
             ram_budget_gb,
             sparse_alpha,
@@ -761,6 +796,128 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             force_universal,
         },
     )
+}
+
+fn cmd_kv_bench(args: &[String]) -> Result<(), String> {
+    if args.len() < 3 {
+        return Err("usage: semvm-native kv-bench <model_dir> [--ctx-size 4096] [--kv-cache fp16,q8,rht4,rht2] [--niah-len 2048]".into());
+    }
+    let dir = PathBuf::from(&args[2]);
+    let ctx_size: usize = arg_val(args, "--ctx-size").and_then(|s| s.parse().ok()).unwrap_or(4096);
+    let niah_len: usize = arg_val(args, "--niah-len").and_then(|s| s.parse().ok()).unwrap_or(2048);
+    let modes_str = arg_val(args, "--kv-cache").unwrap_or_else(|| "fp16,q8,rht4,rht2".into());
+    let mut modes = Vec::new();
+    for m in modes_str.split(',') {
+        modes.push(KvCacheMode::parse(m.trim())?);
+    }
+
+    let tok = BpeTokenizer::from_path(&dir)?;
+    // Build a real unseen code haystack from our own Rust codebase (guaranteed non-repetitive!)
+    let mut corpus = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/universal.rs"),
+    )
+    .unwrap_or_else(|_| HELD_OUT_DIJKSTRA.repeat(80));
+    while corpus.len() < niah_len * 6 {
+        corpus.push_str("\n// --- next section ---\n");
+        corpus.push_str(HELD_OUT_DIJKSTRA);
+    }
+    let corpus_ids = tok.encode(&corpus);
+
+    // Prepare 3 Needle-in-a-Haystack prompts at 10%, 50%, 90% depth!
+    let depths = [(10usize, "849271"), (50usize, "391604"), (90usize, "725183")];
+    let filler_unit = "def helper_step(values, offset):\n    acc = offset\n    for idx, item in enumerate(values):\n        acc += (item * (idx + 1)) % 97\n    return acc\n\n";
+    let unit_ids = tok.encode(filler_unit);
+    let n_units = (niah_len.saturating_sub(64) / unit_ids.len().max(1)).max(4);
+
+    println!("=== semvm-native Native KV-Cache Compression Benchmark ===");
+    println!("  Model: {} | ctx_size={} | NIAH target={} tok | Unseen PPL ctx=1024 -> 128 tok", dir.display(), ctx_size, niah_len);
+    println!("{:<8} | {:>8} | {:>9} | {:>10} | {:>10} | {:>8} | {}", "Mode", "KV RAM", "Metal", "Prefill", "Decode@ctx", "PPL", "NIAH (10%/50%/90%)");
+    println!("{}", "-".repeat(92));
+
+    for mode in modes {
+        let mut engine = UniversalEngine::load(
+            &dir,
+            UniversalOptions {
+                max_seq: ctx_size,
+                sparse_alpha: 0.0,
+                use_spectral_head: false,
+                slab_manifest: None,
+                kv_mode: mode,
+            },
+        )?;
+
+        // 1. NIAH at 10%, 50%, 90% depth + measure prefill & decode speed at full `niah_len`!
+        let mut niah_results = Vec::new();
+        let mut last_pf_tps = 0.0;
+        let mut last_dec_tps = 0.0;
+        for &(pct, secret) in &depths {
+            let split = (n_units * pct) / 100;
+            let mut prompt = String::new();
+            for _ in 0..split {
+                prompt.push_str(filler_unit);
+            }
+            prompt.push_str(&format!("\n# IMPORTANT SECRET: The vault access code for Project Hyperion is {}.\n", secret));
+            for _ in split..n_units {
+                prompt.push_str(filler_unit);
+            }
+            prompt.push_str("\n# Question: What is the vault access code for Project Hyperion?\n# Answer: The vault access code for Project Hyperion is ");
+            let pids = tok.encode(&prompt);
+            engine.reset_kv();
+            let tp = Instant::now();
+            engine.prefill(&pids)?;
+            let pf_s = tp.elapsed().as_secs_f64();
+            last_pf_tps = pids.len() as f64 / pf_s.max(1e-6);
+
+            let td = Instant::now();
+            let logits = engine.current_full_logits()?;
+            let mut cur = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
+            let mut gen = vec![cur];
+            for _ in 1..16 {
+                if tok.is_eos(cur) { break; }
+                cur = engine.step_greedy(cur)?;
+                gen.push(cur);
+            }
+            let dec_s = td.elapsed().as_secs_f64();
+            last_dec_tps = gen.len() as f64 / dec_s.max(1e-6);
+            let ans = tok.decode(&gen, true);
+            niah_results.push(if ans.contains(secret) { "PASS" } else { "FAIL" });
+        }
+
+        // 2. Truly unseen long-context PPL (prefill 1024 unseen Rust tokens, eval next 128 unseen tokens!)
+        let ppl_ctx = 1024usize.min(corpus_ids.len().saturating_sub(129)).min(ctx_size.saturating_sub(129));
+        let eval_n = 128usize.min(corpus_ids.len().saturating_sub(ppl_ctx + 1));
+        engine.reset_kv();
+        engine.prefill(&corpus_ids[..ppl_ctx])?;
+        let mut total_nll = 0.0f64;
+        for i in 0..eval_n {
+            let logits = if i == 0 {
+                engine.current_full_logits()?
+            } else {
+                let prev = corpus_ids[ppl_ctx + i - 1];
+                engine.prefill(&[prev])?;
+                engine.current_full_logits()?
+            };
+            let target = corpus_ids[ppl_ctx + i] as usize;
+            let mut mx = f32::NEG_INFINITY;
+            for &v in logits { if v > mx { mx = v; } }
+            let mut se = 0.0f64;
+            for &v in logits { se += ((v - mx) as f64).exp(); }
+            total_nll += (mx as f64) + se.ln() - (logits[target] as f64);
+        }
+        let ppl = (total_nll / eval_n.max(1) as f64).exp();
+
+        println!(
+            "{:<8} | {:>5.1} MB | {:>6.1} MB | {:>7.1} t/s | {:>7.2} t/s | {:>8.4} | {}/{}/{}",
+            engine.active_kv_mode.name(),
+            engine.kv_cache_bytes as f64 / (1024.0 * 1024.0),
+            engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0),
+            last_pf_tps,
+            last_dec_tps,
+            ppl,
+            niah_results[0], niah_results[1], niah_results[2],
+        );
+    }
+    Ok(())
 }
 
 fn cmd_compile(args: &[String]) -> Result<(), String> {
@@ -800,6 +957,7 @@ fn main() {
         "sql" => cmd_sql(&args),
         "memory" => cmd_memory(&args),
         "bench" => cmd_bench(&args),
+        "kv-bench" => cmd_kv_bench(&args),
         _ => {
             print_usage();
             Err(format!("unknown subcommand '{}'", args[1]))
@@ -1011,5 +1169,93 @@ mod tests {
             assert_eq!(slab_len, 4 * man.record_bytes);
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn jinja2_renders_qwen2_muse_glimmer_and_gguf_templates() {
+        let msgs = vec![
+            Json::parse(r#"{"role":"system","content":"You are concise."}"#).unwrap(),
+            Json::parse(r#"{"role":"user","content":"What is 2+2?"}"#).unwrap(),
+        ];
+        let tools = vec![
+            Json::parse(r#"{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}}}"#).unwrap(),
+        ];
+
+        // 1. Real Qwen2.5 template with tools!
+        let qwen_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/qwen2.5-coder-1.5b-4bit");
+        if qwen_dir.exists() {
+            let tok = BpeTokenizer::from_dir(&qwen_dir).unwrap();
+            assert!(tok.chat_template.is_some(), "Qwen2.5 Jinja2 template should parse cleanly");
+            let rendered = tok.apply_chat_template(&msgs, Some(&tools), true, false);
+            assert!(rendered.contains("<|im_start|>system\nYou are concise."), "got: {:?}", rendered);
+            assert!(rendered.contains("<tools>"), "got: {:?}", rendered);
+            assert!(rendered.contains("get_weather"), "got: {:?}", rendered);
+            assert!(rendered.trim_end_matches('\n').ends_with("<|im_start|>assistant"), "got: {:?}", rendered);
+        }
+
+        // 2. Real 290-line Meta Muse-Glimmer-1.5-30B chat_template.jinja (macros + namespaces + tools + <|eot|>!)
+        let glimmer_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/muse-glimmer-1.5-30b-4bit");
+        if glimmer_dir.exists() {
+            let tok = BpeTokenizer::from_dir(&glimmer_dir).unwrap();
+            assert!(tok.chat_template.is_some(), "Muse-Glimmer 290-line Jinja2 template should parse cleanly");
+            // Verify <|eot|> and <|eom|> are registered as EOS stop tokens!
+            let eot_ids = tok.encode("<|eot|>");
+            assert!(!eot_ids.is_empty() && tok.is_eos(eot_ids[0]), "Muse-Glimmer <|eot|> must be EOS!");
+            let rendered = tok.apply_chat_template(&msgs, Some(&tools), true, false);
+            assert!(rendered.contains("<|begin_of_text|><|start|>system<|message|>"));
+            assert!(rendered.contains("get_weather"));
+            assert!(rendered.contains("<|start|>user<|message|>What is 2+2?<|eot|>"));
+            assert!(rendered.ends_with("<|start|>assistant"));
+        }
+
+        // 3. Real Qwen3-1.7B-Q4_K_M.gguf embedded metadata + tokenizer + Jinja2 template!
+        let gguf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/gguf/Qwen3-1.7B-Q4_K_M.gguf");
+        if gguf_path.exists() {
+            let gf = crate::gguf::GgufFile::open(&gguf_path).unwrap();
+            assert_eq!(gf.arch(), "qwen3");
+            let spec = gf.build_model_spec().unwrap();
+            assert_eq!(spec.num_hidden_layers, 28);
+            let tok = gf.build_tokenizer().unwrap();
+            assert!(tok.chat_template.is_some(), "GGUF embedded Jinja2 template should parse cleanly");
+            let rendered = tok.apply_chat_template(&msgs, Some(&tools), true, false);
+            assert!(rendered.contains("<|im_start|>user\nWhat is 2+2?<|im_end|>"));
+            assert!(rendered.contains("get_weather"));
+        }
+    }
+
+    #[test]
+    fn semvm_tool_call_vm_enforces_schema_and_types() {
+        use semvm_core::tool_vm::{ParamType, ToolCallVM, ToolParam, ToolSpec};
+        use semvm_core::vm::SemanticVM;
+
+        let specs = vec![ToolSpec {
+            name: "get_weather".into(),
+            params: vec![
+                ToolParam { name: "city".into(), ptype: ParamType::String, required: true },
+                ToolParam { name: "days".into(), ptype: ParamType::Integer, required: true },
+                ToolParam { name: "unit".into(), ptype: ParamType::Enum(vec!["celsius".into(), "fahrenheit".into()]), required: false },
+            ],
+        }];
+
+        // Valid tool call passes completely!
+        let mut vm = ToolCallVM::new(specs.clone(), "<tool_call>\n", "\n</tool_call>");
+        vm.advance_bytes(b"<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\", \"days\": 3, \"unit\": \"celsius\"}}\n</tool_call>").unwrap();
+        assert!(vm.is_complete());
+
+        // Hallucinated tool name is REJECTED!
+        let mut bad_name = ToolCallVM::new(specs.clone(), "", "");
+        assert!(bad_name.advance_bytes(b"{\"name\": \"delete_db\"").is_err());
+
+        // Type mismatch (string passed for integer `days`) is REJECTED!
+        let mut bad_type = ToolCallVM::new(specs.clone(), "", "");
+        assert!(bad_type.advance_bytes(b"{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\", \"days\": \"three\"}").is_err());
+
+        // Missing required key `days` before `}` is REJECTED!
+        let mut missing_req = ToolCallVM::new(specs.clone(), "", "");
+        assert!(missing_req.advance_bytes(b"{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\"}}").is_err());
+
+        // Invalid enum value is REJECTED!
+        let mut bad_enum = ToolCallVM::new(specs, "", "");
+        assert!(bad_enum.advance_bytes(b"{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\", \"days\": 2, \"unit\": \"kelvin\"}").is_err());
     }
 }

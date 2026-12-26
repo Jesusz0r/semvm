@@ -1,0 +1,28 @@
+<think>
+</think>
+
+```python
+import heapq
+
+def dijkstra(graph, start):
+    heap = [(0, start)]
+    dist = {start: 0}
+    visited = set()
+
+    while heap:
+        current_dist, current = heapq.heappop(heap)
+        if current in visited:
+            continue
+        visited.add(current)
+        for neighbor, weight in graph[current]:
+            if current not in dist or dist[neighbor] > current_dist + weight:
+
+
+[semvm-native universal] type=gguf:qwen3 | kv=rht4 (57.9MB) | load=766.0ms | prefill=35 tok (158.9ms, 220.3 t/s) | decode=96 tok (40.47 t/s) | spectral=false | sparse_a=0.00 | metal=1137.5MB | rss=1260.0MB
+=== semvm-native Native KV-Cache Compression Benchmark ===
+  Model: models/gguf/Qwen3-1.7B-Q4_K_M.gguf | ctx_size=4096 | NIAH target=1024 tok | Unseen PPL ctx=1024 -> 128 tok
+Mode     |   KV RAM |     Metal |    Prefill | Decode@ctx |      PPL | NIAH (10%/50%/90%)
+--------------------------------------------------------------------------------------------
+fp16     | 448.0 MB | 1527.6 MB |   590.7 t/s |   40.18 t/s |   1.3935 | PASS/PASS/PASS
+rht4     | 115.6 MB | 1195.2 MB |   548.1 t/s |   40.21 t/s |   1.3500 | PASS/PASS/PASS
+rht2     |  59.6 MB | 1140.2 MB |   532.0 t/s |   40.37 t/s |  33.1571 | FAIL/FAIL/PASS

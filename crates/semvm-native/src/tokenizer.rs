@@ -11,6 +11,7 @@ use std::path::Path;
 
 use semvm_core::trie::TokenTrie;
 
+use crate::jinja::JinjaTemplate;
 use crate::json::Json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,9 @@ pub struct BpeTokenizer {
     pub bos_id: Option<u32>,
     pub eos_id: u32,
     pub eos_ids: HashSet<u32>,
+    pub bos_str: String,
+    pub eos_str: String,
+    pub chat_template: Option<JinjaTemplate>,
     pub vocab_size: usize,
 }
 
@@ -153,6 +157,106 @@ fn detect_mode(json: &Json) -> (TokenizerMode, bool) {
 }
 
 impl BpeTokenizer {
+    pub fn from_path(path: &Path) -> Result<Self, String> {
+        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("gguf") {
+            let gf = crate::gguf::GgufFile::open(path)?;
+            return gf.build_tokenizer();
+        }
+        Self::from_dir(path)
+    }
+
+    pub fn from_gguf_parts(
+        mode: TokenizerMode,
+        chat_style: ChatStyle,
+        tokens: &[String],
+        merges_list: &[(String, String)],
+        scores: &[f32],
+        token_types: &[i32],
+        bos_id: Option<u32>,
+        eos_id: u32,
+        mut eos_ids: HashSet<u32>,
+        chat_template_src: Option<String>,
+    ) -> Self {
+        let (byte_encoder, byte_decoder) = build_byte_tables();
+        let vocab_size = tokens.len();
+        let mut vocab = HashMap::with_capacity(vocab_size);
+        let mut unigram_scores = HashMap::new();
+        let mut id_to_piece = Vec::with_capacity(vocab_size);
+        let mut id_to_bytes = Vec::with_capacity(vocab_size);
+        let mut special_tokens = Vec::new();
+        let mut special_ids = HashMap::new();
+
+        for (id, piece) in tokens.iter().enumerate() {
+            let uid = id as u32;
+            vocab.insert(piece.clone(), uid);
+            if let Some(&sc) = scores.get(id) {
+                unigram_scores.insert(piece.clone(), sc);
+            }
+            let is_ctrl = token_types.get(id).copied().unwrap_or(1) == 3
+                || (piece.starts_with("<|") && piece.ends_with("|>"))
+                || matches!(piece.as_str(), "<s>" | "</s>" | "<bos>" | "<eos>" | "<start_of_turn>" | "<end_of_turn>");
+            id_to_piece.push(piece.clone());
+            if is_ctrl {
+                special_tokens.push((piece.clone(), uid));
+                special_ids.insert(uid, piece.clone());
+                id_to_bytes.push(piece.as_bytes().to_vec());
+            } else {
+                id_to_bytes.push(decode_piece_bytes(piece, mode, &byte_decoder));
+            }
+        }
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let mut merges = HashMap::with_capacity(merges_list.len());
+        for (rank, (a, b)) in merges_list.iter().enumerate() {
+            merges.insert((a.clone(), b.clone()), rank as u32);
+        }
+
+        for tok in [
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<|end_of_text|>",
+            "<|eot_id|>",
+            "<|eot|>",
+            "<|eom_id|>",
+            "<|eom|>",
+            "<end_of_turn>",
+            "</s>",
+            "<eos>",
+        ] {
+            if let Some(&id) = vocab.get(tok) {
+                eos_ids.insert(id);
+            }
+        }
+        eos_ids.insert(eos_id);
+        let bos_str = bos_id
+            .and_then(|id| id_to_piece.get(id as usize).cloned())
+            .unwrap_or_default();
+        let eos_str = id_to_piece.get(eos_id as usize).cloned().unwrap_or_default();
+        let chat_template = chat_template_src.and_then(|src| JinjaTemplate::parse(&src).ok());
+
+        Self {
+            mode,
+            chat_style,
+            vocab,
+            unigram_scores,
+            id_to_piece,
+            id_to_bytes,
+            merges,
+            special_tokens,
+            special_ids,
+            byte_encoder,
+            byte_decoder,
+            add_prefix_space: mode != TokenizerMode::ByteLevelBpe,
+            bos_id,
+            eos_id,
+            eos_ids,
+            bos_str,
+            eos_str,
+            chat_template,
+            vocab_size,
+        }
+    }
+
     pub fn from_dir(model_dir: &Path) -> Result<Self, String> {
         let tok_path = model_dir.join("tokenizer.json");
         let txt = std::fs::read_to_string(&tok_path)
@@ -160,7 +264,7 @@ impl BpeTokenizer {
         let json = Json::parse(&txt)?;
         let mut tok = Self::from_json(&json)?;
 
-        // Enrich `bos_id`, `eos_ids`, and `chat_style` from `config.json` when present!
+        // Enrich `bos_id`, `eos_ids`, `chat_style`, and Jinja2 `chat_template`!
         if let Ok(cfg_txt) = std::fs::read_to_string(model_dir.join("config.json")) {
             if let Ok(cfg) = Json::parse(&cfg_txt) {
                 let tc = cfg.get("text_config").unwrap_or(&cfg);
@@ -170,6 +274,9 @@ impl BpeTokenizer {
                     .and_then(|x| x.as_usize())
                 {
                     tok.bos_id = Some(bos as u32);
+                    if let Some(p) = tok.id_to_piece.get(bos) {
+                        tok.bos_str = p.clone();
+                    }
                 }
                 if let Some(eos_val) = tc.get("eos_token_id").or_else(|| cfg.get("eos_token_id")) {
                     match eos_val {
@@ -204,6 +311,36 @@ impl BpeTokenizer {
                 } else if mtype.contains("qwen") || mtype.contains("glm") {
                     tok.chat_style = ChatStyle::ChatMl;
                 }
+            }
+        }
+        // Load exact Jinja2 chat_template from `chat_template.jinja` or `tokenizer_config.json`!
+        let mut tmpl_src: Option<String> = None;
+        if let Ok(s) = std::fs::read_to_string(model_dir.join("chat_template.jinja")) {
+            if !s.trim().is_empty() {
+                tmpl_src = Some(s);
+            }
+        }
+        if let Ok(tc_txt) = std::fs::read_to_string(model_dir.join("tokenizer_config.json")) {
+            if let Ok(tc_j) = Json::parse(&tc_txt) {
+                if let Some(eos_s) = tc_j.get("eos_token").and_then(|x| x.as_str()) {
+                    tok.eos_str = eos_s.to_string();
+                    if let Some(&id) = tok.vocab.get(eos_s) {
+                        tok.eos_ids.insert(id);
+                    }
+                }
+                if let Some(bos_s) = tc_j.get("bos_token").and_then(|x| x.as_str()) {
+                    tok.bos_str = bos_s.to_string();
+                }
+                if tmpl_src.is_none() {
+                    if let Some(ct) = tc_j.get("chat_template").and_then(|x| x.as_str()) {
+                        tmpl_src = Some(ct.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(src) = tmpl_src {
+            if let Ok(parsed) = JinjaTemplate::parse(&src) {
+                tok.chat_template = Some(parsed);
             }
         }
         Ok(tok)
@@ -303,8 +440,11 @@ impl BpeTokenizer {
         for tok in [
             "<|im_end|>",
             "<|endoftext|>",
+            "<|end_of_text|>",
             "<|eot_id|>",
+            "<|eot|>",
             "<|eom_id|>",
+            "<|eom|>",
             "<end_of_turn>",
             "</s>",
             "<eos>",
@@ -316,9 +456,11 @@ impl BpeTokenizer {
         }
         let eos_id = vocab
             .get("<|im_end|>")
+            .or_else(|| vocab.get("<|eot|>"))
             .or_else(|| vocab.get("<|eot_id|>"))
             .or_else(|| vocab.get("<end_of_turn>"))
             .or_else(|| vocab.get("</s>"))
+            .or_else(|| vocab.get("<|end_of_text|>"))
             .or_else(|| vocab.get("<|endoftext|>"))
             .copied()
             .unwrap_or(0);
@@ -329,6 +471,11 @@ impl BpeTokenizer {
             .or_else(|| vocab.get("<bos>"))
             .or_else(|| vocab.get("<s>"))
             .copied();
+
+        let bos_str = bos_id
+            .and_then(|id| id_to_piece.get(id as usize).cloned())
+            .unwrap_or_default();
+        let eos_str = id_to_piece.get(eos_id as usize).cloned().unwrap_or_default();
 
         let chat_style = if vocab.contains_key("<|im_start|>") {
             ChatStyle::ChatMl
@@ -358,6 +505,9 @@ impl BpeTokenizer {
             bos_id,
             eos_id,
             eos_ids,
+            bos_str,
+            eos_str,
+            chat_template: None,
             vocab_size,
         })
     }
@@ -476,6 +626,64 @@ impl BpeTokenizer {
                 }
             }
             pos = chunk_end;
+        }
+        out
+    }
+
+    /// Apply exact model `chat_template` (via native Jinja2 AST evaluator) if available,
+    /// falling back gracefully to family-aware chat formatting!
+    pub fn apply_chat_template(
+        &self,
+        messages: &[Json],
+        tools: Option<&[Json]>,
+        add_generation_prompt: bool,
+        enable_thinking: bool,
+    ) -> String {
+        if let Some(ref tmpl) = self.chat_template {
+            if let Ok(rendered) = tmpl.render_chat(
+                messages,
+                tools,
+                &self.bos_str,
+                &self.eos_str,
+                add_generation_prompt,
+                enable_thinking,
+            ) {
+                return rendered;
+            }
+        }
+        // Fallback: family-aware concatenation
+        let mut sys = String::new();
+        let mut turns: Vec<(String, String)> = Vec::new();
+        for m in messages {
+            let role = m.get("role").and_then(|x| x.as_str()).unwrap_or("user");
+            let content = m.get("content").and_then(|x| x.as_str()).unwrap_or("");
+            if role == "system" {
+                if !sys.is_empty() { sys.push('\n'); }
+                sys.push_str(content);
+            } else {
+                turns.push((role.to_string(), content.to_string()));
+            }
+        }
+        let dt = !enable_thinking && self.has_token("<think>");
+        if turns.len() == 1 && turns[0].0 == "user" {
+            return self.format_chat(
+                if sys.is_empty() { "You are a helpful assistant." } else { &sys },
+                &turns[0].1,
+                dt,
+            );
+        }
+        let mut out = String::new();
+        if !sys.is_empty() {
+            out.push_str(&format!("<|im_start|>system\n{}<|im_end|>\n", sys));
+        }
+        for (role, content) in turns {
+            out.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", role, content));
+        }
+        if add_generation_prompt {
+            out.push_str("<|im_start|>assistant\n");
+            if dt {
+                out.push_str("<think>\n\n</think>\n\n");
+            }
         }
         out
     }

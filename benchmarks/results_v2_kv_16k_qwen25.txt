@@ -1,0 +1,8 @@
+=== semvm-native Native KV-Cache Compression Benchmark ===
+  Model: models/qwen2.5-coder-1.5b-4bit | ctx_size=16384 | NIAH target=4096 tok | Unseen PPL ctx=1024 -> 128 tok
+Mode     |   KV RAM |     Metal |    Prefill | Decode@ctx |      PPL | NIAH (10%/50%/90%)
+--------------------------------------------------------------------------------------------
+fp16     | 448.0 MB | 1314.5 MB |   685.1 t/s |   68.66 t/s |   1.8886 | PASS/PASS/PASS
+q8       | 227.5 MB | 1094.0 MB |   648.6 t/s |   65.47 t/s |   1.8981 | PASS/PASS/PASS
+rht4     | 115.5 MB |  982.0 MB |   604.9 t/s |   60.40 t/s |   1.8887 | PASS/PASS/PASS
+rht2     |  59.5 MB |  926.0 MB |   587.0 t/s |   61.93 t/s |   1.9810 | PASS/PASS/PASS

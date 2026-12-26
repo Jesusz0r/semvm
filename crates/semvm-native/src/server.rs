@@ -20,18 +20,22 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use semvm_core::tool_vm::{ParamType, ToolCallVM, ToolParam, ToolSpec};
+use semvm_core::trie::TokenTrie;
+
 use crate::json::Json;
 use crate::metal::process_rss_bytes;
 use crate::qwen2::{Qwen2Engine, Qwen2Options};
 use crate::qwen35::{Qwen35Engine, Qwen35Options};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::tokenizer::BpeTokenizer;
-use crate::universal::{UniversalEngine, UniversalOptions};
+use crate::universal::{KvCacheMode, UniversalEngine, UniversalOptions};
 
 pub struct ServeConfig {
     pub host: String,
     pub port: u16,
     pub ctx_size: usize,
+    pub kv_mode: KvCacheMode,
     pub profile: String,
     pub ram_budget_gb: Option<f64>,
     pub sparse_alpha: f32,
@@ -136,10 +140,89 @@ struct ServerState {
     model_type: String,
     ctx_size: usize,
     tok: BpeTokenizer,
+    trie: Option<TokenTrie>,
     backend: LoadedBackend,
     cached_tokens: Vec<u32>,
     total_requests: u64,
     total_gen_tokens: u64,
+}
+
+fn parse_tool_specs(tools_json: &[Json], force_name: Option<&str>) -> Vec<ToolSpec> {
+    let mut specs = Vec::new();
+    for item in tools_json {
+        let f = item.get("function").unwrap_or(item);
+        let Some(name) = f.get("name").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        if let Some(req_name) = force_name {
+            if name != req_name {
+                continue;
+            }
+        }
+        let mut required_set = std::collections::HashSet::new();
+        if let Some(req_arr) = f
+            .get("parameters")
+            .and_then(|p| p.get("required"))
+            .and_then(|x| x.as_arr())
+        {
+            for r in req_arr {
+                if let Some(rs) = r.as_str() {
+                    required_set.insert(rs.to_string());
+                }
+            }
+        }
+        let mut params = Vec::new();
+        if let Some(props) = f
+            .get("parameters")
+            .and_then(|p| p.get("properties"))
+            .and_then(|x| x.as_obj())
+        {
+            let mut keys: Vec<&String> = props.keys().collect();
+            keys.sort();
+            for k in keys {
+                let pv = &props[k];
+                let ptype = if let Some(en) = pv.get("enum").and_then(|x| x.as_arr()) {
+                    let vals: Vec<String> = en
+                        .iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect();
+                    if vals.is_empty() { ParamType::String } else { ParamType::Enum(vals) }
+                } else {
+                    match pv.get("type").and_then(|x| x.as_str()).unwrap_or("string") {
+                        "integer" => ParamType::Integer,
+                        "number" => ParamType::Number,
+                        "boolean" => ParamType::Boolean,
+                        _ => ParamType::String,
+                    }
+                };
+                params.push(ToolParam {
+                    name: k.clone(),
+                    ptype,
+                    required: required_set.contains(k),
+                });
+            }
+        }
+        specs.push(ToolSpec {
+            name: name.to_string(),
+            params,
+        });
+    }
+    specs
+}
+
+fn extract_tool_call_json(raw: &str) -> Option<(String, String)> {
+    let inner = if let Some(s) = raw.find("<tool_call>") {
+        let rest = &raw[s + 11..];
+        let end = rest.find("</tool_call>").unwrap_or(rest.len());
+        rest[..end].trim()
+    } else {
+        raw.trim()
+    };
+    let parsed = Json::parse(inner).ok()?;
+    let name = parsed.get("name")?.as_str()?.to_string();
+    let args_val = parsed.get("arguments")?;
+    let args_str = crate::jinja::Val::from_json(args_val).to_json_string();
+    Some((name, args_str))
 }
 
 fn json_escape(s: &str) -> String {
@@ -229,43 +312,13 @@ fn parse_sampling(body: &Json) -> (SamplingParams, usize, Vec<String>, bool, boo
     )
 }
 
-fn format_messages(tok: &BpeTokenizer, messages: &[Json], disable_thinking: bool) -> String {
-    let mut sys = String::new();
-    let mut turns: Vec<(String, String)> = Vec::new();
-    for m in messages {
-        let role = m.get("role").and_then(|x| x.as_str()).unwrap_or("user");
-        let content = m.get("content").and_then(|x| x.as_str()).unwrap_or("");
-        if role == "system" {
-            if !sys.is_empty() {
-                sys.push('\n');
-            }
-            sys.push_str(content);
-        } else {
-            turns.push((role.to_string(), content.to_string()));
-        }
-    }
-    let supports_think = tok.has_token("<think>");
-    let dt = disable_thinking && supports_think;
-    if turns.len() == 1 && turns[0].0 == "user" {
-        return tok.format_chat(
-            if sys.is_empty() { "You are a helpful assistant." } else { &sys },
-            &turns[0].1,
-            dt,
-        );
-    }
-    // Multi-turn ChatML / family-aware concatenation
-    let mut out = String::new();
-    if !sys.is_empty() {
-        out.push_str(&format!("<|im_start|>system\n{}<|im_end|>\n", sys));
-    }
-    for (role, content) in turns {
-        out.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", role, content));
-    }
-    out.push_str("<|im_start|>assistant\n");
-    if dt {
-        out.push_str("<think>\n\n</think>\n\n");
-    }
-    out
+fn format_messages(
+    tok: &BpeTokenizer,
+    messages: &[Json],
+    tools: Option<&[Json]>,
+    disable_thinking: bool,
+) -> String {
+    tok.apply_chat_template(messages, tools, true, !disable_thinking)
 }
 
 fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
@@ -332,10 +385,27 @@ fn handle_generate_request(
     let (sp, max_tokens, stops, is_stream, disable_thinking) = parse_sampling(&body);
     let is_ollama = path.starts_with("/api/");
     let is_chat = path.contains("chat");
+    let tools_arr = body.get("tools").and_then(|x| x.as_arr());
+    let mut force_tool_vm = false;
+    let mut forced_fn_name: Option<String> = None;
+    if let Some(tc) = body.get("tool_choice") {
+        match tc {
+            Json::Str(s) if s == "required" => force_tool_vm = true,
+            Json::Obj(_) => {
+                force_tool_vm = true;
+                forced_fn_name = tc
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string());
+            }
+            _ => {}
+        }
+    }
 
     let prompt = if is_chat {
         if let Some(msgs) = body.get("messages").and_then(|x| x.as_arr()) {
-            format_messages(&state.tok, msgs, disable_thinking)
+            format_messages(&state.tok, msgs, tools_arr, disable_thinking)
         } else {
             write_http_json(stream, "400 Bad Request", "{\"error\":\"missing messages array\"}");
             return;
@@ -379,6 +449,59 @@ fn handle_generate_request(
     let req_id = format!("chatcmpl-semvm-{}", state.total_requests + 1);
     let created = unix_ts();
     let model_name = state.model_name.clone();
+    let max_gen = max_tokens.min(state.ctx_size.saturating_sub(prompt_ids.len()).max(1));
+
+    // Layer 3 SemVM Constrained OpenAI Tool-Calling Path (100% schema-valid JSON + types + O(1) kv_rewind!)
+    if force_tool_vm && !is_ollama && is_chat {
+        if let Some(t_arr) = tools_arr {
+            let specs = parse_tool_specs(t_arr, forced_fn_name.as_deref());
+            if !specs.is_empty() {
+                if let LoadedBackend::Universal(ref mut ueng) = state.backend {
+                    if state.trie.is_none() {
+                        state.trie = Some(state.tok.build_trie(ueng.spec.vocab_size));
+                    }
+                    let trie = state.trie.as_ref().unwrap();
+                    let use_xml = state.tok.has_token("<tool_call>");
+                    let (open_tag, close_tag) = if use_xml {
+                        ("<tool_call>\n", "\n</tool_call>")
+                    } else {
+                        ("", "")
+                    };
+                    let vm = ToolCallVM::new(specs, open_tag, close_tag);
+                    let t_dec = Instant::now();
+                    match ueng.generate_tool_call(vm, trie, max_gen) {
+                        Ok((gen_ids, backtracks)) => {
+                            let dec_s = t_dec.elapsed().as_secs_f64();
+                            let raw_text = state.tok.decode(&gen_ids, false);
+                            history.extend_from_slice(&gen_ids);
+                            state.cached_tokens = history.clone();
+                            state.total_requests += 1;
+                            state.total_gen_tokens += gen_ids.len() as u64;
+                            let tps = gen_ids.len() as f64 / dec_s.max(1e-6);
+                            if let Some((fn_name, fn_args)) = extract_tool_call_json(&raw_text) {
+                                let call_id = format!("call_semvm_{}", state.total_requests);
+                                eprintln!(
+                                    "[semvm-serve tool-vm] {} | tool={} | gen={} tok ({:.2} t/s) | backtracks={} | metal={:.1}MB",
+                                    path, fn_name, gen_ids.len(), tps, backtracks, state.backend.metal_mb()
+                                );
+                                let resp_body = format!(
+                                    "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{{\"prefix_reused_tokens\":{},\"prefill_ms\":{:.2},\"tokens_per_second\":{:.2},\"semvm_backtracks\":{}}}}}",
+                                    req_id, created, json_escape(&model_name), call_id, json_escape(&fn_name), json_escape(&fn_args),
+                                    prompt_ids.len(), gen_ids.len(), prompt_ids.len() + gen_ids.len(), lcp, prefill_ms, tps, backtracks
+                                );
+                                write_http_json(stream, "200 OK", &resp_body);
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            write_http_json(stream, "500 Internal Server Error", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if is_stream {
         let ct = if is_ollama { "application/x-ndjson" } else { "text/event-stream" };
@@ -395,8 +518,6 @@ fn handle_generate_request(
     let mut gen_ids: Vec<u32> = Vec::with_capacity(max_tokens.min(1024));
     let mut full_text = String::new();
     let mut finish_reason = "length";
-
-    let max_gen = max_tokens.min(state.ctx_size.saturating_sub(prompt_ids.len()).max(1));
 
     for step in 0..max_gen {
         let next_tok = if step == 0 {
@@ -531,17 +652,22 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
         .and_then(|s| s.to_str())
         .unwrap_or("semvm-model")
         .to_string();
-    let cfg_txt = std::fs::read_to_string(model_dir.join("config.json"))
-        .map_err(|e| format!("read config.json: {}", e))?;
-    let j = Json::parse(&cfg_txt)?;
-    let model_type = j
-        .get("model_type")
-        .and_then(|x| x.as_str())
-        .unwrap_or("generic")
-        .to_string();
+    let is_gguf = model_dir.is_file() && model_dir.extension().and_then(|s| s.to_str()) == Some("gguf");
+    let model_type = if is_gguf {
+        let gf = crate::gguf::GgufFile::open(model_dir)?;
+        format!("gguf:{}", gf.arch())
+    } else {
+        let cfg_txt = std::fs::read_to_string(model_dir.join("config.json"))
+            .map_err(|e| format!("read config.json: {}", e))?;
+        let j = Json::parse(&cfg_txt)?;
+        j.get("model_type")
+            .and_then(|x| x.as_str())
+            .unwrap_or("generic")
+            .to_string()
+    };
 
-    let tok = BpeTokenizer::from_dir(model_dir)?;
-    let backend = if !cfg.force_universal && model_type == "qwen3_5_moe" {
+    let tok = BpeTokenizer::from_path(model_dir)?;
+    let backend = if !is_gguf && !cfg.force_universal && model_type == "qwen3_5_moe" {
         LoadedBackend::Qwen35(Qwen35Engine::load(
             model_dir,
             Qwen35Options {
@@ -552,7 +678,7 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
                 io_threads: 8,
             },
         )?)
-    } else if !cfg.force_universal && model_type == "qwen2" {
+    } else if !is_gguf && !cfg.force_universal && model_type == "qwen2" && matches!(cfg.kv_mode, KvCacheMode::Fp32) {
         LoadedBackend::Qwen2(Qwen2Engine::load(
             model_dir,
             Qwen2Options {
@@ -569,24 +695,27 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
                 sparse_alpha: cfg.sparse_alpha,
                 use_spectral_head: cfg.use_spectral,
                 slab_manifest: None,
+                kv_mode: cfg.kv_mode,
             },
         )?)
     };
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {}: {}", addr, e))?;
-    println!("=== semvm-native HTTP Server Ready (OpenAI + Ollama API) ===");
+    println!("=== semvm-native HTTP Server Ready (OpenAI + Ollama API + SemVM Tool-Calling) ===");
     println!("  Listening    : http://{}", addr);
     println!("  Model        : {} ({})", model_name, model_type);
+    println!("  Chat Template: {}", if tok.chat_template.is_some() { "Native Jinja2 AST" } else { "Family fallback" });
     println!("  Context Win  : {} tokens (Prefix KV-Cache Reuse ON)", cfg.ctx_size);
     println!("  Metal RAM    : {:.1} MB", backend.metal_mb());
-    println!("  Endpoints    : /v1/chat/completions, /v1/completions, /v1/models, /api/chat, /api/generate, /api/tags, /health");
+    println!("  Endpoints    : /v1/chat/completions (incl. tools), /v1/completions, /v1/models, /api/chat, /api/generate, /api/tags, /health");
 
     let mut state = ServerState {
         model_name,
         model_type,
         ctx_size: cfg.ctx_size,
         tok,
+        trie: None,
         backend,
         cached_tokens: Vec::new(),
         total_requests: 0,

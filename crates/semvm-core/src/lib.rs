@@ -4,6 +4,7 @@ pub mod ffi;
 pub mod search;
 pub mod slab;
 pub mod sql_vm;
+pub mod tool_vm;
 pub mod trie;
 pub mod typed_vm;
 pub mod vm;
