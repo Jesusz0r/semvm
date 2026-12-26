@@ -31,9 +31,10 @@
       "metal_allocated_gb": 11.09,
       "peak_rss_gb": 2.18,
       "prefill_tok_s": 50.84,
-      "prefill_1k_tok_s": 54.7,
+      "prefill_1k_tok_s": 72.4,
+      "decode_1k_tok_s": 28.87,
       "niah_1k_10_50_90": "PASS/PASS/PASS",
-      "unseen_1k_ppl": 1.7182,
+      "unseen_1k_ppl": 1.6895,
       "decode_tok_s": 28.12,
       "held_out_ppl": 1.4205
     },

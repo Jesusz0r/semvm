@@ -561,6 +561,10 @@ impl BpeTokenizer {
         self.vocab.contains_key(tok)
     }
 
+    pub fn token_id_exact(&self, tok: &str) -> Option<u32> {
+        self.vocab.get(tok).copied()
+    }
+
     pub fn is_eos(&self, id: u32) -> bool {
         self.eos_ids.contains(&id)
     }

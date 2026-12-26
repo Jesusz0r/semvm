@@ -66,10 +66,10 @@
   "kv_bench_ctx2048_niah1024": {
     "fp16": {
       "kv_ram_mb": 114.2,
-      "metal_mb": 5004.5,
-      "prefill_tok_s": 117.1,
-      "decode_at_ctx_tok_s": 17.79,
-      "unseen_ppl": 1.7095,
+      "metal_mb": 5004.8,
+      "prefill_tok_s": 162.8,
+      "decode_at_ctx_tok_s": 21.48,
+      "unseen_ppl": 1.7097,
       "niah_10_50_90": "PASS/PASS/PASS"
     },
     "q8": {
@@ -83,9 +83,9 @@
     "rht4": {
       "kv_ram_mb": 66.5,
       "metal_mb": 4957.0,
-      "prefill_tok_s": 79.0,
-      "decode_at_ctx_tok_s": 16.65,
-      "unseen_ppl": 1.6773,
+      "prefill_tok_s": 156.8,
+      "decode_at_ctx_tok_s": 21.89,
+      "unseen_ppl": 1.6708,
       "niah_10_50_90": "PASS/PASS/PASS"
     }
   }

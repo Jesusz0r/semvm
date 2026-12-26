@@ -835,7 +835,8 @@ fn parse_sampling(body: &Json) -> (SamplingParams, usize, Vec<String>, bool, boo
     let seed = get_num("seed", "seed").unwrap_or(42.0) as u64;
     let max_tokens = body
         .get("max_tokens")
-        .or_else(|| body.get("max_completion_tokens"))
+        .filter(|v| !matches!(v, Json::Null))
+        .or_else(|| body.get("max_completion_tokens").filter(|v| !matches!(v, Json::Null)))
         .and_then(|x| x.as_usize())
         .or_else(|| opts.and_then(|o| o.get("num_predict")).and_then(|x| x.as_usize()))
         .unwrap_or(2048);
@@ -1147,12 +1148,12 @@ fn handle_generate_request(
         let matched_snap = state
             .last_snapshot
             .as_ref()
-            .filter(|s| !s.tokens.is_empty() && prompt_ids.len() > s.tokens.len() && prompt_ids.starts_with(&s.tokens))
+            .filter(|s| !s.tokens.is_empty() && prompt_ids.len() >= s.tokens.len() && prompt_ids.starts_with(&s.tokens))
             .or_else(|| {
                 state
                     .sys_snapshot
                     .as_ref()
-                    .filter(|s| !s.tokens.is_empty() && prompt_ids.len() > s.tokens.len() && prompt_ids.starts_with(&s.tokens))
+                    .filter(|s| !s.tokens.is_empty() && prompt_ids.len() >= s.tokens.len() && prompt_ids.starts_with(&s.tokens))
             })
             .cloned();
         if let Some(snap) = matched_snap {
@@ -1205,11 +1206,13 @@ fn handle_generate_request(
     }
 
     let t_pf = Instant::now();
-    // On hybrid recurrent models, capture a reusable `sys_snapshot` right after the first `<|im_end|>`
+    // On hybrid recurrent models, capture a reusable `sys_snapshot` right after the first turn-end token
     // (system prompt + tools) when starting fresh so subsequent turns/retries restore in <1 ms!
     let sys_cut = if is_recurrent && lcp == 0 && prompt_ids.len() >= 96 {
-        let im_end_id = state.tok.encode("<|im_end|>").first().copied();
-        im_end_id
+        let end_turn_id = ["<|im_end|>", "<|eot_id|>", "<end_of_turn>", "</s>"]
+            .iter()
+            .find_map(|s| state.tok.token_id_exact(s));
+        end_turn_id
             .and_then(|eid| {
                 prompt_ids
                     .iter()

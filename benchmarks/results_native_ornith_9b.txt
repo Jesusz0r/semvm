@@ -45,6 +45,6 @@ Tests   : cargo test --workspace --offline -> 43/43 PASS live on Apple M4 Metal 
 === 2. Long-Context Hybrid KV-Cache & NIAH Benchmark (ctx_size=2048, NIAH=1024 tok, Unseen Rust Code PPL ctx=1024 -> 128 tok) ===
 Mode     |   KV RAM |     Metal |    Prefill | Decode@ctx |      PPL | NIAH (10%/50%/90%)
 --------------------------------------------------------------------------------------------
-fp16     | 114.2 MB | 5004.5 MB |  117.1 t/s |  17.79 t/s |   1.7095 | PASS/PASS/PASS
+fp16     | 114.2 MB | 5004.8 MB |  162.8 t/s |  21.48 t/s |   1.7097 | PASS/PASS/PASS
 q8       |  82.5 MB | 4901.2 MB |   89.8 t/s |  18.64 t/s |   1.7110 | PASS/PASS/PASS
-rht4     |  66.5 MB | 4957.0 MB |   79.0 t/s |  16.65 t/s |   1.6773 | PASS/PASS/PASS
+rht4     |  66.5 MB | 4957.0 MB |  156.8 t/s |  21.89 t/s |   1.6708 | PASS/PASS/PASS

@@ -50,7 +50,7 @@ Every component in `semvm` went through a strict scientific cycle: **Mathematica
    - *Math:* Rotating weight blocks by an orthogonal Walsh-Hadamard matrix $Q_{64} = \mathrm{diag}(s) H_{64}$ spreads heavy-tailed weight outliers into near-Gaussian distributions before 2-bit / 3-bit affine quantization, while $W Q_{64} (x Q_{64})^\top = W x^\top$ holds identically. Our zero-barrier SIMD-warp Metal kernel (`repack_expert_to_rht_affine`, `32` lanes, `0 bytes` threadgroup memory) repacks MoE experts **and dense SwiGLU/GeGLU MLPs** on-the-fly during cold load directly from the original `.safetensors` (**`0 bytes` duplicated on disk**!).
    - *Measured Results (**zero `.semvm_cache/`**):*
      - **`Qwen4-35B-A3B-4bit` `RHT-Q3` (`14.84 GB` Metal, `2.18 GB` RSS):** **`26.85 tok/s`** decode / **`49.11 tok/s`** prefill, held-out **`PPL = 1.3051`**.
-     - **`Qwen4-35B-A3B-4bit` `RHT-Q2` (`11.09 GB` Metal, `2.18 GB` RSS):** **`28.12 tok/s`** decode / **`50.84–54.7 tok/s`** prefill (`PASS/PASS/PASS` NIAH @ 1K), held-out **`PPL = 1.4205`** (`6.7 GB` Metal headroom on a 24 GB Mac!).
+     - **`Qwen4-35B-A3B-4bit` `RHT-Q2` (`11.09 GB` Metal, `2.18 GB` RSS):** **`28.12–28.87 tok/s`** decode / **`50.84–72.4 tok/s`** prefill (`PASS/PASS/PASS` NIAH @ 1K), held-out **`PPL = 1.4205`** (`6.7 GB` Metal headroom on a 24 GB Mac!).
      - **`Ornith-1.5-9B-MLX-4bit` `RHT-Q3` (`4.21 GB` Metal, `-560 MB` vs Q4):** **`22.52 tok/s`** decode (`+7.9%` vs Q4), **`72.75 tok/s`** prefill, `1.86 s` load, **`PPL = 1.3620`**.
 
 4. **Causal Sink-Anchored Orthogonal KV-Cache Compression (`Centered-RHT-KV`, `k_mu = k[0]`) + Monotonic Ring-Buffer Sliding Window:**
@@ -67,9 +67,9 @@ Every component in `semvm` went through a strict scientific cycle: **Mathematica
    - Factoring out `s` and `b` per 16-weight chunk ($\sum (q_k s + b) x_k = s \sum q_k x_k + b \sum x_k$) with high-occupancy fused kernels (`qmv_q4_multi4`, `gdn_conv1d_silu_norm_qk`, half-warp `hc_up_mix_q4_fused`, branch-free `switch_down_weighted_add_tmpl`), cooperative `simdgroup_half8x8` tiled prefill (`BM=64, BN=64, BK=32`), and tiled `BQ=16 × BKV=32` Online FlashAttention directly over `FP16` / `Q8` / `RHT4` / `RHT2` KV-caches.
    - **100% Composable `B=64` Batched Prefill (Zero Model-Specific Branches):** Composes EVERY resident building block in `UniversalEngine` — `Attention` (incl. `q_fused_gate`), `GatedDeltaNet`, multi-stream `HyperConnection` (`hc_count >= 1`), Zero-RAM `PLE` (register-buffered dilated Conv1d across the full chunk in 1 dispatch), `Dense` FFNs, AND **Zero-CPU-Sync GPU Expert-Grouped Weight-Reuse `SwitchGLU`** (groups `B × top_k` token-expert pairs on GPU without CPU sync and loads each active expert's packed weights ONCE per 4 tokens in `gate/up` and ONCE per 8 tokens in `down`!).
    - *Measured Prefill Jumps (Exact 4-Decimal PPL Parity):*
-     - **`Qwen4-35B-A3B-4bit` (`fast`):** `30.36 →` **`50.84 t/s`** (41 tok) and **`54.7 t/s`** @ 1K ctx (**`+80%`**, `PASS/PASS/PASS` NIAH, exact `PPL = 1.4205`)!
+     - **`Qwen4-35B-A3B-4bit` (`fast`):** `30.36 →` **`50.84 t/s`** (41 tok) and **`72.4 t/s`** @ 1K ctx (**`2.4×`**, `28.87 t/s` decode@1K, `PASS/PASS/PASS` NIAH, exact `PPL = 1.4205`)!
      - **`Qwen4-35B-A3B-4bit` (`quality`):** `30.34 →` **`49.11 t/s`** (**`+62%`**, exact `PPL = 1.3051`)!
-     - **`Ornith-1.5-9B-MLX-4bit` (`exact`):** `23.54 →` **`105.55 t/s`** (41 tok, **`4.5×`**) and **`117.1 t/s`** @ 1K ctx (`fp16`, exact `PPL = 1.2747`)!
+     - **`Ornith-1.5-9B-MLX-4bit` (`exact`):** `23.54 →` **`105.55 t/s`** (41 tok) and **`156.8–162.8 t/s`** @ 1K ctx (**`6.7×`–`6.9×`**, `21.89 t/s` decode@1K, exact `PPL = 1.2747`)!
    - **Recurrent Prefix Snapshots (`EngineStateSnapshot`):** Snapshots and restores `GatedDeltaNet` `conv_state` + `rec_state` and `PLE` history/conv state in `< 1 ms`, unlocking instant multi-turn system-prompt and conversation prefix reuse on hybrid models (`Ornith-1.5-9B`, `Qwen4-35B`) alongside early SSE keepalive headers and immediate client-disconnect cancellation.
 
 6. **Universal Composable Engine (Model-Agnostic Mixers, Typed Metal Loaders, `HyperConnection`, GGUF Algebra & Full Pure-Rust Jinja2 AST):**
@@ -106,7 +106,7 @@ Checkpoint is **`1.81×` larger than the host's `17.76 GB` Metal working set** (
 
 | Profile | Extra Disk | Cold Load | KV-Cache | Metal RAM | Peak RSS | Prefill | Decode | Held-Out PPL |
 |---|---:|---:|---|---:|---:|---:|---:|---:|
-| **`fast` (`RHT-Q2` Zero-Disk GPU, 256/256)** | **`0 B`** | `13.17 s` | `rht4` (73 MB) | **`11.09 GB`** | **`2.18 GB`** | **`50.84 t/s`** *(**`54.7 t/s`** @ 1K, `3/3` NIAH)* | **`28.12 t/s`** | `1.4205` |
+| **`fast` (`RHT-Q2` Zero-Disk GPU, 256/256)** | **`0 B`** | `13.17 s` | `rht4` (73 MB) | **`11.09 GB`** | **`2.18 GB`** | **`50.84 t/s`** *(**`72.4 t/s`** @ 1K, `3/3` NIAH)* | **`28.12–28.87 t/s`** | `1.4205` |
 | **`quality` (`RHT-Q3` Zero-Disk GPU, 256/256)** | **`0 B`** | `12.81 s` | `rht4` (73 MB) | **`14.84 GB`** | **`2.18 GB`** | **`49.11 t/s`** | **`26.85 t/s`** | **`1.3051`** |
 | **`exact` (Direct Safetensors Q4, 60/256, `--ram-budget 6.0`)** | **`0 B`** | **`1.59 s`** | `rht4` (73 MB) | **`5.54 GB`** | `6.00 GB` | `4.80 t/s` | **`5.24 t/s`** (`86.9%` hit) | **`1.2703`** |
 
@@ -127,9 +127,9 @@ Showcases **Universal Composable Batched Prefill (`B=64`)**, **Zero-Disk GPU `RH
 
 | KV Mode | Total State + KV RAM | Metal RAM | Prefill (~1K tok) | Decode@ctx | Unseen PPL | NIAH (10% / 50% / 90%) |
 |---|---:|---:|---:|---:|---:|---|
-| `fp16` | `114.2 MB` | `5,004.5 MB` | **`117.1 t/s`** | `17.79 t/s` | `1.7095` | `PASS / PASS / PASS` |
+| `fp16` | `114.2 MB` | `5,004.8 MB` | **`162.8 t/s`** | `21.48 t/s` | `1.7097` | `PASS / PASS / PASS` |
 | `q8` | `82.5 MB` | `4,901.2 MB` | `89.8 t/s` | `18.64 t/s` | `1.7110` | `PASS / PASS / PASS` |
-| **`rht4`** | **`66.5 MB`** *(attn KV: `64 → 16.5 MB`, `3.88×`)* | **`4,957.0 MB`** | **`79.0 t/s`** | `16.65 t/s` | **`1.6773`** *(beats FP16 & Q8!)* | **`PASS / PASS / PASS`** |
+| **`rht4`** | **`66.5 MB`** *(attn KV: `64 → 16.5 MB`, `3.88×`)* | **`4,957.0 MB`** | **`156.8 t/s`** | **`21.89 t/s`** | **`1.6708`** *(beats FP16 & Q8!)* | **`PASS / PASS / PASS`** |
 
 *(Full raw log in [benchmarks/results_native_ornith_9b.txt](benchmarks/results_native_ornith_9b.txt) and [benchmarks/results_ornith_9b.json](benchmarks/results_ornith_9b.json).)*
 
@@ -182,9 +182,9 @@ Partition invariance (`16` vs `8+8` & `4+12` on `Qwen3-1.7B-Q4_K_M.gguf`): **`ma
 | **Runtime Footprint** | **`2.0 MB` single binary** (0 Python, 0 `.venv`, 0 crates) | Python 3.12 + `.venv` + MLX (~400+ MB) | Go daemon + C++ runtime (~80+ MB) |
 | **Cold Start (1.5B)** | **`170–560 ms`** | `~2,500 ms` | `~600–1,200 ms` (daemon) |
 | **Weight Format** | **BOTH** HuggingFace/MLX `.safetensors` (mixed `FP16`/`BF16` + `Q2`–`Q8`) **AND** native `.gguf` (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q3_K`, `IQ4_XS`, `Q8_0`, `Q4_0`) | Native MLX `.safetensors` | Requires GGUF conversion |
-| **Prefill Engine** | **100% Composable `B=64` MMA GEMM + FlashAttention + Hybrid `GatedDeltaNet` + `HyperConnection`/`PLE` + GPU Expert-Grouped `SwitchGLU`** (`861 t/s` @ 1K dense, `117 t/s` @ 1K 9B hybrid, `55 t/s` @ 1K 35B MoE) | Batched GEMM (`900 t/s` @ 1K) | Batched GEMM + FlashAttention |
+| **Prefill Engine** | **100% Composable `B=64` MMA GEMM + FlashAttention (`hd<=256`) + Hybrid `GatedDeltaNet` + `HyperConnection`/`PLE` + GPU Expert-Grouped `SwitchGLU`** (`861 t/s` @ 1K dense, `163 t/s` @ 1K 9B hybrid, `72 t/s` @ 1K 35B MoE) | Batched GEMM (`900 t/s` @ 1K) | Batched GEMM + FlashAttention |
 | **KV-Cache Compression** | **Causal Sink-Anchored `Centered-RHT-Q4` (`3.87×`, beats FP16/Q8 PPL) & `RHT-Q2` (`7.5×`)** + Ring-Buffer SW + Recurrent Snapshots | Uniform Q8 / Q4 | Uniform Q8 / Q4 |
-| **Beyond-RAM 35B/57B (`32.18 GB`) on 24 GB** | **`28.1 t/s` (`RHT-Q2`, `11.09 GB`, `55 t/s` prefill), `26.9 t/s` (`RHT-Q3`, `14.84 GB`, `49 t/s` prefill), `5.2 t/s` exact Q4 in `5.54 GB`** — **Zero-Disk (`0 B` extra)** + Zero-RAM PLE | OOM / `< 1 t/s` (macOS swap thrash) | OS `mmap` paging (~1–4 t/s under heavy swap) |
+| **Beyond-RAM 35B/57B (`32.18 GB`) on 24 GB** | **`28.9 t/s` (`RHT-Q2`, `11.09 GB`, `72 t/s` prefill), `26.9 t/s` (`RHT-Q3`, `14.84 GB`, `49 t/s` prefill), `5.2 t/s` exact Q4 in `5.54 GB`** — **Zero-Disk (`0 B` extra)** + Zero-RAM PLE | OOM / `< 1 t/s` (macOS swap thrash) | OS `mmap` paging (~1–4 t/s under heavy swap) |
 | **Vocabulary & FFN Acceleration** | Built-in **`SpectralLMHead`** (`4.5×–9×`) + **`Adaptive-RMS`** dynamic compaction + Zero-Disk GPU `RHT-Q3` dense MLPs | Dense | Dense |
 | **Persistent $O(1)$ Memory** | Built-in **Sherman-Morrison RLS v2** (`.safetensors`, `1.5 ms` reload, zero KV growth) | External RAG | External RAG |
 | **Semantic Execution VM** | Built-in Rust **`TypedPipeVM` + live `SqlVM` + OpenAI `ToolCallVM`** (algebraic effects, capability policies, byte-level DFA refinements, `DefCache`, `O(1)` `kv_rewind`) | External grammar only | GBNF syntax grammar only |
@@ -212,13 +212,13 @@ CARGO_HOME=.cargo_home cargo build --release --offline -p semvm-native
 ./target/release/semvm-native serve models/qwen2.5-coder-1.5b-4bit \
     --host 127.0.0.1 --port 8080 --ctx-size 8192 --kv-cache rht4
 
-# Serve Ornith-1.5-9B (hybrid GatedDeltaNet + Gated Attention, 4.84 GB Metal, ~106–117 t/s prefill, ~20–21 t/s decode)
+# Serve Ornith-1.5-9B (hybrid GatedDeltaNet + Gated Attention, 4.84 GB Metal, ~157–163 t/s prefill, ~22 t/s decode)
 ./target/release/semvm-native serve models/ornith-1.5-9b-4bit \
-    --host 127.0.0.1 --port 8080 --ctx-size 16384 --kv-cache rht4
+    --host 127.0.0.1 --port 8080 --ctx-size 32768 --kv-cache rht4
 
-# Serve Qwen4-35B-A3B-4bit (32.18 GB on disk!) on a 24 GB Mac (~28 t/s decode, ~51–55 t/s prefill in 11.09 GB; or ~27 t/s RHT-Q3 in 14.84 GB!)
+# Serve Qwen4-35B-A3B-4bit (32.18 GB on disk!) on a 24 GB Mac (~29 t/s decode, ~72 t/s prefill in 11.1 GB; or ~27 t/s RHT-Q3 in 14.8 GB!)
 ./target/release/semvm-native serve models/qwen4-35b-a3b-4bit \
-    --port 8080 --ctx-size 16384 --profile fast --kv-cache rht4 --capabilities fs_read,db_read
+    --port 8080 --ctx-size 32768 --profile fast --kv-cache rht4 --capabilities fs_read,db_read
 ```
 
 Query with **any OpenAI SDK, Pi, OpenCode, Cursor, Open WebUI, or `curl`** (SSE streaming + keepalive + automatic multi-turn Prefix KV-Cache & recurrent snapshot reuse):

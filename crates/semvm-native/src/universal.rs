@@ -682,6 +682,7 @@ pub struct EngineStateSnapshot {
     gdn_conv_states: Vec<Vec<u8>>,
     gdn_rec_states: Vec<Vec<u8>>,
     ple_states: Vec<(Vec<i64>, Vec<u8>)>,
+    norm_out: Vec<u8>,
 }
 
 struct PrefillScratch {
@@ -1783,6 +1784,7 @@ struct UniversalPipes {
     kv_compress_store_batch: LazyPipe,
     gqa_attn_decode_compressed: LazyPipe,
     flash_attn_simd_compressed: LazyPipe,
+    flash_attn_compressed_hd256: LazyPipe,
     embed_gguf: LazyPipe,
     embed_batch_gguf: LazyPipe,
     qmv_gguf: LazyPipe,
@@ -1885,6 +1887,7 @@ impl UniversalPipes {
             kv_compress_store_batch: LazyPipe::new("kv_compress_store_batch"),
             gqa_attn_decode_compressed: LazyPipe::new("gqa_attn_decode_compressed"),
             flash_attn_simd_compressed: LazyPipe::new("flash_attn_simd_compressed"),
+            flash_attn_compressed_hd256: LazyPipe::new("flash_attn_compressed_hd256"),
             embed_gguf: LazyPipe::new("embed_gguf"),
             embed_batch_gguf: LazyPipe::new("embed_batch_gguf"),
             qmv_gguf: LazyPipe::new("qmv_gguf"),
@@ -3059,6 +3062,7 @@ impl UniversalEngine {
             gdn_conv_states,
             gdn_rec_states,
             ple_states,
+            norm_out: self.norm_out.as_slice::<u8>(self.norm_out.len()).to_vec(),
         }
     }
 
@@ -3104,6 +3108,11 @@ impl UniversalEngine {
         }
         self.kv_len = snap.kv_len;
         self.rht_mean_prefix_len = snap.rht_mean_prefix_len;
+        if snap.norm_out.len() == self.norm_out.len() {
+            self.norm_out
+                .as_mut_slice::<u8>(snap.norm_out.len())
+                .copy_from_slice(&snap.norm_out);
+        }
         Ok(())
     }
 
@@ -5698,7 +5707,7 @@ impl UniversalEngine {
                             &[&sc.k_b, &sc.v_b, k_mu, k_cache, k_scales, v_cache, v_scales],
                             &st_args,
                         );
-                        if self.spec.head_dim <= 128 {
+                        if self.spec.head_dim <= 128 || self.spec.head_dim == 256 {
                             let fc_args = FlashCompressedArgs {
                                 n_heads: self.spec.num_attention_heads as u32,
                                 n_kv_heads: self.spec.num_key_value_heads as u32,
@@ -5713,13 +5722,23 @@ impl UniversalEngine {
                                 _p0: 0,
                                 _p1: 0,
                             };
-                            cmd.dispatch(
-                                self.pipes.flash_attn_simd_compressed.get(&self.ctx),
-                                (self.spec.num_attention_heads as u32, ((batch as u32) + 15) / 16, 1),
-                                (128, 1, 1),
-                                &[&sc.q_b, k_cache, k_scales, v_cache, v_scales, k_mu, &sc.attn_out_b],
-                                &fc_args,
-                            );
+                            if self.spec.head_dim == 256 {
+                                cmd.dispatch(
+                                    self.pipes.flash_attn_compressed_hd256.get(&self.ctx),
+                                    (self.spec.num_attention_heads as u32, ((batch as u32) + 7) / 8, 1),
+                                    (256, 1, 1),
+                                    &[&sc.q_b, k_cache, k_scales, v_cache, v_scales, k_mu, &sc.attn_out_b],
+                                    &fc_args,
+                                );
+                            } else {
+                                cmd.dispatch(
+                                    self.pipes.flash_attn_simd_compressed.get(&self.ctx),
+                                    (self.spec.num_attention_heads as u32, ((batch as u32) + 15) / 16, 1),
+                                    (128, 1, 1),
+                                    &[&sc.q_b, k_cache, k_scales, v_cache, v_scales, k_mu, &sc.attn_out_b],
+                                    &fc_args,
+                                );
+                            }
                         } else {
                             for t in 0..batch {
                                 let q_off = (t * (q_dim as usize) * 4) as u64;
