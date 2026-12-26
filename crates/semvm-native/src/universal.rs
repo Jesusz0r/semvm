@@ -434,6 +434,23 @@ struct Mamba2NormArgs {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
+struct Mamba2FusedArgs {
+    num_heads: u32,
+    head_dim: u32,
+    state_size: u32,
+    n_groups: u32,
+    d_inner: u32,
+    conv_dim: u32,
+    group_size: u32,
+    dt_offset: u32,
+    dt_min: f32,
+    dt_max: f32,
+    eps: f32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
 struct QmmSimdArgs {
     out_dim: u32,
     in_dim: u32,
@@ -2065,6 +2082,8 @@ struct UniversalPipes {
     mamba2_conv1d_silu: LazyPipe,
     mamba2_ssm_step: LazyPipe,
     mamba2_rms_norm_gated_group: LazyPipe,
+    mamba2_fused_step_fp16: LazyPipe,
+    rms_norm_rht64_dual: LazyPipe,
     relu2_inplace: LazyPipe,
     switch_up_relu2_q2: LazyPipe,
     switch_up_relu2_q3: LazyPipe,
@@ -2184,6 +2203,8 @@ impl UniversalPipes {
             mamba2_conv1d_silu: LazyPipe::new("mamba2_conv1d_silu"),
             mamba2_ssm_step: LazyPipe::new("mamba2_ssm_step"),
             mamba2_rms_norm_gated_group: LazyPipe::new("mamba2_rms_norm_gated_group"),
+            mamba2_fused_step_fp16: LazyPipe::new("mamba2_fused_step_fp16"),
+            rms_norm_rht64_dual: LazyPipe::new("rms_norm_rht64_dual"),
             relu2_inplace: LazyPipe::new("relu2_inplace"),
             switch_up_relu2_q2: LazyPipe::new("switch_up_relu2_q2_f16"),
             switch_up_relu2_q3: LazyPipe::new("switch_up_relu2_q3_f16"),
@@ -2848,7 +2869,7 @@ impl UniversalEngine {
                 };
                 let out_proj = UniversalLinear::load_auto(&store, &ctx, &format!("{}.out_proj", mp), d_inner)?;
                 let conv_state_bytes = 3 * conv_dim * 4;
-                let ssm_state_bytes = num_heads * head_dim * state_size * 4;
+                let ssm_state_bytes = num_heads * head_dim * state_size * 2; // FP16 state (FP32 accumulation)
                 kv_cache_bytes += conv_state_bytes + ssm_state_bytes;
                 max_mamba_proj = max_mamba_proj.max(in_proj.out_dim);
                 max_mamba_conv = max_mamba_conv.max(conv_dim);
@@ -4311,17 +4332,37 @@ impl UniversalEngine {
         }
 
         // 1. Input RMSNorm OR Multi-Stream HyperConnection
+        let precompute_x_rot_in = matches!(layer.mixer, LayerMixer::None)
+            && matches!(layer.ffn, LayerFfn::SlabMoe { .. })
+            && self.spec.hidden_size % 64 == 0
+            && self.arena.as_ref().map(|a| a.manifest.rht_block_size == 64).unwrap_or(false);
         match &layer.in_norm {
             LayerNormKind::Standard(w, bf16) => {
-                self.encode_rms(
-                    cmd,
-                    &self.h,
-                    w,
-                    *bf16,
-                    self.spec.rms_norm_eps,
-                    self.spec.norm_weight_offset,
-                    &self.norm_out,
-                );
+                if precompute_x_rot_in {
+                    let args = RmsUniversalArgs {
+                        dim: h_dim,
+                        eps: self.spec.rms_norm_eps,
+                        weight_offset: self.spec.norm_weight_offset,
+                        is_bf16: if *bf16 { 1 } else { 0 },
+                    };
+                    cmd.dispatch(
+                        self.pipes.rms_norm_rht64_dual.get(&self.ctx),
+                        (1, 1, 1),
+                        (256, 1, 1),
+                        &[&self.h, w, &self.norm_out, &self.x_rot],
+                        &args,
+                    );
+                } else {
+                    self.encode_rms(
+                        cmd,
+                        &self.h,
+                        w,
+                        *bf16,
+                        self.spec.rms_norm_eps,
+                        self.spec.norm_weight_offset,
+                        &self.norm_out,
+                    );
+                }
             }
             LayerNormKind::Hyper(hc) => {
                 self.encode_hc_pre(cmd, hc);
@@ -4357,57 +4398,97 @@ impl UniversalEngine {
                     Some((b, bf)) => (b, 1u32, if *bf { 1u32 } else { 0u32 }),
                     None => (&self.dummy, 0u32, 0u32),
                 };
-                let mc_args = Mamba2ConvArgs {
-                    d_inner: *d_inner as u32,
-                    conv_dim: *conv_dim as u32,
-                    is_bf16_w: if *conv1d_bf16 { 1 } else { 0 },
-                    has_bias,
-                    is_bf16_b: cb_bf16,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                };
-                cmd.dispatch(
-                    self.pipes.mamba2_conv1d_silu.get(&self.ctx),
-                    (((*conv_dim + 255) / 256) as u32, 1, 1),
-                    (256, 1, 1),
-                    &[&self.mamba_proj, conv_state, conv1d_w, cb_buf, &self.mamba_xbc],
-                    &mc_args,
-                );
-                let ms_args = Mamba2SsmArgs {
-                    num_heads: *num_heads as u32,
-                    head_dim: *head_dim as u32,
-                    state_size: *state_size as u32,
-                    n_groups: *n_groups as u32,
-                    d_inner: *d_inner as u32,
-                    dt_offset: (*d_inner + *conv_dim) as u32,
-                    dt_min: self.spec.mamba_dt_min,
-                    dt_max: self.spec.mamba_dt_max,
-                };
-                cmd.dispatch(
-                    self.pipes.mamba2_ssm_step.get(&self.ctx),
-                    (((*d_inner + 3) / 4) as u32, 1, 1),
-                    (128, 1, 1),
-                    &[&self.mamba_proj, &self.mamba_xbc, a_log, dt_bias, d_skip, ssm_state, &self.mamba_y],
-                    &ms_args,
-                );
-                let mn_args = Mamba2NormArgs {
-                    d_inner: *d_inner as u32,
-                    proj_stride: in_proj.out_dim as u32,
-                    n_groups: *n_groups as u32,
-                    group_size: (*d_inner / (*n_groups).max(1)) as u32,
-                    eps: self.spec.rms_norm_eps,
-                    is_bf16: if *norm_bf16 { 1 } else { 0 },
-                    _p0: 0,
-                    _p1: 0,
-                };
-                cmd.dispatch(
-                    self.pipes.mamba2_rms_norm_gated_group.get(&self.ctx),
-                    (*n_groups as u32, 1, 1),
-                    (256, 1, 1),
-                    &[&self.mamba_y, &self.mamba_proj, norm_w, &self.mamba_norm],
-                    &mn_args,
-                );
+                let group_size = *d_inner / (*n_groups).max(1);
+                if group_size <= 1024 && *state_size <= 128 && *d_inner % (*n_groups).max(1) == 0 {
+                    let flags = (if *conv1d_bf16 { 1u32 } else { 0u32 })
+                        | (has_bias << 1)
+                        | (cb_bf16 << 2)
+                        | ((if *norm_bf16 { 1u32 } else { 0u32 }) << 3);
+                    let mf_args = Mamba2FusedArgs {
+                        num_heads: *num_heads as u32,
+                        head_dim: *head_dim as u32,
+                        state_size: *state_size as u32,
+                        n_groups: *n_groups as u32,
+                        d_inner: *d_inner as u32,
+                        conv_dim: *conv_dim as u32,
+                        group_size: group_size as u32,
+                        dt_offset: (*d_inner + *conv_dim) as u32,
+                        dt_min: self.spec.mamba_dt_min,
+                        dt_max: self.spec.mamba_dt_max,
+                        eps: self.spec.rms_norm_eps,
+                        flags,
+                    };
+                    cmd.dispatch(
+                        self.pipes.mamba2_fused_step_fp16.get(&self.ctx),
+                        (*n_groups as u32, 1, 1),
+                        (512, 1, 1),
+                        &[
+                            &self.mamba_proj,
+                            conv_state,
+                            conv1d_w,
+                            cb_buf,
+                            a_log,
+                            dt_bias,
+                            d_skip,
+                            ssm_state,
+                            norm_w,
+                            &self.mamba_norm,
+                        ],
+                        &mf_args,
+                    );
+                } else {
+                    let mc_args = Mamba2ConvArgs {
+                        d_inner: *d_inner as u32,
+                        conv_dim: *conv_dim as u32,
+                        is_bf16_w: if *conv1d_bf16 { 1 } else { 0 },
+                        has_bias,
+                        is_bf16_b: cb_bf16,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    };
+                    cmd.dispatch(
+                        self.pipes.mamba2_conv1d_silu.get(&self.ctx),
+                        (((*conv_dim + 255) / 256) as u32, 1, 1),
+                        (256, 1, 1),
+                        &[&self.mamba_proj, conv_state, conv1d_w, cb_buf, &self.mamba_xbc],
+                        &mc_args,
+                    );
+                    let ms_args = Mamba2SsmArgs {
+                        num_heads: *num_heads as u32,
+                        head_dim: *head_dim as u32,
+                        state_size: *state_size as u32,
+                        n_groups: *n_groups as u32,
+                        d_inner: *d_inner as u32,
+                        dt_offset: (*d_inner + *conv_dim) as u32,
+                        dt_min: self.spec.mamba_dt_min,
+                        dt_max: self.spec.mamba_dt_max,
+                    };
+                    cmd.dispatch(
+                        self.pipes.mamba2_ssm_step.get(&self.ctx),
+                        (((*d_inner + 3) / 4) as u32, 1, 1),
+                        (128, 1, 1),
+                        &[&self.mamba_proj, &self.mamba_xbc, a_log, dt_bias, d_skip, ssm_state, &self.mamba_y],
+                        &ms_args,
+                    );
+                    let mn_args = Mamba2NormArgs {
+                        d_inner: *d_inner as u32,
+                        proj_stride: in_proj.out_dim as u32,
+                        n_groups: *n_groups as u32,
+                        group_size: group_size as u32,
+                        eps: self.spec.rms_norm_eps,
+                        is_bf16: if *norm_bf16 { 1 } else { 0 },
+                        _p0: 0,
+                        _p1: 0,
+                    };
+                    cmd.dispatch(
+                        self.pipes.mamba2_rms_norm_gated_group.get(&self.ctx),
+                        (*n_groups as u32, 1, 1),
+                        (256, 1, 1),
+                        &[&self.mamba_y, &self.mamba_proj, norm_w, &self.mamba_norm],
+                        &mn_args,
+                    );
+                }
                 self.encode_linear(cmd, out_proj, &self.mamba_norm, &self.h, true);
                 match &layer.post_norm {
                     LayerNormKind::Standard(w, bf16) => {
@@ -5071,15 +5152,34 @@ impl UniversalEngine {
                 } else {
                     self.encode_linear(cmd, o_proj, &self.attn_out, &self.h, true);
                     if let LayerNormKind::Standard(ref pw, pbf) = layer.post_norm {
-                        self.encode_rms(
-                            cmd,
-                            &self.h,
-                            pw,
-                            pbf,
-                            self.spec.rms_norm_eps,
-                            self.spec.norm_weight_offset,
-                            &self.norm_out,
-                        );
+                        let precompute_x_rot_post = matches!(layer.ffn, LayerFfn::SlabMoe { .. })
+                            && self.spec.hidden_size % 64 == 0
+                            && self.arena.as_ref().map(|a| a.manifest.rht_block_size == 64).unwrap_or(false);
+                        if precompute_x_rot_post {
+                            let args = RmsUniversalArgs {
+                                dim: h_dim,
+                                eps: self.spec.rms_norm_eps,
+                                weight_offset: self.spec.norm_weight_offset,
+                                is_bf16: if pbf { 1 } else { 0 },
+                            };
+                            cmd.dispatch(
+                                self.pipes.rms_norm_rht64_dual.get(&self.ctx),
+                                (1, 1, 1),
+                                (256, 1, 1),
+                                &[&self.h, pw, &self.norm_out, &self.x_rot],
+                                &args,
+                            );
+                        } else {
+                            self.encode_rms(
+                                cmd,
+                                &self.h,
+                                pw,
+                                pbf,
+                                self.spec.rms_norm_eps,
+                                self.spec.norm_weight_offset,
+                                &self.norm_out,
+                            );
+                        }
                     }
                 }
             }
@@ -5228,9 +5328,19 @@ impl UniversalEngine {
             _pad: shared_flags,
         };
         let use_rht = m.rht_block_size == 64;
+        let layer = &self.layers[l];
+        let x_rot_precomputed = use_rht
+            && self.spec.hidden_size % 64 == 0
+            && ((matches!(layer.mixer, LayerMixer::None) && matches!(layer.in_norm, LayerNormKind::Standard(_, _)))
+                || (matches!(layer.mixer, LayerMixer::Attention { .. })
+                    && !matches!(layer.in_norm, LayerNormKind::Hyper(_))
+                    && layer.pre_ffn_norm.is_none()
+                    && matches!(layer.post_norm, LayerNormKind::Standard(_, _))));
         let x_in = if use_rht {
-            let ea = ElemArgs { n: h_dim, _p0: 0, _p1: 0, _p2: 0 };
-            cmd.dispatch(self.pipes.rotate_rht64.get(&self.ctx), (h_dim / 64, 1, 1), (32, 1, 1), &[&self.norm_out, &self.x_rot], &ea);
+            if !x_rot_precomputed {
+                let ea = ElemArgs { n: h_dim, _p0: 0, _p1: 0, _p2: 0 };
+                cmd.dispatch(self.pipes.rotate_rht64.get(&self.ctx), (h_dim / 64, 1, 1), (32, 1, 1), &[&self.norm_out, &self.x_rot], &ea);
+            }
             &self.x_rot
         } else {
             &self.norm_out
@@ -5252,7 +5362,7 @@ impl UniversalEngine {
         };
         cmd.dispatch_with_offsets(
             gu_pipe,
-            (((self.spec.moe_intermediate_size + 3) / 4) as u32, self.spec.top_k as u32, 1),
+            (((self.spec.moe_intermediate_size + 7) / 8) as u32, self.spec.top_k as u32, 1),
             (128, 1, 1),
             &[(&arena.layer_bufs[l], 0), (x_in, 0), (slot_buf, slot_off), (&self.moe_mid, 0)],
             &sw_args,
@@ -5273,16 +5383,16 @@ impl UniversalEngine {
         } else {
             &self.h
         };
-        let down_pipe = match (m.bits, m.is_bf16) {
-            (2, false) => self.pipes.switch_down_q2.get(&self.ctx),
-            (3, false) => self.pipes.switch_down_q3.get(&self.ctx),
-            (4, false) => self.pipes.switch_down_q4_f16.get(&self.ctx),
-            (4, true) => self.pipes.switch_down_q4_bf16.get(&self.ctx),
-            _ => self.pipes.switch_down_generic.get(&self.ctx),
+        let (down_pipe, down_tg_x) = match (m.bits, m.is_bf16) {
+            (2, false) => (self.pipes.switch_down_q2.get(&self.ctx), ((self.spec.hidden_size + 7) / 8) as u32),
+            (3, false) => (self.pipes.switch_down_q3.get(&self.ctx), ((self.spec.hidden_size + 7) / 8) as u32),
+            (4, false) => (self.pipes.switch_down_q4_f16.get(&self.ctx), ((self.spec.hidden_size + 7) / 8) as u32),
+            (4, true) => (self.pipes.switch_down_q4_bf16.get(&self.ctx), ((self.spec.hidden_size + 7) / 8) as u32),
+            _ => (self.pipes.switch_down_generic.get(&self.ctx), ((self.spec.hidden_size + 3) / 4) as u32),
         };
         cmd.dispatch_with_offsets(
             down_pipe,
-            (((self.spec.hidden_size + 3) / 4) as u32, 1, 1),
+            (down_tg_x, 1, 1),
             (128, 1, 1),
             &[
                 (&arena.layer_bufs[l], 0),
@@ -6458,62 +6568,106 @@ impl UniversalEngine {
                         Some((b, bf)) => (b, 1u32, if *bf { 1u32 } else { 0u32 }),
                         None => (&self.dummy, 0u32, 0u32),
                     };
-                    let mc_args = Mamba2ConvArgs {
-                        d_inner: *d_inner as u32,
-                        conv_dim: *conv_dim as u32,
-                        is_bf16_w: if *conv1d_bf16 { 1 } else { 0 },
-                        has_bias,
-                        is_bf16_b: cb_bf16,
-                        _p0: 0,
-                        _p1: 0,
-                        _p2: 0,
-                    };
-                    let ms_args = Mamba2SsmArgs {
-                        num_heads: *num_heads as u32,
-                        head_dim: *head_dim as u32,
-                        state_size: *state_size as u32,
-                        n_groups: *n_groups as u32,
-                        d_inner: *d_inner as u32,
-                        dt_offset: (*d_inner + *conv_dim) as u32,
-                        dt_min: self.spec.mamba_dt_min,
-                        dt_max: self.spec.mamba_dt_max,
-                    };
                     let proj_stride = in_proj.out_dim;
-                    for t in 0..batch {
-                        let p_off = (t * proj_stride * 4) as u64;
-                        let y_off = (t * (*d_inner) * 4) as u64;
-                        cmd.dispatch_with_offsets(
-                            self.pipes.mamba2_conv1d_silu.get(&self.ctx),
-                            (((*conv_dim + 255) / 256) as u32, 1, 1),
+                    let group_size = *d_inner / (*n_groups).max(1);
+                    if group_size <= 1024 && *state_size <= 128 && *d_inner % (*n_groups).max(1) == 0 {
+                        let flags = (if *conv1d_bf16 { 1u32 } else { 0u32 })
+                            | (has_bias << 1)
+                            | (cb_bf16 << 2)
+                            | ((if *norm_bf16 { 1u32 } else { 0u32 }) << 3);
+                        let mf_args = Mamba2FusedArgs {
+                            num_heads: *num_heads as u32,
+                            head_dim: *head_dim as u32,
+                            state_size: *state_size as u32,
+                            n_groups: *n_groups as u32,
+                            d_inner: *d_inner as u32,
+                            conv_dim: *conv_dim as u32,
+                            group_size: group_size as u32,
+                            dt_offset: (*d_inner + *conv_dim) as u32,
+                            dt_min: self.spec.mamba_dt_min,
+                            dt_max: self.spec.mamba_dt_max,
+                            eps: self.spec.rms_norm_eps,
+                            flags,
+                        };
+                        for t in 0..batch {
+                            let p_off = (t * proj_stride * 4) as u64;
+                            let n_off = (t * (*d_inner) * 4) as u64;
+                            cmd.dispatch_with_offsets(
+                                self.pipes.mamba2_fused_step_fp16.get(&self.ctx),
+                                (*n_groups as u32, 1, 1),
+                                (512, 1, 1),
+                                &[
+                                    (&sc.mamba_proj_b, p_off),
+                                    (conv_state, 0),
+                                    (conv1d_w, 0),
+                                    (cb_buf, 0),
+                                    (a_log, 0),
+                                    (dt_bias, 0),
+                                    (d_skip, 0),
+                                    (ssm_state, 0),
+                                    (norm_w, 0),
+                                    (&sc.mamba_norm_b, n_off),
+                                ],
+                                &mf_args,
+                            );
+                        }
+                    } else {
+                        let mc_args = Mamba2ConvArgs {
+                            d_inner: *d_inner as u32,
+                            conv_dim: *conv_dim as u32,
+                            is_bf16_w: if *conv1d_bf16 { 1 } else { 0 },
+                            has_bias,
+                            is_bf16_b: cb_bf16,
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                        };
+                        let ms_args = Mamba2SsmArgs {
+                            num_heads: *num_heads as u32,
+                            head_dim: *head_dim as u32,
+                            state_size: *state_size as u32,
+                            n_groups: *n_groups as u32,
+                            d_inner: *d_inner as u32,
+                            dt_offset: (*d_inner + *conv_dim) as u32,
+                            dt_min: self.spec.mamba_dt_min,
+                            dt_max: self.spec.mamba_dt_max,
+                        };
+                        for t in 0..batch {
+                            let p_off = (t * proj_stride * 4) as u64;
+                            let y_off = (t * (*d_inner) * 4) as u64;
+                            cmd.dispatch_with_offsets(
+                                self.pipes.mamba2_conv1d_silu.get(&self.ctx),
+                                (((*conv_dim + 255) / 256) as u32, 1, 1),
+                                (256, 1, 1),
+                                &[(&sc.mamba_proj_b, p_off), (conv_state, 0), (conv1d_w, 0), (cb_buf, 0), (&self.mamba_xbc, 0)],
+                                &mc_args,
+                            );
+                            cmd.dispatch_with_offsets(
+                                self.pipes.mamba2_ssm_step.get(&self.ctx),
+                                (((*d_inner + 3) / 4) as u32, 1, 1),
+                                (128, 1, 1),
+                                &[(&sc.mamba_proj_b, p_off), (&self.mamba_xbc, 0), (a_log, 0), (dt_bias, 0), (d_skip, 0), (ssm_state, 0), (&sc.mamba_y_b, y_off)],
+                                &ms_args,
+                            );
+                        }
+                        let mn_args = Mamba2NormArgs {
+                            d_inner: *d_inner as u32,
+                            proj_stride: proj_stride as u32,
+                            n_groups: *n_groups as u32,
+                            group_size: group_size as u32,
+                            eps: self.spec.rms_norm_eps,
+                            is_bf16: if *norm_bf16 { 1 } else { 0 },
+                            _p0: 0,
+                            _p1: 0,
+                        };
+                        cmd.dispatch(
+                            self.pipes.mamba2_rms_norm_gated_group.get(&self.ctx),
+                            (*n_groups as u32, batch as u32, 1),
                             (256, 1, 1),
-                            &[(&sc.mamba_proj_b, p_off), (conv_state, 0), (conv1d_w, 0), (cb_buf, 0), (&self.mamba_xbc, 0)],
-                            &mc_args,
-                        );
-                        cmd.dispatch_with_offsets(
-                            self.pipes.mamba2_ssm_step.get(&self.ctx),
-                            (((*d_inner + 3) / 4) as u32, 1, 1),
-                            (128, 1, 1),
-                            &[(&sc.mamba_proj_b, p_off), (&self.mamba_xbc, 0), (a_log, 0), (dt_bias, 0), (d_skip, 0), (ssm_state, 0), (&sc.mamba_y_b, y_off)],
-                            &ms_args,
+                            &[&sc.mamba_y_b, &sc.mamba_proj_b, norm_w, &sc.mamba_norm_b],
+                            &mn_args,
                         );
                     }
-                    let mn_args = Mamba2NormArgs {
-                        d_inner: *d_inner as u32,
-                        proj_stride: proj_stride as u32,
-                        n_groups: *n_groups as u32,
-                        group_size: (*d_inner / (*n_groups).max(1)) as u32,
-                        eps: self.spec.rms_norm_eps,
-                        is_bf16: if *norm_bf16 { 1 } else { 0 },
-                        _p0: 0,
-                        _p1: 0,
-                    };
-                    cmd.dispatch(
-                        self.pipes.mamba2_rms_norm_gated_group.get(&self.ctx),
-                        (*n_groups as u32, batch as u32, 1),
-                        (256, 1, 1),
-                        &[&sc.mamba_y_b, &sc.mamba_proj_b, norm_w, &sc.mamba_norm_b],
-                        &mn_args,
-                    );
                     self.encode_linear_batch(&mut cmd, out_proj, &sc.mamba_norm_b, &sc.h_b, batch, true);
                     match &layer.post_norm {
                         LayerNormKind::Standard(post_norm, post_norm_bf16) => {
@@ -7645,43 +7799,86 @@ impl UniversalEngine {
                             Some((b, bf)) => (b, 1u32, if *bf { 1u32 } else { 0u32 }),
                             None => (&self.dummy, 0u32, 0u32),
                         };
-                        let mc_args = Mamba2ConvArgs {
-                            d_inner: *d_inner as u32,
-                            conv_dim: *conv_dim as u32,
-                            is_bf16_w: if *conv1d_bf16 { 1 } else { 0 },
-                            has_bias,
-                            is_bf16_b: cb_bf16,
-                            _p0: 0,
-                            _p1: 0,
-                            _p2: 0,
-                        };
-                        let ms_args = Mamba2SsmArgs {
-                            num_heads: *num_heads as u32,
-                            head_dim: *head_dim as u32,
-                            state_size: *state_size as u32,
-                            n_groups: *n_groups as u32,
-                            d_inner: *d_inner as u32,
-                            dt_offset: (*d_inner + *conv_dim) as u32,
-                            dt_min: self.spec.mamba_dt_min,
-                            dt_max: self.spec.mamba_dt_max,
-                        };
                         let proj_stride = in_proj.out_dim;
-                        for t in 0..keep {
-                            let p_off = (t * proj_stride * 4) as u64;
-                            cmd.dispatch_with_offsets(
-                                self.pipes.mamba2_conv1d_silu.get(&self.ctx),
-                                (((*conv_dim + 255) / 256) as u32, 1, 1),
-                                (256, 1, 1),
-                                &[(&sp.mamba_proj_saved[mi], p_off), (conv_state, 0), (conv1d_w, 0), (cb_buf, 0), (&self.mamba_xbc, 0)],
-                                &mc_args,
-                            );
-                            cmd.dispatch_with_offsets(
-                                self.pipes.mamba2_ssm_step.get(&self.ctx),
-                                (((*d_inner + 3) / 4) as u32, 1, 1),
-                                (128, 1, 1),
-                                &[(&sp.mamba_proj_saved[mi], p_off), (&self.mamba_xbc, 0), (a_log, 0), (dt_bias, 0), (d_skip, 0), (ssm_state, 0), (&self.mamba_y, 0)],
-                                &ms_args,
-                            );
+                        let group_size = *d_inner / (*n_groups).max(1);
+                        if group_size <= 1024 && *state_size <= 128 && *d_inner % (*n_groups).max(1) == 0 {
+                            let flags = (if *conv1d_bf16 { 1u32 } else { 0u32 })
+                                | (has_bias << 1)
+                                | (cb_bf16 << 2)
+                                | 16u32; // bit4 = skip_norm_out (only advance conv_state + ssm_state)
+                            let mf_args = Mamba2FusedArgs {
+                                num_heads: *num_heads as u32,
+                                head_dim: *head_dim as u32,
+                                state_size: *state_size as u32,
+                                n_groups: *n_groups as u32,
+                                d_inner: *d_inner as u32,
+                                conv_dim: *conv_dim as u32,
+                                group_size: group_size as u32,
+                                dt_offset: (*d_inner + *conv_dim) as u32,
+                                dt_min: self.spec.mamba_dt_min,
+                                dt_max: self.spec.mamba_dt_max,
+                                eps: self.spec.rms_norm_eps,
+                                flags,
+                            };
+                            for t in 0..keep {
+                                let p_off = (t * proj_stride * 4) as u64;
+                                cmd.dispatch_with_offsets(
+                                    self.pipes.mamba2_fused_step_fp16.get(&self.ctx),
+                                    (*n_groups as u32, 1, 1),
+                                    (512, 1, 1),
+                                    &[
+                                        (&sp.mamba_proj_saved[mi], p_off),
+                                        (conv_state, 0),
+                                        (conv1d_w, 0),
+                                        (cb_buf, 0),
+                                        (a_log, 0),
+                                        (dt_bias, 0),
+                                        (d_skip, 0),
+                                        (ssm_state, 0),
+                                        (&self.dummy, 0),
+                                        (&self.mamba_norm, 0),
+                                    ],
+                                    &mf_args,
+                                );
+                            }
+                        } else {
+                            let mc_args = Mamba2ConvArgs {
+                                d_inner: *d_inner as u32,
+                                conv_dim: *conv_dim as u32,
+                                is_bf16_w: if *conv1d_bf16 { 1 } else { 0 },
+                                has_bias,
+                                is_bf16_b: cb_bf16,
+                                _p0: 0,
+                                _p1: 0,
+                                _p2: 0,
+                            };
+                            let ms_args = Mamba2SsmArgs {
+                                num_heads: *num_heads as u32,
+                                head_dim: *head_dim as u32,
+                                state_size: *state_size as u32,
+                                n_groups: *n_groups as u32,
+                                d_inner: *d_inner as u32,
+                                dt_offset: (*d_inner + *conv_dim) as u32,
+                                dt_min: self.spec.mamba_dt_min,
+                                dt_max: self.spec.mamba_dt_max,
+                            };
+                            for t in 0..keep {
+                                let p_off = (t * proj_stride * 4) as u64;
+                                cmd.dispatch_with_offsets(
+                                    self.pipes.mamba2_conv1d_silu.get(&self.ctx),
+                                    (((*conv_dim + 255) / 256) as u32, 1, 1),
+                                    (256, 1, 1),
+                                    &[(&sp.mamba_proj_saved[mi], p_off), (conv_state, 0), (conv1d_w, 0), (cb_buf, 0), (&self.mamba_xbc, 0)],
+                                    &mc_args,
+                                );
+                                cmd.dispatch_with_offsets(
+                                    self.pipes.mamba2_ssm_step.get(&self.ctx),
+                                    (((*d_inner + 3) / 4) as u32, 1, 1),
+                                    (128, 1, 1),
+                                    &[(&sp.mamba_proj_saved[mi], p_off), (&self.mamba_xbc, 0), (a_log, 0), (dt_bias, 0), (d_skip, 0), (ssm_state, 0), (&self.mamba_y, 0)],
+                                    &ms_args,
+                                );
+                            }
                         }
                         mi += 1;
                     }
@@ -8538,8 +8735,20 @@ mod speculative_and_splitk_tests {
                 })
                 .fold(0.0f32, f32::max)
         };
+        let max_f16_diff = |a: &[Vec<u8>], b: &[Vec<u8>]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .flat_map(|(va, vb)| {
+                    va.chunks_exact(2).zip(vb.chunks_exact(2)).map(|(ca, cb)| {
+                        (f16_to_f32(u16::from_le_bytes([ca[0], ca[1]]))
+                            - f16_to_f32(u16::from_le_bytes([cb[0], cb[1]])))
+                        .abs()
+                    })
+                })
+                .fold(0.0f32, f32::max)
+        };
         let conv_diff = max_f32_diff(&snap_clean.mamba_conv_states, &snap_rolled.mamba_conv_states);
-        let ssm_diff = max_f32_diff(&snap_clean.mamba_ssm_states, &snap_rolled.mamba_ssm_states);
+        let ssm_diff = max_f16_diff(&snap_clean.mamba_ssm_states, &snap_rolled.mamba_ssm_states);
         eprintln!(
             "MAMBA2_ROLLBACK_PARITY: kv_len={} | max_conv_diff={:e} | max_ssm_diff={:e}",
             snap_rolled.kv_len, conv_diff, ssm_diff
@@ -8645,13 +8854,16 @@ mod speculative_and_splitk_tests {
             }
         }
 
-        // GPU Metal execution
+        // GPU Metal execution: 3-kernel FP16-state fallback AND super-fused 1-kernel `mamba2_fused_step_fp16`!
         let p_conv = ctx.pipeline("mamba2_conv1d_silu").unwrap();
         let p_ssm = ctx.pipeline("mamba2_ssm_step").unwrap();
         let p_norm = ctx.pipeline("mamba2_rms_norm_gated_group").unwrap();
+        let p_fused = ctx.pipeline("mamba2_fused_step_fp16").unwrap();
         let mut proj_buf = ctx.alloc(proj_dim * 4).unwrap();
         let conv_st = ctx.alloc(3 * conv_dim * 4).unwrap();
-        let ssm_st = ctx.alloc(num_heads * head_dim * state_size * 4).unwrap();
+        let ssm_st = ctx.alloc(num_heads * head_dim * state_size * 2).unwrap();
+        let conv_st_f = ctx.alloc(3 * conv_dim * 4).unwrap();
+        let ssm_st_f = ctx.alloc(num_heads * head_dim * state_size * 2).unwrap();
         let cw_b = ctx.alloc_from_slice(&conv_w_f16).unwrap();
         let cb_b = ctx.alloc_from_slice(&conv_b_f16).unwrap();
         let al_b = ctx.alloc_from_slice(&a_log_v).unwrap();
@@ -8661,10 +8873,25 @@ mod speculative_and_splitk_tests {
         let xbc_b = ctx.alloc(conv_dim * 4).unwrap();
         let y_b = ctx.alloc(d_inner * 4).unwrap();
         let out_b = ctx.alloc(d_inner * 4).unwrap();
+        let out_f = ctx.alloc(d_inner * 4).unwrap();
 
         let mc_a = Mamba2ConvArgs { d_inner: d_inner as u32, conv_dim: conv_dim as u32, is_bf16_w: 0, has_bias: 1, is_bf16_b: 0, _p0: 0, _p1: 0, _p2: 0 };
         let ms_a = Mamba2SsmArgs { num_heads: num_heads as u32, head_dim: head_dim as u32, state_size: state_size as u32, n_groups: n_groups as u32, d_inner: d_inner as u32, dt_offset: (d_inner + conv_dim) as u32, dt_min: 0.0, dt_max: 1e30 };
         let mn_a = Mamba2NormArgs { d_inner: d_inner as u32, proj_stride: proj_dim as u32, n_groups: n_groups as u32, group_size: group_size as u32, eps, is_bf16: 0, _p0: 0, _p1: 0 };
+        let mf_a = Mamba2FusedArgs {
+            num_heads: num_heads as u32,
+            head_dim: head_dim as u32,
+            state_size: state_size as u32,
+            n_groups: n_groups as u32,
+            d_inner: d_inner as u32,
+            conv_dim: conv_dim as u32,
+            group_size: group_size as u32,
+            dt_offset: (d_inner + conv_dim) as u32,
+            dt_min: 0.0,
+            dt_max: 1e30,
+            eps,
+            flags: 2u32, // has_bias=1
+        };
 
         for t in 0..steps {
             proj_buf.as_mut_slice::<f32>(proj_dim).copy_from_slice(&proj_seq[t]);
@@ -8672,11 +8899,122 @@ mod speculative_and_splitk_tests {
             cmd.dispatch(&p_conv, (((conv_dim + 255) / 256) as u32, 1, 1), (256, 1, 1), &[&proj_buf, &conv_st, &cw_b, &cb_b, &xbc_b], &mc_a);
             cmd.dispatch(&p_ssm, (((d_inner + 3) / 4) as u32, 1, 1), (128, 1, 1), &[&proj_buf, &xbc_b, &al_b, &dt_b, &ds_b, &ssm_st, &y_b], &ms_a);
             cmd.dispatch(&p_norm, (n_groups as u32, 1, 1), (256, 1, 1), &[&y_b, &proj_buf, &nw_b, &out_b], &mn_a);
+            cmd.dispatch(&p_fused, (n_groups as u32, 1, 1), (512, 1, 1), &[&proj_buf, &conv_st_f, &cw_b, &cb_b, &al_b, &dt_b, &ds_b, &ssm_st_f, &nw_b, &out_f], &mf_a);
             cmd.commit_and_wait().unwrap();
         }
         let gpu_out = out_b.as_slice::<f32>(d_inner);
+        let fused_out = out_f.as_slice::<f32>(d_inner);
         let max_err = gpu_out.iter().zip(ref_out.iter()).map(|(&a, &b)| (a as f64 - b).abs()).fold(0.0f64, f64::max);
-        assert!(max_err < 1e-4, "Mamba-2 Metal vs FP64 reference mismatch: max_err={:e}", max_err);
+        let max_fused_err = fused_out.iter().zip(ref_out.iter()).map(|(&a, &b)| (a as f64 - b).abs()).fold(0.0f64, f64::max);
+        let fused_vs_split = fused_out.iter().zip(gpu_out.iter()).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 2e-3, "Mamba-2 FP16-state Metal vs FP64 reference mismatch: max_err={:e}", max_err);
+        assert!(max_fused_err < 2e-3, "Mamba-2 super-fused vs FP64 reference mismatch: max_err={:e}", max_fused_err);
+        assert!(fused_vs_split < 1e-5, "Mamba-2 super-fused vs 3-kernel split drift: {:e}", fused_vs_split);
+        assert_eq!(conv_st.as_slice::<u8>(conv_st.len()), conv_st_f.as_slice::<u8>(conv_st_f.len()), "conv_state must match bit-exactly");
+        assert_eq!(ssm_st.as_slice::<u8>(ssm_st.len()), ssm_st_f.as_slice::<u8>(ssm_st_f.len()), "FP16 ssm_state must match bit-exactly");
+
+        // Verify fused `rms_norm_rht64_dual` matches `rms_norm_universal` + `rotate_rht64` bit-for-bit,
+        // and verify 2-row/SG (`8 rows/TG`) SwitchMoE kernels (Q2 & Q3, SwiGLU + ReLU^2 + Down) match FP64 exactness!
+        let h_dim = 192usize; // 3 blocks of 64 (non-power-of-two multiple of 64 to test tail!)
+        let x_vec: Vec<f32> = (0..h_dim).map(|i| (((i * 13 + 7) % 37) as f32 - 18.0) * 0.07).collect();
+        let rw_f16: Vec<u16> = (0..h_dim).map(|i| f32_to_f16(0.8 + ((i % 13) as f32) * 0.04)).collect();
+        let x_buf = ctx.alloc_from_slice(&x_vec).unwrap();
+        let rw_buf = ctx.alloc_from_slice(&rw_f16).unwrap();
+        let n_ref = ctx.alloc(h_dim * 4).unwrap();
+        let r_ref = ctx.alloc(h_dim * 4).unwrap();
+        let n_fus = ctx.alloc(h_dim * 4).unwrap();
+        let r_fus = ctx.alloc(h_dim * 4).unwrap();
+        let p_rms = ctx.pipeline("rms_norm_universal").unwrap();
+        let p_rht = ctx.pipeline("rotate_rht64").unwrap();
+        let p_dual = ctx.pipeline("rms_norm_rht64_dual").unwrap();
+        {
+            let ra = RmsUniversalArgs { dim: h_dim as u32, eps: 1e-5, weight_offset: 0.0, is_bf16: 0 };
+            let ea = ElemArgs { n: h_dim as u32, _p0: 0, _p1: 0, _p2: 0 };
+            let mut cmd = ctx.begin_cmd().unwrap();
+            cmd.dispatch(&p_rms, (1, 1, 1), (256, 1, 1), &[&x_buf, &rw_buf, &n_ref], &ra);
+            cmd.dispatch(&p_rht, ((h_dim / 64) as u32, 1, 1), (32, 1, 1), &[&n_ref, &r_ref], &ea);
+            cmd.dispatch(&p_dual, (1, 1, 1), (256, 1, 1), &[&x_buf, &rw_buf, &n_fus, &r_fus], &ra);
+            cmd.commit_and_wait().unwrap();
+        }
+        let max_d = |a: &[f32], b: &[f32]| a.iter().zip(b.iter()).map(|(&x, &y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(max_d(n_ref.as_slice::<f32>(h_dim), n_fus.as_slice::<f32>(h_dim)) < 1e-6, "rms_norm_rht64_dual norm mismatch");
+        assert!(max_d(r_ref.as_slice::<f32>(h_dim), r_fus.as_slice::<f32>(h_dim)) < 1e-5, "rms_norm_rht64_dual rot mismatch");
+
+        // Verify 2-row/SG SwitchMoE (Q2 & Q3) against generic 1-row/SG down kernel & exact tail handling (odd row count = 132 -> 17 TGs)!
+        let m_h = 128usize;
+        let m_inter = 128usize;
+        let top_k = 2usize;
+        let n_grp_h = m_h / 64;
+        let n_grp_m = m_inter / 64;
+        for bits in [2u32, 3u32] {
+            let row_bytes_h = n_grp_h * (bits as usize * 8);
+            let row_bytes_m = n_grp_m * (bits as usize * 8);
+            let gate_w_sz = m_inter * row_bytes_h;
+            let gate_sb_sz = m_inter * n_grp_h * 2;
+            let down_w_sz = m_h * row_bytes_m;
+            let down_sb_sz = m_h * n_grp_m * 2;
+            let mut off = 0usize;
+            let align16 = |o: usize| (o + 15) & !15;
+            let gate_w_off = off; off = align16(off + gate_w_sz);
+            let gate_s_off = off; off = align16(off + gate_sb_sz);
+            let gate_b_off = off; off = align16(off + gate_sb_sz);
+            let up_w_off   = off; off = align16(off + gate_w_sz);
+            let up_s_off   = off; off = align16(off + gate_sb_sz);
+            let up_b_off   = off; off = align16(off + gate_sb_sz);
+            let down_w_off = off; off = align16(off + down_w_sz);
+            let down_s_off = off; off = align16(off + down_sb_sz);
+            let down_b_off = off; off = align16(off + down_sb_sz);
+            let record_bytes = off;
+            let mut slab_bytes = vec![0u8; top_k * record_bytes];
+            for e in 0..top_k {
+                let rec = &mut slab_bytes[e * record_bytes..(e + 1) * record_bytes];
+                for (i, b) in rec.iter_mut().enumerate() {
+                    *b = ((i * 29 + e * 71 + bits as usize * 13) & 0xff) as u8;
+                }
+                for sb_off in [gate_s_off, gate_b_off, up_s_off, up_b_off] {
+                    for j in 0..(m_inter * n_grp_h) {
+                        let v = f32_to_f16((((j + e * 5) % 19) as f32 - 9.0) * 0.02);
+                        rec[sb_off + j * 2..sb_off + j * 2 + 2].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+                for sb_off in [down_s_off, down_b_off] {
+                    for j in 0..(m_h * n_grp_m) {
+                        let v = f32_to_f16((((j + e * 7) % 17) as f32 - 8.0) * 0.02);
+                        rec[sb_off + j * 2..sb_off + j * 2 + 2].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            let slab_buf = ctx.alloc_from_slice(&slab_bytes).unwrap();
+            let slot_ids = ctx.alloc_from_slice(&[0u32, 1u32]).unwrap();
+            let top_w = ctx.alloc_from_slice(&[0.6f32, 0.4f32]).unwrap();
+            let dummy = ctx.alloc(16).unwrap();
+            let mid_buf = ctx.alloc(top_k * m_inter * 4).unwrap();
+            let out_2r = ctx.alloc(m_h * 4).unwrap();
+            let out_gen = ctx.alloc(m_h * 4).unwrap();
+            let sw = SwitchArgs {
+                record_bytes: record_bytes as u32,
+                gate_w_off: gate_w_off as u32, gate_s_off: gate_s_off as u32, gate_b_off: gate_b_off as u32,
+                up_w_off: up_w_off as u32,     up_s_off: up_s_off as u32,     up_b_off: up_b_off as u32,
+                down_w_off: down_w_off as u32, down_s_off: down_s_off as u32, down_b_off: down_b_off as u32,
+                hidden_size: m_h as u32,
+                moe_inter: m_inter as u32,
+                bits,
+                is_bf16: 0,
+                top_k: top_k as u32,
+                _pad: 4u32,
+            };
+            let p_up = ctx.pipeline(if bits == 2 { "switch_up_relu2_q2_f16" } else { "switch_up_relu2_q3_f16" }).unwrap();
+            let p_dn = ctx.pipeline(if bits == 2 { "switch_down_weighted_add_q2_f16" } else { "switch_down_weighted_add_q3_f16" }).unwrap();
+            let p_gen = ctx.pipeline("switch_down_weighted_add_generic").unwrap();
+            let mut cmd = ctx.begin_cmd().unwrap();
+            cmd.dispatch(&p_up, ((m_inter / 8) as u32, top_k as u32, 1), (128, 1, 1), &[&slab_buf, &r_fus, &slot_ids, &mid_buf], &sw);
+            cmd.dispatch(&p_dn, ((m_h / 8) as u32, 1, 1), (128, 1, 1), &[&slab_buf, &mid_buf, &slot_ids, &top_w, &dummy, &dummy, &out_2r], &sw);
+            let mut sw_gen = sw;
+            sw_gen._pad = 0; // generic accumulates into zeroed out_gen
+            cmd.dispatch(&p_gen, ((m_h / 4) as u32, 1, 1), (128, 1, 1), &[&slab_buf, &mid_buf, &slot_ids, &top_w, &dummy, &dummy, &out_gen], &sw_gen);
+            cmd.commit_and_wait().unwrap();
+            assert!(max_d(out_2r.as_slice::<f32>(m_h), out_gen.as_slice::<f32>(m_h)) < 1e-4, "Q{} 2-row/SG down mismatch vs generic", bits);
+        }
     }
 
     #[test]

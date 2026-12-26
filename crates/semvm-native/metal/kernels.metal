@@ -1172,7 +1172,7 @@ inline float dot_16_qbits_t(
     }
 }
 
-// Compile-time specialized SwitchGLU Gate + Up + SiLU (1 row/SG = 1,024 TGs, ZERO branch, ZERO register spill!)
+// Compile-time specialized SwitchGLU Gate + Up + SiLU (2 rows/SG = 8 rows/TG, sharing x in registers!)
 template <uint BITS, bool IS_BF16>
 kernel void switch_gate_up_silu_tmpl(
     const device uchar* slab     [[buffer(0)]],
@@ -1186,27 +1186,28 @@ kernel void switch_gate_up_silu_tmpl(
     uint tid   = tid2.x;
     uint sg_id = tid >> 5;
     uint lane  = tid & 31u;
-    uint row   = (tg_pos.x << 2) + sg_id;
+    uint row0  = (tg_pos.x << 3) + (sg_id << 1);
     uint e_idx = tg_pos.y;
-    if (row >= a.moe_inter || e_idx >= a.top_k) return;
+    if (row0 >= a.moe_inter || e_idx >= a.top_k) return;
+    bool has_r1 = (row0 + 1u) < a.moe_inter;
 
     uint slot      = slot_ids[e_idx];
     uint n_groups  = a.hidden_size >> 6;
     uint row_bytes = n_groups * (BITS * 8u);
 
-    const device uchar* rec    = slab + ulong(slot) * ulong(a.record_bytes);
-    const device uchar* gw_row = rec + a.gate_w_off + row * row_bytes;
-    const device uchar* uw_row = rec + a.up_w_off   + row * row_bytes;
-    const device ushort* gs    = (const device ushort*)(rec + a.gate_s_off) + row * n_groups;
-    const device ushort* gb    = (const device ushort*)(rec + a.gate_b_off) + row * n_groups;
-    const device ushort* us    = (const device ushort*)(rec + a.up_s_off)   + row * n_groups;
-    const device ushort* ub    = (const device ushort*)(rec + a.up_b_off)   + row * n_groups;
+    const device uchar* rec     = slab + ulong(slot) * ulong(a.record_bytes);
+    const device uchar* gw0     = rec + a.gate_w_off + ulong(row0) * ulong(row_bytes);
+    const device uchar* uw0     = rec + a.up_w_off   + ulong(row0) * ulong(row_bytes);
+    const device ushort* gs0    = (const device ushort*)(rec + a.gate_s_off) + ulong(row0) * ulong(n_groups);
+    const device ushort* gb0    = (const device ushort*)(rec + a.gate_b_off) + ulong(row0) * ulong(n_groups);
+    const device ushort* us0    = (const device ushort*)(rec + a.up_s_off)   + ulong(row0) * ulong(n_groups);
+    const device ushort* ub0    = (const device ushort*)(rec + a.up_b_off)   + ulong(row0) * ulong(n_groups);
 
     uint g_in_iter = lane >> 2;
     uint sub       = lane & 3u;
 
-    float acc_g = 0.0f;
-    float acc_u = 0.0f;
+    float acc_g0 = 0.0f, acc_u0 = 0.0f;
+    float acc_g1 = 0.0f, acc_u1 = 0.0f;
 
     for (uint g_base = 0u; g_base < n_groups; g_base += 8u) {
         uint g = g_base + g_in_iter;
@@ -1219,15 +1220,26 @@ kernel void switch_gate_up_silu_tmpl(
             float4 xs = (x0 + x1) + (x2 + x3);
             float sum_x = (xs.x + xs.y) + (xs.z + xs.w);
 
-            acc_g += fma(load_sb_t<IS_BF16>(gs, g), dot_16_qbits_t<BITS>(gw_row, g, sub, x0, x1, x2, x3), load_sb_t<IS_BF16>(gb, g) * sum_x);
-            acc_u += fma(load_sb_t<IS_BF16>(us, g), dot_16_qbits_t<BITS>(uw_row, g, sub, x0, x1, x2, x3), load_sb_t<IS_BF16>(ub, g) * sum_x);
+            acc_g0 += fma(load_sb_t<IS_BF16>(gs0, g), dot_16_qbits_t<BITS>(gw0, g, sub, x0, x1, x2, x3), load_sb_t<IS_BF16>(gb0, g) * sum_x);
+            acc_u0 += fma(load_sb_t<IS_BF16>(us0, g), dot_16_qbits_t<BITS>(uw0, g, sub, x0, x1, x2, x3), load_sb_t<IS_BF16>(ub0, g) * sum_x);
+            if (has_r1) {
+                acc_g1 += fma(load_sb_t<IS_BF16>(gs0 + n_groups, g), dot_16_qbits_t<BITS>(gw0 + row_bytes, g, sub, x0, x1, x2, x3), load_sb_t<IS_BF16>(gb0 + n_groups, g) * sum_x);
+                acc_u1 += fma(load_sb_t<IS_BF16>(us0 + n_groups, g), dot_16_qbits_t<BITS>(uw0 + row_bytes, g, sub, x0, x1, x2, x3), load_sb_t<IS_BF16>(ub0 + n_groups, g) * sum_x);
+            }
         }
     }
 
-    acc_g = simd_sum(acc_g);
-    acc_u = simd_sum(acc_u);
+    acc_g0 = simd_sum(acc_g0);
+    acc_u0 = simd_sum(acc_u0);
     if (lane == 0u) {
-        mid_out[e_idx * a.moe_inter + row] = (acc_g / (1.0f + exp(-acc_g))) * acc_u;
+        mid_out[e_idx * a.moe_inter + row0] = (acc_g0 / (1.0f + exp(-acc_g0))) * acc_u0;
+    }
+    if (has_r1) {
+        acc_g1 = simd_sum(acc_g1);
+        acc_u1 = simd_sum(acc_u1);
+        if (lane == 0u) {
+            mid_out[e_idx * a.moe_inter + row0 + 1u] = (acc_g1 / (1.0f + exp(-acc_g1))) * acc_u1;
+        }
     }
 }
 
@@ -1331,6 +1343,70 @@ kernel void rms_norm_universal(
     for (uint i = tid; i < a.dim; i += TG) {
         float wi = load_sb(w, i, a.is_bf16) + a.weight_offset;
         out[i] = x[i] * inv_rms * wi;
+    }
+}
+
+// Fused RMSNorm + RHT-64 dual output (`norm_out = rms(x)*w` AND `rot_out = RHT64(norm_out)` in 1 single pass!)
+// Eliminates the separate `rotate_rht64` dispatch, GPU barrier, and global read of `norm_out` on every MoE layer.
+// Grid: (1, 1, 1), TG: (256, 1, 1) — requires `a.dim % 64 == 0`.
+kernel void rms_norm_rht64_dual(
+    const device float*  x        [[buffer(0)]],
+    const device ushort* w        [[buffer(1)]],
+    device float*        norm_out [[buffer(2)]],
+    device float*        rot_out  [[buffer(3)]],
+    constant RmsUniversalArgs& a  [[buffer(4)]],
+    uint tid                      [[thread_position_in_threadgroup]]
+) {
+    constexpr uint TG = 256;
+    constexpr uint NSG = TG / 32;
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    threadgroup float sg_sum[NSG];
+
+    float local_sq = 0.0f;
+    for (uint i = tid; i < a.dim; i += TG) {
+        float v = x[i];
+        local_sq += v * v;
+    }
+    float s = simd_sum(local_sq);
+    if (lane == 0u) sg_sum[sg_id] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        float v = (lane < NSG) ? sg_sum[lane] : 0.0f;
+        float total = simd_sum(v);
+        if (lane == 0u) {
+            sg_sum[0] = rsqrt(total / float(a.dim) + a.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = sg_sum[0];
+
+    uint n_blocks = a.dim >> 6;
+    uint i0 = lane << 1;
+    uint i1 = i0 + 1u;
+    for (uint blk = sg_id; blk < n_blocks; blk += NSG) {
+        uint base = blk << 6;
+        float nv0 = x[base + i0] * inv_rms * (load_sb(w, base + i0, a.is_bf16) + a.weight_offset);
+        float nv1 = x[base + i1] * inv_rms * (load_sb(w, base + i1, a.is_bf16) + a.weight_offset);
+        norm_out[base + i0] = nv0;
+        norm_out[base + i1] = nv1;
+
+        float v0 = nv0 * RHT64_SIGNS[i0];
+        float v1 = nv1 * RHT64_SIGNS[i1];
+        float t0 = v0 + v1;
+        float t1 = v0 - v1;
+        v0 = t0;
+        v1 = t1;
+        for (uint st = 1u; st < 32u; st <<= 1) {
+            float o0 = simd_shuffle_xor(v0, ushort(st));
+            float o1 = simd_shuffle_xor(v1, ushort(st));
+            bool lo = (lane & st) == 0u;
+            v0 = lo ? (v0 + o0) : (o0 - v0);
+            v1 = lo ? (v1 + o1) : (o1 - v1);
+        }
+        rot_out[base + i0] = v0 * 0.125f;
+        rot_out[base + i1] = v1 * 0.125f;
     }
 }
 
@@ -5408,6 +5484,7 @@ kernel void hc_up_mix_q4_fused(
 
 // Compile-time specialized SwitchGLU Down Weighted Add (ZERO inner-loop bit/dtype branches!)
 // a._pad: bit0 = has_shared, bit1 = has_shared_gate, bit2 = overwrite (instead of +=, avoids zero_buf_f32!)
+// 2 rows/SG = 8 rows/TG, sharing `mid_in` (x0..x3) and `sum_x` in registers across 2 output rows!
 template <uint BITS, bool IS_BF16>
 kernel void switch_down_weighted_add_tmpl(
     const device uchar* slab       [[buffer(0)]],
@@ -5423,22 +5500,24 @@ kernel void switch_down_weighted_add_tmpl(
 ) {
     uint sg_id = tid >> 5;
     uint lane  = tid & 31u;
-    uint row   = (tg_pos << 2) + sg_id;
-    if (row >= a.hidden_size) return;
+    uint row0  = (tg_pos << 3) + (sg_id << 1);
+    if (row0 >= a.hidden_size) return;
+    bool has_r1 = (row0 + 1u) < a.hidden_size;
 
     uint n_groups  = a.moe_inter >> 6;
     uint row_bytes = n_groups * (BITS * 8u);
     uint g_in_iter = lane >> 2;
     uint sub       = lane & 3u;
 
-    float total = 0.0f;
+    float total0 = 0.0f;
+    float total1 = 0.0f;
     for (uint e_idx = 0u; e_idx < a.top_k; ++e_idx) {
         uint slot = slot_ids[e_idx];
         float wt  = top_w[e_idx];
-        const device uchar* rec    = slab + ulong(slot) * ulong(a.record_bytes);
-        const device uchar* dw_row = rec + a.down_w_off + ulong(row) * ulong(row_bytes);
-        const device ushort* ds    = (const device ushort*)(rec + a.down_s_off) + ulong(row) * ulong(n_groups);
-        const device ushort* db    = (const device ushort*)(rec + a.down_b_off) + ulong(row) * ulong(n_groups);
+        const device uchar* rec  = slab + ulong(slot) * ulong(a.record_bytes);
+        const device uchar* dw0  = rec + a.down_w_off + ulong(row0) * ulong(row_bytes);
+        const device ushort* ds0 = (const device ushort*)(rec + a.down_s_off) + ulong(row0) * ulong(n_groups);
+        const device ushort* db0 = (const device ushort*)(rec + a.down_b_off) + ulong(row0) * ulong(n_groups);
 
         for (uint g_base = 0u; g_base < n_groups; g_base += 8u) {
             uint g = g_base + g_in_iter;
@@ -5451,23 +5530,42 @@ kernel void switch_down_weighted_add_tmpl(
                 float4 xs = (x0 + x1) + (x2 + x3);
                 float sum_x = (xs.x + xs.y) + (xs.z + xs.w);
 
-                float dd = dot_16_qbits_t<BITS>(dw_row, g, sub, x0, x1, x2, x3);
-                total += wt * fma(load_sb_t<IS_BF16>(ds, g), dd, load_sb_t<IS_BF16>(db, g) * sum_x);
+                float dd0 = dot_16_qbits_t<BITS>(dw0, g, sub, x0, x1, x2, x3);
+                total0 += wt * fma(load_sb_t<IS_BF16>(ds0, g), dd0, load_sb_t<IS_BF16>(db0, g) * sum_x);
+                if (has_r1) {
+                    float dd1 = dot_16_qbits_t<BITS>(dw0 + row_bytes, g, sub, x0, x1, x2, x3);
+                    total1 += wt * fma(load_sb_t<IS_BF16>(ds0 + n_groups, g), dd1, load_sb_t<IS_BF16>(db0 + n_groups, g) * sum_x);
+                }
             }
         }
     }
 
-    total = simd_sum(total);
+    total0 = simd_sum(total0);
     if (lane == 0u) {
-        float extra = 0.0f;
+        float extra0 = 0.0f;
         if ((a._pad & 1u) != 0u) {
             float sg = ((a._pad & 2u) != 0u) ? (1.0f / (1.0f + exp(-sh_gate[0]))) : 1.0f;
-            extra = sg * sh_out[row];
+            extra0 = sg * sh_out[row0];
         }
         if ((a._pad & 4u) != 0u) {
-            h_residual[row] = total + extra;
+            h_residual[row0] = total0 + extra0;
         } else {
-            h_residual[row] += total + extra;
+            h_residual[row0] += total0 + extra0;
+        }
+    }
+    if (has_r1) {
+        total1 = simd_sum(total1);
+        if (lane == 0u) {
+            float extra1 = 0.0f;
+            if ((a._pad & 1u) != 0u) {
+                float sg = ((a._pad & 2u) != 0u) ? (1.0f / (1.0f + exp(-sh_gate[0]))) : 1.0f;
+                extra1 = sg * sh_out[row0 + 1u];
+            }
+            if ((a._pad & 4u) != 0u) {
+                h_residual[row0 + 1u] = total1 + extra1;
+            } else {
+                h_residual[row0 + 1u] += total1 + extra1;
+            }
         }
     }
 }
@@ -6997,7 +7095,7 @@ struct Mamba2SsmArgs {
     float dt_max;     // time_step_limit[1] (1e30 normally)
 };
 
-// High-occupancy Mamba-2 selective state-space recurrence (4 rows per TG = 1 row/SG = 1,024 TGs for 4096 rows!)
+// High-occupancy Mamba-2 selective state-space recurrence (4 rows per TG, FP16 state storage w/ FP32 math!)
 // Grid: (ceil(num_heads * head_dim / 4), 1, 1), TG: (128, 1, 1)
 kernel void mamba2_ssm_step(
     const device float* projected [[buffer(0)]], // [proj_dim], dt at `dt_offset`
@@ -7005,7 +7103,7 @@ kernel void mamba2_ssm_step(
     const device float* a_log     [[buffer(2)]], // [num_heads] F32
     const device float* dt_bias   [[buffer(3)]], // [num_heads] F32
     const device float* d_skip    [[buffer(4)]], // [num_heads] F32
-    device float*       ssm_state [[buffer(5)]], // [num_heads, head_dim, state_size] F32
+    device half*        ssm_state [[buffer(5)]], // [num_heads, head_dim, state_size] FP16
     device float*       out_y     [[buffer(6)]], // [num_heads * head_dim] F32
     constant Mamba2SsmArgs& a     [[buffer(7)]],
     uint tg_pos                   [[threadgroup_position_in_grid]],
@@ -7018,7 +7116,6 @@ kernel void mamba2_ssm_step(
     if (idx >= total_rows) return;
 
     uint h = idx / a.head_dim;
-    uint d = idx - h * a.head_dim;
     uint g = h / (a.num_heads / a.n_groups);
 
     float dt_raw = projected[a.dt_offset + h] + dt_bias[h];
@@ -7036,22 +7133,166 @@ kernel void mamba2_ssm_step(
         ulong c_base = ulong(a.d_inner) + ulong(a.n_groups + g) * ulong(a.state_size) + n_off;
         float4 b_vec = *(const device float4*)(xbc_act + b_base);
         float4 c_vec = *(const device float4*)(xbc_act + c_base);
-        float4 s = *(device float4*)(ssm_state + st_off);
+        float4 s = float4(*(device half4*)(ssm_state + st_off));
         s = fma(b_vec, dtx, s * dA);
-        *(device float4*)(ssm_state + st_off) = s;
+        *(device half4*)(ssm_state + st_off) = half4(s);
         y_part = dot(s, c_vec);
     } else if (n_off < a.state_size) {
         ulong b_base = ulong(a.d_inner) + ulong(g) * ulong(a.state_size);
         ulong c_base = ulong(a.d_inner) + ulong(a.n_groups + g) * ulong(a.state_size);
         for (uint n = n_off; n < a.state_size; ++n) {
-            float s = fma(xbc_act[b_base + n], dtx, ssm_state[ulong(idx) * ulong(a.state_size) + n] * dA);
-            ssm_state[ulong(idx) * ulong(a.state_size) + n] = s;
+            ulong si = ulong(idx) * ulong(a.state_size) + n;
+            float s = fma(xbc_act[b_base + n], dtx, float(ssm_state[si]) * dA);
+            ssm_state[si] = half(s);
             y_part += s * xbc_act[c_base + n];
         }
     }
     float y_val = simd_sum(y_part) + d_skip[h] * x_val;
     if (lane == 0u) {
         out_y[idx] = y_val;
+    }
+}
+
+struct Mamba2FusedArgs {
+    uint num_heads;
+    uint head_dim;
+    uint state_size;  // <= 128
+    uint n_groups;
+    uint d_inner;     // num_heads * head_dim
+    uint conv_dim;    // d_inner + 2 * n_groups * state_size
+    uint group_size;  // d_inner / n_groups (<= 1024)
+    uint dt_offset;   // d_inner + conv_dim
+    float dt_min;
+    float dt_max;
+    float eps;
+    uint flags;       // bit0=conv_w_bf16, bit1=has_conv_bias, bit2=conv_b_bf16, bit3=norm_w_bf16, bit4=skip_norm_out
+};
+
+// Super-Fused Single-Kernel Mamba-2 Step (Conv1d+Bias+SiLU -> FP16-State SSM -> Gated Group RMSNorm!)
+// Eliminates 2 full GPU dispatches/barriers + `mamba_xbc`/`mamba_y` global roundtrips,
+// caches B/C in threadgroup SRAM, and halves `ssm_state` DRAM traffic via FP16 storage (FP32 math)!
+// Grid: (n_groups, 1, 1), TG: (512, 1, 1) — requires group_size <= 1024 and state_size <= 128.
+kernel void mamba2_fused_step_fp16(
+    const device float*  projected  [[buffer(0)]], // [proj_dim]: z[d_inner], xBC[conv_dim], dt[num_heads]
+    device float*        conv_state [[buffer(1)]], // [3, conv_dim] F32
+    const device ushort* conv_w     [[buffer(2)]], // [conv_dim, 4] F16/BF16
+    const device ushort* conv_b     [[buffer(3)]], // [conv_dim] F16/BF16
+    const device float*  a_log      [[buffer(4)]], // [num_heads] F32
+    const device float*  dt_bias    [[buffer(5)]], // [num_heads] F32
+    const device float*  d_skip     [[buffer(6)]], // [num_heads] F32
+    device half*         ssm_state  [[buffer(7)]], // [num_heads, head_dim, state_size] FP16
+    const device ushort* norm_w     [[buffer(8)]], // [d_inner] F16/BF16
+    device float*        out_norm   [[buffer(9)]], // [d_inner] F32
+    constant Mamba2FusedArgs& a     [[buffer(10)]],
+    uint g                          [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_position_in_threadgroup]]
+) {
+    if (g >= a.n_groups) return;
+
+    uint D         = a.conv_dim;
+    uint g_start   = g * a.group_size;
+    uint b_off_c   = a.d_inner + g * a.state_size;
+    uint c_off_c   = a.d_inner + (a.n_groups + g) * a.state_size;
+    uint is_bf16_w = a.flags & 1u;
+    uint has_bias  = (a.flags >> 1u) & 1u;
+    uint is_bf16_b = (a.flags >> 2u) & 1u;
+    uint is_bf16_n = (a.flags >> 3u) & 1u;
+    uint skip_norm = (a.flags >> 4u) & 1u;
+
+    threadgroup float sh_x[1024];
+    threadgroup float sh_B[128];
+    threadgroup float sh_C[128];
+    threadgroup float sh_sq[16];
+
+    #define MAMBA_CONV_STEP(ch, dst_expr) do { \
+        uint _c = (ch); \
+        float _s0 = conv_state[0u * D + _c]; \
+        float _s1 = conv_state[1u * D + _c]; \
+        float _s2 = conv_state[2u * D + _c]; \
+        float _s3 = projected[a.d_inner + _c]; \
+        conv_state[0u * D + _c] = _s1; \
+        conv_state[1u * D + _c] = _s2; \
+        conv_state[2u * D + _c] = _s3; \
+        uint _wb = _c * 4u; \
+        float _raw = fma(_s0, load_sb(conv_w, _wb + 0u, is_bf16_w), \
+                     fma(_s1, load_sb(conv_w, _wb + 1u, is_bf16_w), \
+                     fma(_s2, load_sb(conv_w, _wb + 2u, is_bf16_w), \
+                         _s3 * load_sb(conv_w, _wb + 3u, is_bf16_w)))); \
+        if (has_bias != 0u) _raw += load_sb(conv_b, _c, is_bf16_b); \
+        (dst_expr) = _raw / (1.0f + exp(-_raw)); \
+    } while (0)
+
+    for (uint i = tid; i < a.group_size; i += 512u) {
+        MAMBA_CONV_STEP(g_start + i, sh_x[i]);
+    }
+    if (tid < a.state_size) {
+        MAMBA_CONV_STEP(b_off_c + tid, sh_B[tid]);
+    } else if (tid >= 256u && (tid - 256u) < a.state_size) {
+        uint n = tid - 256u;
+        MAMBA_CONV_STEP(c_off_c + n, sh_C[n]);
+    }
+    #undef MAMBA_CONV_STEP
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint n_off = lane << 2;
+
+    float4 b_vec = float4(0.0f);
+    float4 c_vec = float4(0.0f);
+    if (n_off + 3u < a.state_size) {
+        b_vec = *(threadgroup float4*)(sh_B + n_off);
+        c_vec = *(threadgroup float4*)(sh_C + n_off);
+    }
+
+    float sg_sq = 0.0f;
+    for (uint r = sg_id; r < a.group_size; r += 16u) {
+        uint idx = g_start + r;
+        uint h   = idx / a.head_dim;
+
+        float dt_raw = projected[a.dt_offset + h] + dt_bias[h];
+        float dt = (dt_raw > 20.0f) ? dt_raw : log(1.0f + exp(dt_raw));
+        dt = clamp(dt, a.dt_min, a.dt_max);
+        float dA = exp(dt * (-exp(a_log[h])));
+        float x_val = sh_x[r];
+        float dtx = dt * x_val;
+
+        ulong st_off = ulong(idx) * ulong(a.state_size) + n_off;
+        float y_part = 0.0f;
+        if (n_off + 3u < a.state_size) {
+            float4 s = float4(*(device half4*)(ssm_state + st_off));
+            s = fma(b_vec, dtx, s * dA);
+            *(device half4*)(ssm_state + st_off) = half4(s);
+            y_part = dot(s, c_vec);
+        } else if (n_off < a.state_size) {
+            for (uint n = n_off; n < a.state_size; ++n) {
+                ulong si = ulong(idx) * ulong(a.state_size) + n;
+                float s = fma(sh_B[n], dtx, float(ssm_state[si]) * dA);
+                ssm_state[si] = half(s);
+                y_part += s * sh_C[n];
+            }
+        }
+        float y_val = simd_sum(y_part) + d_skip[h] * x_val;
+        if (lane == 0u && skip_norm == 0u) {
+            float zv = projected[idx];
+            float yg = y_val * (zv / (1.0f + exp(-zv)));
+            sh_x[r] = yg;
+            sg_sq += yg * yg;
+        }
+    }
+
+    if (skip_norm != 0u) return;
+
+    if (lane == 0u) sh_sq[sg_id] = sg_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total_sq = 0.0f;
+    for (uint s = 0u; s < 16u; ++s) total_sq += sh_sq[s];
+    float inv_rms = rsqrt(total_sq / float(a.group_size) + a.eps);
+
+    for (uint i = tid; i < a.group_size; i += 512u) {
+        float wi = load_sb(norm_w, g_start + i, is_bf16_n);
+        out_norm[g_start + i] = sh_x[i] * inv_rms * wi;
     }
 }
 
@@ -7123,8 +7364,8 @@ kernel void relu2_inplace(
     x[i] = v * v;
 }
 
-// Single-token 2-Projection ReLU^2 SwitchMoE Up (`mid = relu2(up(x))`, no gate_proj -> 33% less DRAM!)
-// Grid: (ceil(moe_inter / 4), top_k, 1), TG: (128, 1, 1)
+// Single-token 2-Projection ReLU^2 SwitchMoE Up (2 rows/SG = 8 rows/TG, sharing x in registers!)
+// Grid: (ceil(moe_inter / 8), top_k, 1), TG: (128, 1, 1)
 template <uint BITS, bool IS_BF16>
 kernel void switch_up_relu2_tmpl(
     const device uchar* slab     [[buffer(0)]],
@@ -7138,23 +7379,25 @@ kernel void switch_up_relu2_tmpl(
     uint tid   = tid2.x;
     uint sg_id = tid >> 5;
     uint lane  = tid & 31u;
-    uint row   = (tg_pos.x << 2) + sg_id;
+    uint row0  = (tg_pos.x << 3) + (sg_id << 1);
     uint e_idx = tg_pos.y;
-    if (row >= a.moe_inter || e_idx >= a.top_k) return;
+    if (row0 >= a.moe_inter || e_idx >= a.top_k) return;
+    bool has_r1 = (row0 + 1u) < a.moe_inter;
 
     uint slot      = slot_ids[e_idx];
     uint n_groups  = a.hidden_size >> 6;
     uint row_bytes = n_groups * (BITS * 8u);
 
-    const device uchar* rec    = slab + ulong(slot) * ulong(a.record_bytes);
-    const device uchar* uw_row = rec + a.up_w_off + ulong(row) * ulong(row_bytes);
-    const device ushort* us    = (const device ushort*)(rec + a.up_s_off) + ulong(row) * ulong(n_groups);
-    const device ushort* ub    = (const device ushort*)(rec + a.up_b_off) + ulong(row) * ulong(n_groups);
+    const device uchar* rec = slab + ulong(slot) * ulong(a.record_bytes);
+    const device uchar* uw0 = rec + a.up_w_off + ulong(row0) * ulong(row_bytes);
+    const device ushort* us0 = (const device ushort*)(rec + a.up_s_off) + ulong(row0) * ulong(n_groups);
+    const device ushort* ub0 = (const device ushort*)(rec + a.up_b_off) + ulong(row0) * ulong(n_groups);
 
     uint g_in_iter = lane >> 2;
     uint sub       = lane & 3u;
 
-    float acc_u = 0.0f;
+    float acc_u0 = 0.0f;
+    float acc_u1 = 0.0f;
     for (uint g_base = 0u; g_base < n_groups; g_base += 8u) {
         uint g = g_base + g_in_iter;
         if (g < n_groups) {
@@ -7166,14 +7409,24 @@ kernel void switch_up_relu2_tmpl(
             float4 xs = (x0 + x1) + (x2 + x3);
             float sum_x = (xs.x + xs.y) + (xs.z + xs.w);
 
-            acc_u += fma(load_sb_t<IS_BF16>(us, g), dot_16_qbits_t<BITS>(uw_row, g, sub, x0, x1, x2, x3), load_sb_t<IS_BF16>(ub, g) * sum_x);
+            acc_u0 += fma(load_sb_t<IS_BF16>(us0, g), dot_16_qbits_t<BITS>(uw0, g, sub, x0, x1, x2, x3), load_sb_t<IS_BF16>(ub0, g) * sum_x);
+            if (has_r1) {
+                acc_u1 += fma(load_sb_t<IS_BF16>(us0 + n_groups, g), dot_16_qbits_t<BITS>(uw0 + row_bytes, g, sub, x0, x1, x2, x3), load_sb_t<IS_BF16>(ub0 + n_groups, g) * sum_x);
+            }
         }
     }
 
-    acc_u = simd_sum(acc_u);
+    acc_u0 = simd_sum(acc_u0);
     if (lane == 0u) {
-        float v = max(acc_u, 0.0f);
-        mid_out[e_idx * a.moe_inter + row] = v * v;
+        float v0 = max(acc_u0, 0.0f);
+        mid_out[e_idx * a.moe_inter + row0] = v0 * v0;
+    }
+    if (has_r1) {
+        acc_u1 = simd_sum(acc_u1);
+        if (lane == 0u) {
+            float v1 = max(acc_u1, 0.0f);
+            mid_out[e_idx * a.moe_inter + row0 + 1u] = v1 * v1;
+        }
     }
 }
 
