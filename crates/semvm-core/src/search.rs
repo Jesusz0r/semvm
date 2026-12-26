@@ -11,6 +11,7 @@
 //! trigger automatic rewind to the highest-scoring unexplored checkpoint, escaping
 //! garden paths without regenerating from scratch.
 
+use crate::effects::{DefCache, VerifyRecord};
 use crate::trie::{TokenMask, TokenTrie};
 use crate::vm::{MaskConfig, MaskEngine, MaskTelemetry, SemanticVM};
 
@@ -118,6 +119,8 @@ pub struct SearchController<V: SemanticVM> {
     /// When true, mid-generation friction backtracking is active.
     /// EGTS can keep Candidate 1 greedy-first and activate friction escape after rejection.
     pub friction_backtrack_enabled: bool,
+    /// Blood-inspired definition-addressed verification cache (sub-microsecond candidate memoization).
+    pub def_cache: DefCache,
     pub stats: SearchStats,
 }
 
@@ -134,8 +137,17 @@ impl<V: SemanticVM> SearchController<V> {
             cumulative_base_logprob: 0.0,
             friction_since_checkpoint: 0.0,
             friction_backtrack_enabled: config.max_backtracks > 0,
+            def_cache: DefCache::new(1024),
             stats: SearchStats::default(),
         }
+    }
+
+    /// Definition-addressed cached candidate verification for EGTS loops.
+    pub fn verify_candidate_cached<F>(&mut self, canonical_def: &str, check: F) -> VerifyRecord
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
+        self.def_cache.verify_or_insert(canonical_def, check)
     }
 
     pub fn emitted_tokens(&self) -> &[u32] {

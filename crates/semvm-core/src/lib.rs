@@ -1,4 +1,5 @@
 pub mod arena;
+pub mod effects;
 pub mod eval;
 pub mod search;
 pub mod slab;
@@ -458,19 +459,15 @@ return concat(user.name, ":" + tag);"#;
     #[test]
     fn tool_call_vm_enforces_rfc8259_and_utf8_enums() {
         use crate::tool_vm::{ParamType, ToolCallVM, ToolParam, ToolSpec};
-        let specs = vec![ToolSpec {
-            name: "place_order".into(),
-            params: vec![
-                ToolParam { name: "x".into(), ptype: ParamType::Integer, required: true },
-                ToolParam { name: "y".into(), ptype: ParamType::Number, required: false },
-                ToolParam {
-                    name: "drink".into(),
-                    ptype: ParamType::Enum(vec!["café".into(), "té".into()]),
-                    required: false,
-                },
-                ToolParam { name: "note".into(), ptype: ParamType::String, required: false },
+        let specs = vec![ToolSpec::pure(
+            "place_order",
+            vec![
+                ToolParam::simple("x", ParamType::Integer, true),
+                ToolParam::simple("y", ParamType::Number, false),
+                ToolParam::simple("drink", ParamType::Enum(vec!["café".into(), "té".into()]), false),
+                ToolParam::simple("note", ParamType::String, false),
             ],
-        }];
+        )];
 
         // TOOL-01: Reject trailing comma `{"x": 2,}`!
         let vm_comma = ToolCallVM::new(specs.clone(), "", "");
@@ -717,17 +714,161 @@ return concat(user.name, ":" + tag);"#;
         }
 
         // TOOL-02: Escaped quotes/newlines in param names & enum values produce valid JSON!
-        let specs = vec![ToolSpec {
-            name: "op".into(),
-            params: vec![ToolParam {
-                name: "a\"b".into(),
-                ptype: ParamType::Enum(vec!["x\"y".into()]),
-                required: true,
-            }],
-        }];
+        let specs = vec![ToolSpec::pure(
+            "op",
+            vec![ToolParam::simple(
+                "a\"b",
+                ParamType::Enum(vec!["x\"y".into()]),
+                true,
+            )],
+        )];
         let mut tvm = ToolCallVM::new(specs, "", "");
         tvm.advance_bytes(b"{\"name\": \"op\", \"arguments\": {\"a\\\"b\": \"x\\\"y\"}}")
             .unwrap();
         assert!(tvm.is_complete());
+    }
+
+    #[test]
+    fn blood_effects_capabilities_refinements_and_def_cache() {
+        use crate::effects::{CapabilityPolicy, DefCache, EffectSet, ParamRefinement, ToolInvariant};
+        use crate::tool_vm::{ParamType, ToolCallVM, ToolParam, ToolSpec};
+
+        let tools = vec![
+            ToolSpec::pure(
+                "read_file",
+                vec![
+                    ToolParam::simple("path", ParamType::String, true).with_refinement(
+                        ParamRefinement::StringConstraint {
+                            prefix: Some("src/".into()),
+                            no_path_traversal: true,
+                            max_len: Some(32),
+                        },
+                    ),
+                    ToolParam::simple("limit", ParamType::Integer, true).with_refinement(
+                        ParamRefinement::IntRange {
+                            min: Some(10),
+                            max: Some(250),
+                        },
+                    ),
+                ],
+            )
+            .with_effects(EffectSet::FS_READ)
+            .with_fails(vec!["NotFound".into(), "PermissionDenied".into()]),
+            ToolSpec::pure(
+                "write_file",
+                vec![ToolParam::simple("path", ParamType::String, true)],
+            )
+            .with_effects(EffectSet::FS_WRITE),
+            ToolSpec::pure(
+                "run_bash",
+                vec![ToolParam::simple("cmd", ParamType::String, true)],
+            )
+            .with_effects(EffectSet::EXEC),
+            ToolSpec::pure(
+                "calc",
+                vec![ToolParam::simple("delta", ParamType::Integer, true).with_refinement(
+                    ParamRefinement::IntRange {
+                        min: Some(-50),
+                        max: Some(-5),
+                    },
+                )],
+            )
+            .with_effects(EffectSet::PURE),
+        ];
+
+        // 1. Static capability pruning: only FS_READ granted -> `read_file` & `calc` allowed; `write_file` & `run_bash` pruned!
+        let read_only = CapabilityPolicy::with_effects(EffectSet::FS_READ);
+        let vm = ToolCallVM::with_policy(tools.clone(), &read_only, "", "").unwrap();
+        assert_eq!(vm.allowed_tool_names(), vec!["read_file", "calc"]);
+        assert!(!vm.can_accept_bytes(b"{\"name\": \"write_file\""));
+        assert!(!vm.can_accept_bytes(b"{\"name\": \"run_bash\""));
+
+        // Policy rejecting every tool returns a clear missing-effect error
+        let no_write = CapabilityPolicy::with_effects(EffectSet::PURE);
+        let err = ToolCallVM::with_policy(vec![tools[1].clone()], &no_write, "", "").unwrap_err();
+        assert!(err.contains("fs_write"), "unexpected policy error: {}", err);
+
+        // 2. Byte-level StringConstraint: prefix + no_path_traversal (including Unicode escape bypass!) + max_len
+        let mut ok_vm = vm.clone();
+        ok_vm
+            .advance_bytes(b"{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/main.rs\", \"limit\": 120}}")
+            .unwrap();
+        assert!(ok_vm.is_complete());
+
+        // Zero-draft burst hint must guide right into required prefix `"src/`!
+        let mut hint_vm = vm.clone();
+        hint_vm.advance_bytes(b"{\"name\": \"read_file\", \"arguments\": {\"path\": ").unwrap();
+        assert_eq!(hint_vm.draft_semantic_hint().as_deref(), Some("\"src/"));
+
+        // Reject wrong prefix, absolute path, `..` traversal, backslash, Unicode-escaped `..`, and max_len overflow!
+        for bad in [
+            b"{\"name\": \"read_file\", \"arguments\": {\"path\": \"etc/passwd\"".as_slice(),
+            b"{\"name\": \"read_file\", \"arguments\": {\"path\": \"/etc/passwd\"".as_slice(),
+            b"{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/../secret\"".as_slice(),
+            b"{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/\\u002e\\u002e/secret\"".as_slice(),
+            b"{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/a\\u0000b\"".as_slice(),
+            b"{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/\\\\\"".as_slice(),
+            b"{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/012345678901234567890123456789\"".as_slice(),
+        ] {
+            assert!(
+                !vm.can_accept_bytes(bad),
+                "expected StringConstraint to reject {:?}",
+                std::str::from_utf8(bad)
+            );
+        }
+
+        // 3. Sound digit-by-digit IntRange [10, 250] and negative range [-50, -5]
+        for bad_int in [
+            b"{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/a.rs\", \"limit\": -".as_slice(),
+            b"{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/a.rs\", \"limit\": 0".as_slice(),
+            b"{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/a.rs\", \"limit\": 3}".as_slice(),
+            b"{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/a.rs\", \"limit\": 251".as_slice(),
+            b"{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/a.rs\", \"limit\": 300".as_slice(),
+            b"{\"name\": \"calc\", \"arguments\": {\"delta\": 1".as_slice(),
+            b"{\"name\": \"calc\", \"arguments\": {\"delta\": -4}".as_slice(),
+            b"{\"name\": \"calc\", \"arguments\": {\"delta\": -51".as_slice(),
+        ] {
+            assert!(
+                !vm.can_accept_bytes(bad_int),
+                "expected IntRange to reject {:?}",
+                std::str::from_utf8(bad_int)
+            );
+        }
+        // Valid boundary values MUST succeed
+        for good_int in [
+            b"{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/a.rs\", \"limit\": 10}}".as_slice(),
+            b"{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/a.rs\", \"limit\": 250}}".as_slice(),
+            b"{\"name\": \"calc\", \"arguments\": {\"delta\": -5}}".as_slice(),
+            b"{\"name\": \"calc\", \"arguments\": {\"delta\": -50}}".as_slice(),
+        ] {
+            let mut gvm = vm.clone();
+            gvm.advance_bytes(good_int)
+                .unwrap_or_else(|e| panic!("expected valid boundary {:?}, got {}", std::str::from_utf8(good_int), e));
+            assert!(gvm.is_complete());
+        }
+
+        // 4. Definition-addressed DefCache + Cross-argument ToolInvariants
+        let mut cache = DefCache::new(64);
+        let mut eval_count = 0usize;
+        let r1 = cache.verify_or_insert("  read_file( \"src/a.rs\" , 10 ) ", || {
+            eval_count += 1;
+            Ok(())
+        });
+        let r2 = cache.verify_or_insert("read_file( \"src/a.rs\" , 10 )", || {
+            eval_count += 1;
+            Err("should not run".into())
+        });
+        assert!(r1.passed && r2.passed);
+        assert_eq!(eval_count, 1, "DefCache must memoize whitespace-equivalent canonical definitions");
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().misses, 1);
+
+        let mut raw_args = HashMap::new();
+        raw_args.insert("start_line".into(), "20".into());
+        raw_args.insert("end_line".into(), "10".into());
+        raw_args.insert("old".into(), "\"abc\"".into());
+        raw_args.insert("new".into(), "\"abc\"".into());
+        assert!(ToolInvariant::IntLe("start_line".into(), "end_line".into()).check_raw_map(&raw_args).is_err());
+        assert!(ToolInvariant::DistinctParams("old".into(), "new".into()).check_raw_map(&raw_args).is_err());
     }
 }

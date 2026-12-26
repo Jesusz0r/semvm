@@ -57,7 +57,7 @@ fn print_usage() {
 USAGE:
   semvm-native inspect    [model_path]
   semvm-native compile    <model_dir> --mode rht_q2|rht_q3|q4
-  semvm-native serve      <model_path> [--host 127.0.0.1] [--port 8080] [--ctx-size 4096] [--kv-cache auto|fp32|fp16|q8|rht4|rht2] [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--sparse-alpha F] [--no-spectral]
+  semvm-native serve      <model_path> [--host 127.0.0.1] [--port 8080] [--ctx-size 4096] [--kv-cache auto|fp32|fp16|q8|rht4|rht2] [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--sparse-alpha F] [--capabilities all|pure|fs_read,db_read,...] [--no-spectral]
   semvm-native run        <model_path> --prompt <text> [--max-tokens N] [--ctx-size N] [--kv-cache auto|fp32|fp16|q8|rht4|rht2] [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--sparse-alpha F] [--no-spectral] [--chat]
   semvm-native kv-bench   <model_path> [--ctx-size 4096] [--kv-cache fp16,q8,rht4,rht2] [--niah-len 2048]
   semvm-native tool-bench <model_path> [--ctx-size 2048] [--kv-cache rht4]
@@ -612,6 +612,11 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let ram_budget_gb = arg_val(args, "--ram-budget").and_then(|s| s.parse::<f64>().ok());
     let sparse_alpha: f32 = arg_val(args, "--sparse-alpha").and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let use_spectral = !has_flag(args, "--no-spectral");
+    let capabilities = if let Some(csv) = arg_val(args, "--capabilities") {
+        semvm_core::effects::EffectSet::parse_csv(&csv)?
+    } else {
+        semvm_core::effects::EffectSet::ALL
+    };
     run_server(
         &dir,
         ServeConfig {
@@ -623,6 +628,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             ram_budget_gb,
             sparse_alpha,
             use_spectral,
+            capabilities,
         },
     )
 }
@@ -1320,14 +1326,14 @@ mod tests {
         use semvm_core::tool_vm::{ParamType, ToolCallVM, ToolParam, ToolSpec};
         use semvm_core::vm::SemanticVM;
 
-        let specs = vec![ToolSpec {
-            name: "get_weather".into(),
-            params: vec![
-                ToolParam { name: "city".into(), ptype: ParamType::String, required: true },
-                ToolParam { name: "days".into(), ptype: ParamType::Integer, required: true },
-                ToolParam { name: "unit".into(), ptype: ParamType::Enum(vec!["celsius".into(), "fahrenheit".into()]), required: false },
+        let specs = vec![ToolSpec::pure(
+            "get_weather",
+            vec![
+                ToolParam::simple("city", ParamType::String, true),
+                ToolParam::simple("days", ParamType::Integer, true),
+                ToolParam::simple("unit", ParamType::Enum(vec!["celsius".into(), "fahrenheit".into()]), false),
             ],
-        }];
+        )];
 
         // Valid tool call passes completely!
         let mut vm = ToolCallVM::new(specs.clone(), "<tool_call>\n", "\n</tool_call>");
@@ -1480,8 +1486,13 @@ mod tests {
         let bad_enum = Json::parse(r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"enum":[1,2]}}}}}]"#).unwrap();
         assert!(parse_tool_specs(bad_enum.as_arr().unwrap(), None).is_err());
 
-        let bad_min = Json::parse(r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"integer","minimum":5}}}}}]"#).unwrap();
-        assert!(parse_tool_specs(bad_min.as_arr().unwrap(), None).is_err());
+        // `minimum` on integer is now enforced byte-by-byte by ToolCallVM; inverted range or `minimum` on number/pattern still rejected!
+        let ok_min = Json::parse(r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"integer","minimum":5,"maximum":100}}}}}]"#).unwrap();
+        assert!(parse_tool_specs(ok_min.as_arr().unwrap(), None).is_ok());
+        let bad_inv_range = Json::parse(r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"integer","minimum":50,"maximum":10}}}}}]"#).unwrap();
+        assert!(parse_tool_specs(bad_inv_range.as_arr().unwrap(), None).is_err());
+        let bad_pattern = Json::parse(r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"s":{"type":"string","pattern":"^[a-z]+$"}}}}}]"#).unwrap();
+        assert!(parse_tool_specs(bad_pattern.as_arr().unwrap(), None).is_err());
 
         let valid_tools = Json::parse(r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}}]"#).unwrap();
         assert!(parse_tool_specs(valid_tools.as_arr().unwrap(), Some("nonexistent")).is_err());
@@ -2335,5 +2346,90 @@ mod tests {
             .unwrap();
         assert!(args_obj.as_obj().is_some(), "stringified arguments must be parsed to dict for Qwen4/3.5 Jinja templates");
         assert_eq!(args_obj.get("path").and_then(|v| v.as_str()), Some("a.rs"));
+    }
+
+    #[test]
+    fn server_blood_capabilities_refinements_and_invariants_end_to_end() {
+        use crate::json::Json;
+        use crate::server::{parse_tool_specs, validate_tool_call_with_policy};
+        use semvm_core::effects::{CapabilityPolicy, EffectSet, ToolInvariant};
+        use semvm_core::tool_vm::ToolCallVM;
+        use semvm_core::vm::SemanticVM;
+
+        let tools = Json::parse(
+            r#"[
+              {
+                "type":"function",
+                "function":{
+                  "name":"read_slice",
+                  "x-effects":["fs_read"],
+                  "x-fails":["NotFound","PermissionDenied"],
+                  "parameters":{
+                    "type":"object",
+                    "properties":{
+                      "path":{"type":"string","x-prefix":"src/","x-no-path-traversal":true,"maxLength":64},
+                      "start":{"type":"integer","minimum":1,"maximum":500},
+                      "end":{"type":"integer","minimum":1,"maximum":500}
+                    },
+                    "required":["path","start","end"]
+                  }
+                }
+              },
+              {
+                "type":"function",
+                "function":{
+                  "name":"delete_file",
+                  "x-effects":["fs_write"],
+                  "parameters":{
+                    "type":"object",
+                    "properties":{"path":{"type":"string"}},
+                    "required":["path"]
+                  }
+                }
+              }
+            ]"#,
+        )
+        .unwrap();
+
+        let specs = parse_tool_specs(tools.as_arr().unwrap(), None).unwrap();
+        assert_eq!(specs[0].effects, EffectSet::FS_READ);
+        assert_eq!(specs[0].fails, vec!["NotFound", "PermissionDenied"]);
+        assert_eq!(specs[1].effects, EffectSet::FS_WRITE);
+
+        let policy = CapabilityPolicy {
+            granted: EffectSet::FS_READ,
+            deny_tools: Vec::new(),
+            invariants: vec![ToolInvariant::IntLe("start".into(), "end".into())],
+        };
+
+        // 1. Token-level DFA prunes `delete_file` (needs fs_write) and rejects traversal/out-of-range!
+        let vm = ToolCallVM::with_policy(specs.clone(), &policy, "", "").unwrap();
+        assert_eq!(vm.allowed_tool_names(), vec!["read_slice"]);
+        assert!(!vm.can_accept_bytes(b"{\"name\": \"delete_file\""));
+        assert!(!vm.can_accept_bytes(b"{\"name\": \"read_slice\", \"arguments\": {\"path\": \"src/../etc/passwd\""));
+        assert!(!vm.can_accept_bytes(b"{\"name\": \"read_slice\", \"arguments\": {\"path\": \"src/main.rs\", \"start\": 0"));
+
+        // 2. Post-generation policy + invariant validator enforces `start <= end` and blocks `delete_file`
+        assert!(validate_tool_call_with_policy(
+            &specs,
+            &policy,
+            "read_slice",
+            r#"{"path":"src/main.rs","start":10,"end":40}"#
+        )
+        .is_ok());
+        assert!(validate_tool_call_with_policy(
+            &specs,
+            &policy,
+            "read_slice",
+            r#"{"path":"src/main.rs","start":50,"end":10}"#
+        )
+        .is_err());
+        assert!(validate_tool_call_with_policy(
+            &specs,
+            &policy,
+            "delete_file",
+            r#"{"path":"src/main.rs"}"#
+        )
+        .is_err());
     }
 }

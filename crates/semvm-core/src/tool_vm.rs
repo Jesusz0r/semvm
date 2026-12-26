@@ -11,6 +11,7 @@
 //!   3. Strict JSON-Schema parameter typing per function (`string`, `integer`, `number`, `boolean`, `enum`)
 //!   4. Required-key tracking (refuses closing `}` until all `required` parameters are emitted!)
 
+use crate::effects::{CapabilityPolicy, EffectSet, ParamRefinement};
 use crate::vm::{OpenClass, SemanticFrontier, SemanticVM};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,19 +28,61 @@ pub struct ToolParam {
     pub name: String,
     pub ptype: ParamType,
     pub required: bool,
+    pub refinement: ParamRefinement,
+}
+
+impl ToolParam {
+    pub fn simple(name: impl Into<String>, ptype: ParamType, required: bool) -> Self {
+        Self {
+            name: name.into(),
+            ptype,
+            required,
+            refinement: ParamRefinement::None,
+        }
+    }
+
+    pub fn with_refinement(mut self, refinement: ParamRefinement) -> Self {
+        self.refinement = refinement;
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ToolSpec {
     pub name: String,
     pub params: Vec<ToolParam>,
+    /// Blood-inspired typed algebraic effects required by this tool (`needs`).
+    pub effects: EffectSet,
+    /// Declared typed error variants this tool may return (`fails`).
+    pub fails: Vec<String>,
+}
+
+impl ToolSpec {
+    pub fn pure(name: impl Into<String>, params: Vec<ToolParam>) -> Self {
+        Self {
+            name: name.into(),
+            params,
+            effects: EffectSet::PURE,
+            fails: Vec::new(),
+        }
+    }
+
+    pub fn with_effects(mut self, effects: EffectSet) -> Self {
+        self.effects = effects;
+        self
+    }
+
+    pub fn with_fails(mut self, fails: Vec<String>) -> Self {
+        self.fails = fails;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StrEscape {
     None,
     Slash,
-    UnicodeHex(u8), // remaining hex digits (1..=4)
+    UnicodeHex { rem: u8, acc: u16 }, // remaining hex digits (1..=4) + accumulated UTF-16 code unit
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,10 +122,10 @@ enum State {
     ArgColon { seen_colon: bool },
     /// Expect value matching `cur_param` type
     ArgValStart,
-    /// Typing RFC 8259 string value inside `"..."` with escape & UTF-8 continuation tracking
-    ArgValStr { escape: StrEscape, utf8_rem: u8 },
-    /// Typing RFC 8259 integer/number value (no leading zeros, scientific notation for Number)
-    ArgValNum { phase: NumPhase, allow_float: bool },
+    /// Typing RFC 8259 string value inside `"..."` with escape, UTF-8, and byte-level refinement tracking
+    ArgValStr { escape: StrEscape, utf8_rem: u8, decoded: Vec<u8> },
+    /// Typing RFC 8259 integer/number value with optional `IntRange` prefix-interval enforcement
+    ArgValNum { phase: NumPhase, allow_float: bool, buf: Vec<u8> },
     /// Typing boolean `true`/`false`
     ArgValBool { buf: Vec<u8> },
     /// Typing enum string value inside `"..."` (UTF-8 byte prefix)
@@ -159,8 +202,11 @@ impl ToolCallVM {
                             other => other,
                         },
                         required: p.required,
+                        refinement: p.refinement,
                     })
                     .collect(),
+                effects: t.effects,
+                fails: t.fails,
             })
             .collect();
         let prefix = format!("{}{{\"name\": \"", open_tag);
@@ -172,6 +218,48 @@ impl ToolCallVM {
             selected_tool: None,
             used_params: Vec::new(),
             cur_param: None,
+        }
+    }
+
+    /// Blood-inspired Capability-Enforced Constructor: structurally prunes any tool whose
+    /// declared `effects` are not a subset of `policy.granted` (or explicitly denied) BEFORE
+    /// compiling the DFA frontier — making unauthorized effects mathematically unreachable!
+    pub fn with_policy(
+        tools: Vec<ToolSpec>,
+        policy: &CapabilityPolicy,
+        open_tag: &str,
+        close_tag: &str,
+    ) -> Result<Self, String> {
+        let mut allowed = Vec::new();
+        let mut denied_reasons = Vec::new();
+        for t in tools {
+            if policy.allows_tool(&t.name, t.effects) {
+                allowed.push(t);
+            } else {
+                let missing = t.effects.missing_from(policy.granted).to_names().join(",");
+                denied_reasons.push(format!("{} (needs: {})", t.name, missing));
+            }
+        }
+        if allowed.is_empty() {
+            return Err(format!(
+                "capability policy denied all candidate tools [granted={}]: {}",
+                policy.granted.to_names().join(","),
+                denied_reasons.join("; ")
+            ));
+        }
+        Ok(Self::new(allowed, open_tag, close_tag))
+    }
+
+    /// Names of tools currently reachable under this VM's active capability policy.
+    pub fn allowed_tool_names(&self) -> Vec<&str> {
+        self.tools.iter().map(|t| t.name.as_str()).collect()
+    }
+
+    fn current_refinement(&self) -> &ParamRefinement {
+        if let (Some(ti), Some(pi)) = (self.selected_tool, self.cur_param) {
+            &self.tools[ti].params[pi].refinement
+        } else {
+            &ParamRefinement::None
         }
     }
 
@@ -318,6 +406,7 @@ impl ToolCallVM {
                             self.state = State::ArgValStr {
                                 escape: StrEscape::None,
                                 utf8_rem: 0,
+                                decoded: Vec::new(),
                             };
                             Ok(())
                         } else {
@@ -342,9 +431,17 @@ impl ToolCallVM {
                         } else {
                             return Err("integer param must start with digit or '-'".into());
                         };
+                        let buf = vec![b];
+                        if let ParamRefinement::IntRange { min, max } = self.current_refinement() {
+                            let s = std::str::from_utf8(&buf).unwrap_or("");
+                            if !ParamRefinement::int_prefix_can_reach(s, *min, *max) {
+                                return Err("integer prefix cannot reach declared [min, max] range".into());
+                            }
+                        }
                         self.state = State::ArgValNum {
                             phase,
                             allow_float: false,
+                            buf,
                         };
                         Ok(())
                     }
@@ -361,6 +458,7 @@ impl ToolCallVM {
                         self.state = State::ArgValNum {
                             phase,
                             allow_float: true,
+                            buf: vec![b],
                         };
                         Ok(())
                     }
@@ -374,12 +472,34 @@ impl ToolCallVM {
                     }
                 }
             }
-            State::ArgValStr { escape, utf8_rem } => {
+            State::ArgValStr { escape, utf8_rem, mut decoded } => {
+                let check_str_prefix = |buf: &[u8], refine: &ParamRefinement| -> Result<(), String> {
+                    if let ParamRefinement::StringConstraint {
+                        prefix,
+                        no_path_traversal,
+                        max_len,
+                    } = refine
+                    {
+                        if !ParamRefinement::string_prefix_valid(
+                            buf,
+                            prefix.as_deref(),
+                            *no_path_traversal,
+                            *max_len,
+                        ) {
+                            return Err("string refinement violated (prefix/path-traversal/max_len)".into());
+                        }
+                    }
+                    Ok(())
+                };
+
                 if utf8_rem > 0 {
                     if (b & 0xC0) == 0x80 {
+                        decoded.push(b);
+                        check_str_prefix(&decoded, self.current_refinement())?;
                         self.state = State::ArgValStr {
                             escape: StrEscape::None,
                             utf8_rem: utf8_rem - 1,
+                            decoded,
                         };
                         return Ok(());
                     } else {
@@ -387,37 +507,63 @@ impl ToolCallVM {
                     }
                 }
                 match escape {
-                    StrEscape::UnicodeHex(rem) => {
-                        if b.is_ascii_hexdigit() {
-                            let next_esc = if rem <= 1 {
-                                StrEscape::None
+                    StrEscape::UnicodeHex { rem, acc } => {
+                        let hex_val = match b {
+                            b'0'..=b'9' => (b - b'0') as u16,
+                            b'a'..=b'f' => (b - b'a' + 10) as u16,
+                            b'A'..=b'F' => (b - b'A' + 10) as u16,
+                            _ => return Err("invalid hex digit in \\uXXXX escape".into()),
+                        };
+                        let next_acc = (acc << 4) | hex_val;
+                        let next_esc = if rem <= 1 {
+                            if next_acc == 0 {
+                                decoded.push(0u8);
+                            } else if let Some(ch) = char::from_u32(next_acc as u32) {
+                                let mut tmp = [0u8; 4];
+                                decoded.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
                             } else {
-                                StrEscape::UnicodeHex(rem - 1)
-                            };
-                            self.state = State::ArgValStr {
-                                escape: next_esc,
-                                utf8_rem: 0,
-                            };
-                            Ok(())
+                                decoded.push(b'?');
+                            }
+                            check_str_prefix(&decoded, self.current_refinement())?;
+                            StrEscape::None
                         } else {
-                            Err("invalid hex digit in \\uXXXX escape".into())
-                        }
+                            StrEscape::UnicodeHex { rem: rem - 1, acc: next_acc }
+                        };
+                        self.state = State::ArgValStr {
+                            escape: next_esc,
+                            utf8_rem: 0,
+                            decoded,
+                        };
+                        Ok(())
                     }
                     StrEscape::Slash => {
                         if b == b'u' {
                             self.state = State::ArgValStr {
-                                escape: StrEscape::UnicodeHex(4),
+                                escape: StrEscape::UnicodeHex { rem: 4, acc: 0 },
                                 utf8_rem: 0,
-                            };
-                            Ok(())
-                        } else if matches!(b, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
-                            self.state = State::ArgValStr {
-                                escape: StrEscape::None,
-                                utf8_rem: 0,
+                                decoded,
                             };
                             Ok(())
                         } else {
-                            Err("invalid JSON escape".into())
+                            let unesc = match b {
+                                b'"' => b'"',
+                                b'\\' => b'\\',
+                                b'/' => b'/',
+                                b'b' => 0x08,
+                                b'f' => 0x0C,
+                                b'n' => b'\n',
+                                b'r' => b'\r',
+                                b't' => b'\t',
+                                _ => return Err("invalid JSON escape".into()),
+                            };
+                            decoded.push(unesc);
+                            check_str_prefix(&decoded, self.current_refinement())?;
+                            self.state = State::ArgValStr {
+                                escape: StrEscape::None,
+                                utf8_rem: 0,
+                                decoded,
+                            };
+                            Ok(())
                         }
                     }
                     StrEscape::None => {
@@ -425,29 +571,61 @@ impl ToolCallVM {
                             self.state = State::ArgValStr {
                                 escape: StrEscape::Slash,
                                 utf8_rem: 0,
+                                decoded,
                             };
                             Ok(())
                         } else if b == b'"' {
+                            if let ParamRefinement::StringConstraint {
+                                prefix,
+                                no_path_traversal,
+                                max_len,
+                            } = self.current_refinement()
+                            {
+                                if !ParamRefinement::string_complete_valid(
+                                    &decoded,
+                                    prefix.as_deref(),
+                                    *no_path_traversal,
+                                    *max_len,
+                                ) {
+                                    return Err("cannot close string before satisfying refinement".into());
+                                }
+                            }
                             self.state = State::AfterArgVal;
                             Ok(())
                         } else if (0x20..=0x7F).contains(&b) {
+                            decoded.push(b);
+                            check_str_prefix(&decoded, self.current_refinement())?;
+                            self.state = State::ArgValStr {
+                                escape: StrEscape::None,
+                                utf8_rem: 0,
+                                decoded,
+                            };
                             Ok(())
                         } else if (0xC2..=0xDF).contains(&b) {
+                            decoded.push(b);
+                            check_str_prefix(&decoded, self.current_refinement())?;
                             self.state = State::ArgValStr {
                                 escape: StrEscape::None,
                                 utf8_rem: 1,
+                                decoded,
                             };
                             Ok(())
                         } else if (0xE0..=0xEF).contains(&b) {
+                            decoded.push(b);
+                            check_str_prefix(&decoded, self.current_refinement())?;
                             self.state = State::ArgValStr {
                                 escape: StrEscape::None,
                                 utf8_rem: 2,
+                                decoded,
                             };
                             Ok(())
                         } else if (0xF0..=0xF4).contains(&b) {
+                            decoded.push(b);
+                            check_str_prefix(&decoded, self.current_refinement())?;
                             self.state = State::ArgValStr {
                                 escape: StrEscape::None,
                                 utf8_rem: 3,
+                                decoded,
                             };
                             Ok(())
                         } else {
@@ -474,7 +652,7 @@ impl ToolCallVM {
                     }
                 }
             }
-            State::ArgValNum { phase, allow_float } => {
+            State::ArgValNum { phase, allow_float, mut buf } => {
                 let next_phase = match phase {
                     NumPhase::AfterMinus => {
                         if b == b'0' {
@@ -547,12 +725,30 @@ impl ToolCallVM {
                     }
                 };
                 if let Some(np) = next_phase {
+                    buf.push(b);
+                    if !allow_float {
+                        if let ParamRefinement::IntRange { min, max } = self.current_refinement() {
+                            let s = std::str::from_utf8(&buf).unwrap_or("");
+                            if !ParamRefinement::int_prefix_can_reach(s, *min, *max) {
+                                return Err("integer prefix outside declared [min, max] range".into());
+                            }
+                        }
+                    }
                     self.state = State::ArgValNum {
                         phase: np,
                         allow_float,
+                        buf,
                     };
                     Ok(())
                 } else if phase.is_complete() && matches!(b, b',' | b'}' | b' ' | b'\n' | b'\t') {
+                    if !allow_float {
+                        if let ParamRefinement::IntRange { min, max } = self.current_refinement() {
+                            let s = std::str::from_utf8(&buf).unwrap_or("");
+                            if !ParamRefinement::int_value_satisfies(s, *min, *max) {
+                                return Err("integer value outside declared [min, max] range".into());
+                            }
+                        }
+                    }
                     self.state = State::AfterArgVal;
                     self.advance_byte(b)
                 } else {
@@ -680,7 +876,13 @@ impl SemanticVM for ToolCallVM {
                 if let (Some(ti), Some(pi)) = (self.selected_tool, self.cur_param) {
                     match &self.tools[ti].params[pi].ptype {
                         ParamType::String => {
-                            f.exact_completions.push("\"".into());
+                            if let ParamRefinement::StringConstraint { prefix: Some(req), .. } =
+                                &self.tools[ti].params[pi].refinement
+                            {
+                                f.exact_completions.push(format!("\"{}", json_escape_body(req)));
+                            } else {
+                                f.exact_completions.push("\"".into());
+                            }
                             f.check_overshoot = true;
                         }
                         ParamType::Enum(vals) => {
@@ -691,7 +893,13 @@ impl SemanticVM for ToolCallVM {
                         }
                         ParamType::Integer => {
                             f.open_classes.push(OpenClass::IntLiteral);
-                            f.exact_completions.push("-".into());
+                            let allow_neg = match &self.tools[ti].params[pi].refinement {
+                                ParamRefinement::IntRange { min: Some(lo), .. } => *lo < 0,
+                                _ => true,
+                            };
+                            if allow_neg {
+                                f.exact_completions.push("-".into());
+                            }
                             f.check_overshoot = true;
                         }
                         ParamType::Number => {
@@ -707,7 +915,18 @@ impl SemanticVM for ToolCallVM {
                     }
                 }
             }
-            State::ArgValStr { .. } => {
+            State::ArgValStr { decoded, .. } => {
+                if let ParamRefinement::StringConstraint { prefix: Some(req), .. } = self.current_refinement() {
+                    if decoded.len() < req.len() {
+                        if let Some(rem) = req.as_bytes().strip_prefix(decoded.as_slice()) {
+                            if let Ok(rem_s) = std::str::from_utf8(rem) {
+                                f.exact_completions.push(json_escape_body(rem_s));
+                                f.check_overshoot = true;
+                                return f;
+                            }
+                        }
+                    }
+                }
                 f.open_classes.push(OpenClass::StringBody);
                 f.open_classes.push(OpenClass::StringClose);
                 f.exact_completions.push("\"".into());
@@ -723,7 +942,7 @@ impl SemanticVM for ToolCallVM {
                 }
                 f.check_overshoot = true;
             }
-            State::ArgValNum { phase, allow_float } => {
+            State::ArgValNum { phase, allow_float, buf } => {
                 if *allow_float {
                     f.open_classes.push(OpenClass::FloatLiteralCont);
                 } else {
@@ -733,7 +952,20 @@ impl SemanticVM for ToolCallVM {
                     f.exact_completions.push("+".into());
                     f.exact_completions.push("-".into());
                 }
-                if phase.is_complete() {
+                let range_satisfied = if !*allow_float {
+                    if let ParamRefinement::IntRange { min, max } = self.current_refinement() {
+                        ParamRefinement::int_value_satisfies(
+                            std::str::from_utf8(buf).unwrap_or(""),
+                            *min,
+                            *max,
+                        )
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                };
+                if phase.is_complete() && range_satisfied {
                     if !self.unused_params().is_empty() {
                         f.exact_completions.push(", ".into());
                     }
@@ -807,6 +1039,26 @@ impl SemanticVM for ToolCallVM {
             }
             State::AfterName { pos } => Some(AFTER_NAME_LITERAL[*pos..].to_string()),
             State::ArgColon { seen_colon } => Some(if *seen_colon { " ".into() } else { ": ".into() }),
+            State::ArgValStart => {
+                if let (Some(ti), Some(pi)) = (self.selected_tool, self.cur_param) {
+                    if let ParamRefinement::StringConstraint { prefix: Some(req), .. } =
+                        &self.tools[ti].params[pi].refinement
+                    {
+                        return Some(format!("\"{}", json_escape_body(req)));
+                    }
+                }
+                None
+            }
+            State::ArgValStr { decoded, escape: StrEscape::None, utf8_rem: 0 } => {
+                if let ParamRefinement::StringConstraint { prefix: Some(req), .. } = self.current_refinement() {
+                    if decoded.len() < req.len() {
+                        if let Some(rem) = req.as_bytes().strip_prefix(decoded.as_slice()) {
+                            return std::str::from_utf8(rem).ok().map(json_escape_body);
+                        }
+                    }
+                }
+                None
+            }
             State::Suffix { target, pos } => Some(target[*pos..].to_string()),
             _ => None,
         }

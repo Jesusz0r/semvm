@@ -21,6 +21,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use semvm_core::effects::{CapabilityPolicy, DefCache, EffectSet, ParamRefinement, ToolInvariant};
 use semvm_core::tool_vm::{ParamType, ToolCallVM, ToolParam, ToolSpec};
 use semvm_core::trie::TokenTrie;
 
@@ -39,12 +40,15 @@ pub struct ServeConfig {
     pub ram_budget_gb: Option<f64>,
     pub sparse_alpha: f32,
     pub use_spectral: bool,
+    pub capabilities: EffectSet,
 }
 
 struct ServerState {
     model_name: String,
     model_type: String,
     ctx_size: usize,
+    capabilities: EffectSet,
+    def_cache: DefCache,
     tok: BpeTokenizer,
     trie: Option<TokenTrie>,
     engine: UniversalEngine,
@@ -194,11 +198,58 @@ impl StreamEmitter {
     }
 }
 
-/// Strictly validate and compile OpenAI `tools` JSON-Schema definitions into `ToolSpec`s (TOOL-04).
-/// Uses a strict POSITIVE ALLOWLIST of supported schema keywords on both `parameters` and each
-/// property, rejects contradictory `type` vs `enum` (e.g. `type: integer` + `enum: ["wrong"]`),
-/// rejects unsupported constraints (`minProperties`, `minimum`, `pattern`, etc.), and verifies
-/// `required ⊆ properties` + forced function name existence.
+fn parse_effect_list(val: &Json) -> Result<EffectSet, String> {
+    match val {
+        Json::Str(s) => EffectSet::parse_csv(s),
+        Json::Arr(arr) => {
+            let mut names = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| "effects entries must be strings".to_string())?;
+                names.push(s);
+            }
+            EffectSet::from_names(names)
+        }
+        _ => Err("effects must be an array of strings or comma-separated string".into()),
+    }
+}
+
+fn parse_tool_invariants(body: &Json) -> Result<Vec<ToolInvariant>, String> {
+    let Some(arr) = body.get("semvm_invariants").and_then(|x| x.as_arr()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let kind = item
+            .get("type")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| "semvm_invariants entry missing string 'type'".to_string())?;
+        match kind {
+            "distinct" => {
+                let a = item.get("a").and_then(|x| x.as_str()).ok_or("distinct invariant missing 'a'")?;
+                let b = item.get("b").and_then(|x| x.as_str()).ok_or("distinct invariant missing 'b'")?;
+                out.push(ToolInvariant::DistinctParams(a.to_string(), b.to_string()));
+            }
+            "int_le" => {
+                let a = item.get("a").and_then(|x| x.as_str()).ok_or("int_le invariant missing 'a'")?;
+                let b = item.get("b").and_then(|x| x.as_str()).ok_or("int_le invariant missing 'b'")?;
+                out.push(ToolInvariant::IntLe(a.to_string(), b.to_string()));
+            }
+            "non_empty" => {
+                let p = item.get("param").and_then(|x| x.as_str()).ok_or("non_empty invariant missing 'param'")?;
+                out.push(ToolInvariant::NonEmpty(p.to_string()));
+            }
+            other => return Err(format!("unknown semvm_invariants type '{}'", other)),
+        }
+    }
+    Ok(out)
+}
+
+/// Strictly validate and compile OpenAI `tools` JSON-Schema definitions into `ToolSpec`s (TOOL-04),
+/// including Blood-inspired typed algebraic effects (`x-effects`/`effects`), declared errors
+/// (`x-fails`/`fails`), and DFA-enforced refinements (`minimum`, `maximum`, `maxLength`,
+/// `x-prefix`, `x-no-path-traversal`).
 pub(crate) fn parse_tool_specs(tools_json: &[Json], force_name: Option<&str>) -> Result<Vec<ToolSpec>, String> {
     const ALLOWED_PARAMS_KEYS: &[&str] = &[
         "type",
@@ -209,7 +260,18 @@ pub(crate) fn parse_tool_specs(tools_json: &[Json], force_name: Option<&str>) ->
         "title",
         "$schema",
     ];
-    const ALLOWED_PROP_KEYS: &[&str] = &["type", "description", "title", "enum", "default"];
+    const ALLOWED_PROP_KEYS: &[&str] = &[
+        "type",
+        "description",
+        "title",
+        "enum",
+        "default",
+        "minimum",
+        "maximum",
+        "maxLength",
+        "x-prefix",
+        "x-no-path-traversal",
+    ];
 
     let mut specs = Vec::new();
     let mut seen_names = std::collections::HashSet::new();
@@ -228,6 +290,36 @@ pub(crate) fn parse_tool_specs(tools_json: &[Json], force_name: Option<&str>) ->
                 continue;
             }
         }
+
+        let effects = if let Some(ev) = f
+            .get("x-effects")
+            .or_else(|| f.get("effects"))
+            .or_else(|| item.get("x-effects"))
+            .or_else(|| item.get("effects"))
+        {
+            parse_effect_list(ev).map_err(|e| format!("tool '{}': {}", name, e))?
+        } else {
+            EffectSet::PURE
+        };
+        let fails: Vec<String> = if let Some(fv) = f
+            .get("x-fails")
+            .or_else(|| f.get("fails"))
+            .or_else(|| item.get("x-fails"))
+        {
+            let arr = fv
+                .as_arr()
+                .ok_or_else(|| format!("tool '{}': x-fails must be a string array", name))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for x in arr {
+                let s = x
+                    .as_str()
+                    .ok_or_else(|| format!("tool '{}': x-fails entries must be strings", name))?;
+                out.push(s.to_string());
+            }
+            out
+        } else {
+            Vec::new()
+        };
 
         let mut required_set = std::collections::HashSet::new();
         if let Some(params_val) = f.get("parameters") {
@@ -329,10 +421,88 @@ pub(crate) fn parse_tool_specs(tools_json: &[Json], force_name: Option<&str>) ->
                         }
                     }
                 };
+
+                // Compile Blood-style byte-level refinements for `integer` and `string` properties!
+                let has_int_bounds = pobj.contains_key("minimum") || pobj.contains_key("maximum");
+                let has_str_bounds = pobj.contains_key("maxLength")
+                    || pobj.contains_key("x-prefix")
+                    || pobj.contains_key("x-no-path-traversal");
+                let refinement = if has_int_bounds {
+                    if ptype != ParamType::Integer {
+                        return Err(format!(
+                            "tool '{}': property '{}' minimum/maximum is only supported on type 'integer'",
+                            name, k
+                        ));
+                    }
+                    let min = pobj
+                        .get("minimum")
+                        .map(|v| v.as_i64().ok_or_else(|| format!("tool '{}': property '{}' minimum must be an integer", name, k)))
+                        .transpose()?;
+                    let max = pobj
+                        .get("maximum")
+                        .map(|v| v.as_i64().ok_or_else(|| format!("tool '{}': property '{}' maximum must be an integer", name, k)))
+                        .transpose()?;
+                    if let (Some(lo), Some(hi)) = (min, max) {
+                        if lo > hi {
+                            return Err(format!(
+                                "tool '{}': property '{}' has unsatisfiable range minimum ({}) > maximum ({})",
+                                name, k, lo, hi
+                            ));
+                        }
+                    }
+                    ParamRefinement::IntRange { min, max }
+                } else if has_str_bounds {
+                    if ptype != ParamType::String {
+                        return Err(format!(
+                            "tool '{}': property '{}' string refinements are only supported on type 'string'",
+                            name, k
+                        ));
+                    }
+                    let prefix = pobj
+                        .get("x-prefix")
+                        .map(|v| {
+                            v.as_str()
+                                .map(|s| s.to_string())
+                                .ok_or_else(|| format!("tool '{}': property '{}' x-prefix must be a string", name, k))
+                        })
+                        .transpose()?;
+                    let no_path_traversal = pobj
+                        .get("x-no-path-traversal")
+                        .map(|v| {
+                            v.as_bool()
+                                .ok_or_else(|| format!("tool '{}': property '{}' x-no-path-traversal must be a boolean", name, k))
+                        })
+                        .transpose()?
+                        .unwrap_or(false);
+                    let max_len = pobj
+                        .get("maxLength")
+                        .map(|v| {
+                            v.as_usize()
+                                .ok_or_else(|| format!("tool '{}': property '{}' maxLength must be a non-negative integer", name, k))
+                        })
+                        .transpose()?;
+                    if let (Some(ref pfx), Some(ml)) = (&prefix, max_len) {
+                        if pfx.len() > ml {
+                            return Err(format!(
+                                "tool '{}': property '{}' x-prefix length exceeds maxLength",
+                                name, k
+                            ));
+                        }
+                    }
+                    ParamRefinement::StringConstraint {
+                        prefix,
+                        no_path_traversal,
+                        max_len,
+                    }
+                } else {
+                    ParamRefinement::None
+                };
+
                 params.push(ToolParam {
                     name: k.clone(),
                     ptype,
                     required: required_set.contains(k),
+                    refinement,
                 });
             }
         }
@@ -347,6 +517,8 @@ pub(crate) fn parse_tool_specs(tools_json: &[Json], force_name: Option<&str>) ->
         specs.push(ToolSpec {
             name: name.to_string(),
             params,
+            effects,
+            fails,
         });
     }
     if let Some(req_name) = force_name {
@@ -360,9 +532,11 @@ pub(crate) fn parse_tool_specs(tools_json: &[Json], force_name: Option<&str>) ->
     Ok(specs)
 }
 
-/// Final post-generation validation of `(fn_name, args_json)` against compiled `ToolSpec`s (TOOL-04).
-pub(crate) fn validate_tool_call_args(
+/// Final post-generation validation of `(fn_name, args_json)` against compiled `ToolSpec`s,
+/// byte-level refinements, and Blood-style `CapabilityPolicy` + `ToolInvariant`s.
+pub(crate) fn validate_tool_call_with_policy(
     specs: &[ToolSpec],
+    policy: &CapabilityPolicy,
     fn_name: &str,
     args_json_str: &str,
 ) -> Result<(), String> {
@@ -370,10 +544,18 @@ pub(crate) fn validate_tool_call_args(
         .iter()
         .find(|s| s.name == fn_name)
         .ok_or_else(|| format!("generated unknown tool '{}'", fn_name))?;
+    if !policy.allows_tool(&spec.name, spec.effects) {
+        let missing = spec.effects.missing_from(policy.granted).to_names().join(",");
+        return Err(format!(
+            "capability policy denied tool '{}' (missing effects: {})",
+            spec.name, missing
+        ));
+    }
     let parsed = Json::parse(args_json_str)?;
     let obj = parsed
         .as_obj()
         .ok_or_else(|| "tool arguments must be a JSON object".to_string())?;
+    let mut raw_map = std::collections::HashMap::with_capacity(obj.len());
     for (k, v) in obj {
         let param = spec
             .params
@@ -394,11 +576,43 @@ pub(crate) fn validate_tool_call_args(
         if !ok {
             return Err(format!("argument '{}' failed final schema type check", k));
         }
+        match &param.refinement {
+            ParamRefinement::None => {}
+            ParamRefinement::IntRange { min, max } => {
+                let s = match v {
+                    Json::Int(n) => n.to_string(),
+                    Json::BigNum(s) => s.clone(),
+                    _ => String::new(),
+                };
+                if !ParamRefinement::int_value_satisfies(&s, *min, *max) {
+                    return Err(format!("argument '{}' ({}) violated integer range refinement", k, s));
+                }
+            }
+            ParamRefinement::StringConstraint {
+                prefix,
+                no_path_traversal,
+                max_len,
+            } => {
+                let s = v.as_str().unwrap_or("");
+                if !ParamRefinement::string_complete_valid(
+                    s.as_bytes(),
+                    prefix.as_deref(),
+                    *no_path_traversal,
+                    *max_len,
+                ) {
+                    return Err(format!("argument '{}' violated string refinement", k));
+                }
+            }
+        }
+        raw_map.insert(k.clone(), crate::jinja::Val::from_json(v).to_json_string());
     }
     for p in &spec.params {
         if p.required && !obj.contains_key(&p.name) {
             return Err(format!("missing required argument '{}'", p.name));
         }
+    }
+    for inv in &policy.invariants {
+        inv.check_raw_map(&raw_map)?;
     }
     Ok(())
 }
@@ -688,7 +902,7 @@ fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, String), String> {
+fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, String, Option<String>), String> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut req_line = String::new();
     let n = reader.read_line(&mut req_line).map_err(|e| e.to_string())?;
@@ -704,6 +918,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, String),
 
     let mut content_len = 0usize;
     let mut is_chunked = false;
+    let mut cap_header: Option<String> = None;
     loop {
         let mut line = String::new();
         reader.read_line(&mut line).map_err(|e| e.to_string())?;
@@ -718,6 +933,8 @@ fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, String),
                 && v.to_ascii_lowercase().contains("chunked")
             {
                 is_chunked = true;
+            } else if k.eq_ignore_ascii_case("x-semvm-capabilities") {
+                cap_header = Some(v.trim().to_string());
             }
         }
     }
@@ -746,7 +963,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, String),
         body.resize(content_len, 0);
         reader.read_exact(&mut body).map_err(|e| e.to_string())?;
     }
-    Ok((method, path, String::from_utf8_lossy(&body).into_owned()))
+    Ok((method, path, String::from_utf8_lossy(&body).into_owned(), cap_header))
 }
 
 fn handle_generate_request(
@@ -754,6 +971,7 @@ fn handle_generate_request(
     stream: &mut TcpStream,
     path: &str,
     body_str: &str,
+    cap_header: Option<&str>,
 ) {
     let body = match Json::parse(body_str) {
         Ok(j) => j,
@@ -802,6 +1020,40 @@ fn handle_generate_request(
         }
     }
 
+    // Build effective Blood-style CapabilityPolicy: intersection of server `--capabilities`,
+    // HTTP `X-SemVM-Capabilities` header, and JSON `semvm_capabilities` (requests can only narrow, never escalate!).
+    let mut eff_granted = state.capabilities;
+    if let Some(h) = cap_header {
+        match EffectSet::parse_csv(h) {
+            Ok(req_eff) => eff_granted = EffectSet(eff_granted.0 & req_eff.0),
+            Err(e) => {
+                write_http_json(stream, "400 Bad Request", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
+                return;
+            }
+        }
+    }
+    if let Some(cv) = body.get("semvm_capabilities") {
+        match parse_effect_list(cv) {
+            Ok(req_eff) => eff_granted = EffectSet(eff_granted.0 & req_eff.0),
+            Err(e) => {
+                write_http_json(stream, "400 Bad Request", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
+                return;
+            }
+        }
+    }
+    let invariants = match parse_tool_invariants(&body) {
+        Ok(inv) => inv,
+        Err(e) => {
+            write_http_json(stream, "400 Bad Request", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
+            return;
+        }
+    };
+    let policy = CapabilityPolicy {
+        granted: eff_granted,
+        deny_tools: Vec::new(),
+        invariants,
+    };
+
     // Validate tool schemas & forced tool name BEFORE prefill so invalid requests return HTTP 400 (TOOL-04)!
     let validated_tool_specs: Option<Vec<ToolSpec>> = if force_tool_vm && !is_ollama && is_chat {
         let Some(t_arr) = tools_arr else {
@@ -827,9 +1079,36 @@ fn handle_generate_request(
         None
     };
 
+    // In auto mode, structurally filter tools whose declared `x-effects` exceed `policy.granted` BEFORE prefill!
+    let filtered_auto_tools: Option<Vec<Json>> = if !force_tool_vm && policy.granted != EffectSet::ALL {
+        tools_arr.map(|arr| {
+            arr.iter()
+                .filter(|item| {
+                    let f = item.get("function").unwrap_or(item);
+                    let eff = f
+                        .get("x-effects")
+                        .or_else(|| f.get("effects"))
+                        .or_else(|| item.get("x-effects"))
+                        .or_else(|| item.get("effects"))
+                        .and_then(|v| parse_effect_list(v).ok())
+                        .unwrap_or(EffectSet::PURE);
+                    eff.is_subset_of(policy.granted)
+                })
+                .cloned()
+                .collect()
+        })
+    } else {
+        None
+    };
+    let effective_tools_arr: Option<&[Json]> = match (&filtered_auto_tools, tools_arr) {
+        (Some(v), _) => Some(v.as_slice()),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+
     let prompt = if is_chat {
         if let Some(msgs) = body.get("messages").and_then(|x| x.as_arr()) {
-            match format_messages(&state.tok, msgs, tools_arr, disable_thinking) {
+            match format_messages(&state.tok, msgs, effective_tools_arr, disable_thinking) {
                 Ok(p) => p,
                 Err(e) => {
                     write_http_json(
@@ -912,7 +1191,19 @@ fn handle_generate_request(
         } else {
             ("", "")
         };
-        let vm = ToolCallVM::new(specs.clone(), open_tag, close_tag);
+        let vm = match ToolCallVM::with_policy(specs.clone(), &policy, open_tag, close_tag) {
+            Ok(vm) => vm,
+            Err(pe) => {
+                state.engine.reset_state();
+                state.cached_tokens.clear();
+                write_http_json(
+                    stream,
+                    "403 Forbidden",
+                    &format!("{{\"error\":\"{}\"}}", json_escape(&pe)),
+                );
+                return;
+            }
+        };
         let t_dec = Instant::now();
         match state.engine.generate_tool_call(vm, trie, max_gen) {
             Ok(outcome) => {
@@ -946,12 +1237,17 @@ fn handle_generate_request(
                     );
                     return;
                 };
-                if let Err(ve) = validate_tool_call_args(&specs, &fn_name, &fn_args) {
+                let canonical_call = format!("{}|{}|{}", policy.granted.0, fn_name, fn_args);
+                let verify_rec = state.def_cache.verify_or_insert(&canonical_call, || {
+                    validate_tool_call_with_policy(&specs, &policy, &fn_name, &fn_args)
+                });
+                if !verify_rec.passed {
+                    let ve = verify_rec.detail.unwrap_or_else(|| "tool call failed policy/invariant verification".into());
                     state.engine.reset_state();
                     state.cached_tokens.clear();
                     write_http_json(
                         stream,
-                        "500 Internal Server Error",
+                        "422 Unprocessable Entity",
                         &format!("{{\"error\":\"{}\"}}", json_escape(&ve)),
                     );
                     return;
@@ -1023,7 +1319,7 @@ fn handle_generate_request(
     let mut decode_err: Option<String> = None;
     let strip_first = state.tok.mode != crate::tokenizer::TokenizerMode::ByteLevelBpe;
     let mut emitter = StreamEmitter::new(stops, strip_first);
-    let auto_tools_enabled = !is_ollama && is_chat && tools_arr.map(|a| !a.is_empty()).unwrap_or(false);
+    let auto_tools_enabled = !is_ollama && is_chat && effective_tools_arr.map(|a| !a.is_empty()).unwrap_or(false);
     let mut in_tool_call_tag = false;
     let mut streamed_text_len = 0usize;
 
@@ -1161,7 +1457,30 @@ fn handle_generate_request(
     }
 
     let (clean_text, parsed_tool_calls) = if auto_tools_enabled {
-        let (ct, calls) = extract_all_tool_calls(&full_text, tools_arr);
+        let (ct, raw_calls) = extract_all_tool_calls(&full_text, effective_tools_arr);
+        // Enforce Blood capability policy & refinements on auto tool calls too (defense-in-depth)!
+        let auto_specs = effective_tools_arr.and_then(|a| parse_tool_specs(a, None).ok());
+        let calls: Vec<(String, String)> = if let Some(ref specs) = auto_specs {
+            raw_calls
+                .into_iter()
+                .filter(|(fn_name, fn_args)| {
+                    let key = format!("{}|{}|{}", policy.granted.0, fn_name, fn_args);
+                    let rec = state.def_cache.verify_or_insert(&key, || {
+                        validate_tool_call_with_policy(specs, &policy, fn_name, fn_args)
+                    });
+                    if !rec.passed {
+                        eprintln!(
+                            "[semvm-serve policy] blocked auto tool call '{}': {}",
+                            fn_name,
+                            rec.detail.as_deref().unwrap_or("policy violation")
+                        );
+                    }
+                    rec.passed
+                })
+                .collect()
+        } else {
+            raw_calls
+        };
         if calls.is_empty() && !in_tool_call_tag && full_text.len() > streamed_text_len {
             let _ = emit_chunk(stream, &full_text[streamed_text_len..]);
         }
@@ -1315,12 +1634,15 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
     println!("  Chat Template: {}", if tok.chat_template.is_some() { "Native Jinja2 AST" } else { "Family fallback" });
     println!("  Context Win  : {} tokens (Prefix KV-Cache Reuse {})", cfg.ctx_size, if engine.has_recurrent_layers() { "Reset-on-Diverge" } else { "ON" });
     println!("  Metal RAM    : {:.1} MB", metal_mb);
+    println!("  Capabilities : [{}]", cfg.capabilities.to_names().join(", "));
     println!("  Endpoints    : /v1/chat/completions (incl. tools), /v1/completions, /v1/models, /api/chat, /api/generate, /api/tags, /health");
 
     let mut state = ServerState {
         model_name,
         model_type,
         ctx_size: cfg.ctx_size,
+        capabilities: cfg.capabilities,
+        def_cache: DefCache::new(2048),
         tok,
         trie: None,
         engine,
@@ -1334,7 +1656,7 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
             Ok(s) => s,
             Err(_) => continue,
         };
-        let (method, path, body) = match read_http_request(&mut stream) {
+        let (method, path, body, cap_header) = match read_http_request(&mut stream) {
             Ok(r) => r,
             Err(_) => continue,
         };
@@ -1344,14 +1666,18 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
         }
         match (method.as_str(), path.as_str()) {
             ("GET", "/health") => {
+                let dcs = state.def_cache.stats();
                 let b = format!(
-                    "{{\"status\":\"ok\",\"model\":\"{}\",\"model_type\":\"{}\",\"ctx_size\":{},\"kv_used\":{},\"metal_mb\":{:.1},\"rss_mb\":{:.1},\"requests\":{},\"tokens_generated\":{}}}",
+                    "{{\"status\":\"ok\",\"model\":\"{}\",\"model_type\":\"{}\",\"ctx_size\":{},\"kv_used\":{},\"metal_mb\":{:.1},\"rss_mb\":{:.1},\"capabilities\":{:?},\"def_cache_hits\":{},\"def_cache_misses\":{},\"requests\":{},\"tokens_generated\":{}}}",
                     json_escape(&state.model_name),
                     json_escape(&state.model_type),
                     state.ctx_size,
                     state.engine.kv_len,
                     state.engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0),
                     process_rss_bytes() as f64 / (1024.0 * 1024.0),
+                    state.capabilities.to_names(),
+                    dcs.hits,
+                    dcs.misses,
                     state.total_requests,
                     state.total_gen_tokens
                 );
@@ -1379,7 +1705,7 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
             | ("POST", "/v1/completions")
             | ("POST", "/api/chat")
             | ("POST", "/api/generate") => {
-                handle_generate_request(&mut state, &mut stream, &path, &body);
+                handle_generate_request(&mut state, &mut stream, &path, &body, cap_header.as_deref());
             }
             _ => {
                 write_http_json(&mut stream, "404 Not Found", "{\"error\":\"endpoint not found\"}");
