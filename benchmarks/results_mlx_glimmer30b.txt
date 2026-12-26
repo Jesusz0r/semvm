@@ -1,0 +1,11 @@
+MLX_LOAD_S=8.53 | ACTIVE_GB=14.60
+MLX_PREFILL_TPS=3.78 (42 tok) | MLX_DECODE_TPS=3.97 (64 tok) | PEAK_GB=16.17
+MLX_CODE:
+def dijkstra(graph, start):
+    import heapq
+    dist = {node: float('inf') for node in graph}
+    dist[start] = 0
+    pq = [(0, start)]
+    while pq:
+        d, u = heapq.heappop(pq)
+        if d

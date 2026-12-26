@@ -1,0 +1,50 @@
+=== Universal Native Benchmark (muse_glimmer) ===
+  Cold Load        : 48.35 s
+  Metal Allocated  : 14.81 GB
+  Peak RSS         : 4.24 GB
+  Prefill          : 41 tok in 6.45 s (6.36 t/s)
+  Decode           : 64 tok in 10.22 s (6.26 t/s)
+  SpectralLMHead   : false | Adaptive-RMS alpha: 0.00
+  Held-out PPL     : 1.3350
+--- Generated Code ---
+import heapq
+
+def dijkstra(graph, start):
+    distances = {node: float('inf') for node in graph}
+    distances[start] = 0
+    pq = [(0, start)]
+    while pq:
+        dist, node = heapq.heappop(pq)
+        if dist >
+=== Muse-Glimmer-1.5-30B: semvm-native + SpectralLMHead (20.8x smaller lm_head) ===
+=== Universal Native Benchmark (muse_glimmer) ===
+  Cold Load        : 33.77 s
+  Metal Allocated  : 14.84 GB
+  Peak RSS         : 10.17 GB
+  Prefill          : 41 tok in 33.14 s (1.24 t/s)
+  Decode           : 64 tok in 15.93 s (4.02 t/s)
+  SpectralLMHead   : true | Adaptive-RMS alpha: 0.00
+--- Generated Code ---
+import ...
+def ...
+```
+No explanation.assistant to=commentaryI'll write a clean, heap-based Dijkstra implementation that returns the shortest distance to each node reachable from the start.assistant to=user```
+import math
+import heapq
+
+def shortest_paths(graph, start, goal, weight
+=== Muse-Glimmer-1.5-30B: semvm-native + Full L1 (Adaptive-RMS 0.60 + SpectralLMHead) ===
+=== Universal Native Benchmark (muse_glimmer) ===
+  Cold Load        : 65.06 s
+  Metal Allocated  : 14.84 GB
+  Peak RSS         : 11.78 GB
+  Prefill          : 41 tok in 39.43 s (1.04 t/s)
+  Decode           : 64 tok in 15.99 s (4.00 t/s)
+  SpectralLMHead   : true | Adaptive-RMS alpha: 0.60
+--- Generated Code ---
+def ...
+```
+"""
+    return prompt
+
+def main(prompt_file, output_file, model, temp, top_p, n_ctx, n_predict, n_keep, n_threads, n_gpu, n_gpu_s, n_gpu_s, n_gpu_s, n_gpu_s, n_gpu_s, n_gpu_s, n_gpu

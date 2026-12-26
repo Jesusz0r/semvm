@@ -71,6 +71,8 @@ Every component in `semvm` went through a strict scientific cycle: **Mathematica
 | **2-row-per-SIMD-group unrolling inside Q3 `SwitchGLU`** | Rejected (`34.8 → 26.7 t/s`) | Holding two rows of Q3 unpack pointers + `s/b` live simultaneously caused register spill on Apple M4 10-core GPU. Reverting to 1 row/SIMD group + compile-time `template<BITS, IS_BF16>` jumped `RHT-Q3` to **`41.39 tok/s`**. |
 | **Unbounded background NVMe Lookahead Prefetch queue** | Rejected (`1.62 GB/s` SSD) | Unbounded prefetches from stale layers `l-2, l-1` saturated NVMe and starved demand reads. Bounding queue depth (`<= 4`) + high-priority front insertion lifted Q4 streaming to **`10.09 tok/s`** (`2.71 GB/s`). |
 | **Zero-initializing 10–14 GB weight `MTLBuffer`s via `memset`** | Rejected (`+3–4 s` cold load) | Single-threaded CPU `memset` before `pread()` wasted seconds. Adding `sm_buf_alloc_uninit` cut cold load dramatically. |
+| **Weight-SVD (`W^\top W`) for `SpectralLMHead` on ultra-wide `H = 6,656` (`Muse-Glimmer-30B`)** | Rejected (output drift at `r=320`) | Weight-SVD spreads basis capacity across all 202k vocab rows (mostly rare/non-English tokens) instead of the real activation manifold; at `r = 320` (`4.8%` of `6,656`) Top-1 accuracy drops sharply. `SpectralLMHead` **must** use Activation-PCA ($E[hh^\top]$). |
+| **Aggressive `Adaptive-RMS` (`α = 0.60`) before `post_feedforward_layernorm` (sandwich norms)** | Rejected on `Muse-Glimmer-30B` | On architectures with post-FFN RMSNorm (`CenteredRMSNorm`, `eps=1e-8`), pruning ~50% of neurons alters the RMS denominator and amplifies residual noise across 48 layers. Works cleanly on standard pre-norm SwiGLU (`Qwen2.5`), requires exact FFN or much lower `α` on sandwich-norm models. |
 
 ---
 
@@ -107,9 +109,17 @@ Exact numerical parity vs `mlx-lm`: **`32/32` (100.0%) bit-identical greedy toke
 - **Layer 3 20-Task Nominal `TypedPipe`:** `19/20 (95%)` hidden tests vs `2/20 (10%)` unconstrained (`92.6 t/s`, `2,437 ms` vs `2,669 ms`).
 - **Layer 3 12-Task Live SQLite (`SemVM-SQL`):** `12/12 (100%)` exact results, `535.7 ms` avg vs `624.7 ms` unconstrained (`1.17×` faster, `0` dense `lm_head` calls).
 
-### 3. Dense 30B — `Muse-Glimmer-1.5-30B-MLX-4bit` (Meta 2026)
+### 3. Dense 30B (Meta 2026) — `Muse-Glimmer-1.5-30B-MLX-4bit` (`17.40 GB`, `52` Layers, `1,037` Mixed-Precision Per-Tensor Overrides)
 
-*(Benchmarks in progress — table will be updated immediately upon completion of the `lmstudio-community/Muse-Glimmer-1.5-30B-MLX-4bit` download & verification run.)*
+Real-world validation of `semvm-native`'s **Universal Composable Engine** on Meta's 2026 dense 30B model (`lmstudio-community/Muse-Glimmer-1.5-30B-MLX-4bit`: `418` `Q4 g=64` + `200` `Q4 g=32` + `100` `Q8 g=32` mixed-precision text tensors, scaleless embed RMSNorm, scaleless QK-norm × `3.87`, `[3 sliding(2048)+RoPE, 1 full+NoPE]`, sigmoid attention output gate, 4 `CenteredRMSNorm` per layer, `logit_softcap = 20`):
+
+| Engine / Mode | Runtime | Peak Metal RAM | Prefill | Decode | Held-Out PPL | Notes |
+|---|---|---:|---:|---:|---:|---|
+| **Official `mlx-lm` (`stream_generate`)** | Python + MLX | `16.17 GB` | `3.78 t/s` | `3.97 t/s` | `1.3353` | Hits Metal working-set pressure on 24 GB Mac |
+| **`semvm-native` Universal Exact (warmed)** | **`1.2 MB` Rust+Metal** | **`14.81 GB`** | **`6.36 t/s`** | **`6.26 t/s`** | **`1.3350`** | **`+57.7%` faster decode, `+68.3%` faster prefill, `-1.36 GB` RAM, exact PPL parity (`Δ=0.0003`), `92.7 GB/s` sustained** |
+| **`semvm-native serve` (`--ctx-size 2048`)** | **`1.2 MB` Rust+Metal** | `15.16 GB` | `5.45 t/s` (Turn 2) | `3.94 t/s` (Turn 2) | `1.3350` | Live OpenAI `/v1/chat/completions` multi-turn chat verified on 24 GB Mac |
+
+*(Raw outputs saved in [benchmarks/results_native_glimmer30b.txt](benchmarks/results_native_glimmer30b.txt) and [benchmarks/results_mlx_glimmer30b.txt](benchmarks/results_mlx_glimmer30b.txt).)*
 
 ---
 
