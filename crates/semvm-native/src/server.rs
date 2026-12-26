@@ -27,7 +27,7 @@ use semvm_core::trie::TokenTrie;
 
 use crate::json::Json;
 use crate::metal::process_rss_bytes;
-use crate::sampler::{Sampler, SamplingParams};
+use crate::sampler::{propose_prompt_lookup, Sampler, SamplingParams};
 use crate::tokenizer::BpeTokenizer;
 use crate::universal::{EngineStateSnapshot, KvCacheMode, ToolGenStatus, UniversalEngine, UniversalOptions};
 
@@ -1457,74 +1457,119 @@ fn handle_generate_request(
         stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
     };
 
-    for step in 0..max_gen {
-        let next_tok = if step == 0 {
-            state.engine.sample_current(&mut sampler, &history)
+    let spec_enabled = std::env::var_os("SEMVM_NO_SPEC").is_none();
+    let mut spec_proposed = 0usize;
+    let mut spec_accepted = 0usize;
+    let mut stop_loop = false;
+    while gen_ids.len() < max_gen && !stop_loop {
+        let batch_emitted: Vec<u32> = if gen_ids.is_empty() {
+            match state.engine.sample_current(&mut sampler, &history) {
+                Ok(id) => vec![id],
+                Err(e) => {
+                    decode_err = Some(e);
+                    break;
+                }
+            }
         } else {
             let prev = *gen_ids.last().unwrap();
-            let res = state.engine.step_sample(prev, &mut sampler, &history);
-            if res.is_ok() {
-                // Only `prev` was actually fed through the GPU backbone into KV cache (KV-03)!
-                committed_tokens.push(prev);
-            }
-            res
-        };
-        let tok_id = match next_tok {
-            Ok(id) => id,
-            Err(e) => {
-                decode_err = Some(e);
-                break;
-            }
-        };
-        if state.tok.is_eos(tok_id) {
-            finish_reason = "stop";
-            break;
-        }
-        gen_ids.push(tok_id);
-        history.push(tok_id);
-        // Preserve `<tool_call>` / `</tool_call>` special tokens when tools are active (e.g. Qwen3.5 / Qwen4 / Ornith)!
-        let piece_bytes = state.tok.token_bytes(tok_id);
-        let keep_special_tag = auto_tools_enabled
-            && (piece_bytes == b"<tool_call>" || piece_bytes == b"</tool_call>");
-        let raw_bytes = if state.tok.is_special(tok_id) && !keep_special_tag {
-            &[]
-        } else {
-            piece_bytes
-        };
-        let (piece, hit_stop) = emitter.push_bytes(raw_bytes);
-        if !piece.is_empty() {
-            full_text.push_str(&piece);
-            if auto_tools_enabled {
-                if !in_tool_call_tag {
-                    if let Some(tc_pos) = full_text[streamed_text_len..].find("<tool_call>") {
-                        let abs_pos = streamed_text_len + tc_pos;
-                        if abs_pos > streamed_text_len {
-                            if !emit_chunk(stream, &full_text[streamed_text_len..abs_pos]) {
-                                break;
-                            }
-                            streamed_text_len = abs_pos;
-                        }
-                        in_tool_call_tag = true;
-                    } else if full_text.len() > streamed_text_len + 10 {
-                        let mut safe_end = full_text.len() - 10;
-                        while safe_end > streamed_text_len && !full_text.is_char_boundary(safe_end) {
-                            safe_end -= 1;
-                        }
-                        if safe_end > streamed_text_len {
-                            if !emit_chunk(stream, &full_text[streamed_text_len..safe_end]) {
-                                break;
-                            }
-                            streamed_text_len = safe_end;
-                        }
+            let rem_budget = max_gen.saturating_sub(gen_ids.len());
+            // Fill the hardware BM=8 simdgroup_half8x8 tile (1 prev + up to 7 draft tokens);
+            // require >= 3 draft tokens so expected accepted tokens comfortably beat the ~2.5x batch cost.
+            let draft = if spec_enabled && rem_budget >= 4 {
+                propose_prompt_lookup(&history, (rem_budget - 1).min(7), |id| {
+                    state.tok.is_eos(id) || state.tok.is_special(id)
+                })
+            } else {
+                Vec::new()
+            };
+            if draft.len() >= 3 && state.engine.can_speculative_verify(1 + draft.len()) {
+                spec_proposed += draft.len();
+                match state.engine.verify_draft_batch(prev, &draft, &mut sampler, &history) {
+                    Ok((emitted, accepted)) => {
+                        spec_accepted += accepted;
+                        committed_tokens.push(prev);
+                        committed_tokens.extend_from_slice(&draft[..accepted]);
+                        emitted
+                    }
+                    Err(e) => {
+                        decode_err = Some(e);
+                        break;
                     }
                 }
-            } else if !emit_chunk(stream, &piece) {
+            } else {
+                match state.engine.step_sample(prev, &mut sampler, &history) {
+                    Ok(id) => {
+                        // Only `prev` was actually fed through the GPU backbone into KV cache (KV-03)!
+                        committed_tokens.push(prev);
+                        vec![id]
+                    }
+                    Err(e) => {
+                        decode_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        };
+
+        for tok_id in batch_emitted {
+            if gen_ids.len() >= max_gen {
                 break;
             }
-        }
-        if hit_stop {
-            finish_reason = "stop";
-            break;
+            if state.tok.is_eos(tok_id) {
+                finish_reason = "stop";
+                stop_loop = true;
+                break;
+            }
+            gen_ids.push(tok_id);
+            history.push(tok_id);
+            // Preserve `<tool_call>` / `</tool_call>` special tokens when tools are active (e.g. Qwen3.5 / Qwen4 / Ornith)!
+            let piece_bytes = state.tok.token_bytes(tok_id);
+            let keep_special_tag = auto_tools_enabled
+                && (piece_bytes == b"<tool_call>" || piece_bytes == b"</tool_call>");
+            let raw_bytes = if state.tok.is_special(tok_id) && !keep_special_tag {
+                &[]
+            } else {
+                piece_bytes
+            };
+            let (piece, hit_stop) = emitter.push_bytes(raw_bytes);
+            if !piece.is_empty() {
+                full_text.push_str(&piece);
+                if auto_tools_enabled {
+                    if !in_tool_call_tag {
+                        if let Some(tc_pos) = full_text[streamed_text_len..].find("<tool_call>") {
+                            let abs_pos = streamed_text_len + tc_pos;
+                            if abs_pos > streamed_text_len {
+                                if !emit_chunk(stream, &full_text[streamed_text_len..abs_pos]) {
+                                    stop_loop = true;
+                                    break;
+                                }
+                                streamed_text_len = abs_pos;
+                            }
+                            in_tool_call_tag = true;
+                        } else if full_text.len() > streamed_text_len + 10 {
+                            let mut safe_end = full_text.len() - 10;
+                            while safe_end > streamed_text_len && !full_text.is_char_boundary(safe_end) {
+                                safe_end -= 1;
+                            }
+                            if safe_end > streamed_text_len {
+                                if !emit_chunk(stream, &full_text[streamed_text_len..safe_end]) {
+                                    stop_loop = true;
+                                    break;
+                                }
+                                streamed_text_len = safe_end;
+                            }
+                        }
+                    }
+                } else if !emit_chunk(stream, &piece) {
+                    stop_loop = true;
+                    break;
+                }
+            }
+            if hit_stop {
+                finish_reason = "stop";
+                stop_loop = true;
+                break;
+            }
         }
     }
 
@@ -1607,8 +1652,8 @@ fn handle_generate_request(
     let tps = gen_ids.len() as f64 / dec_s.max(1e-6);
     let metal_mb = state.engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0);
     eprintln!(
-        "[semvm-serve] {} | prompt={} (reused={}) prefill={:.1}ms | gen={} tok ({:.2} t/s) | tools={} | metal={:.1}MB",
-        path, prompt_ids.len(), lcp, prefill_ms, gen_ids.len(), tps, parsed_tool_calls.len(), metal_mb
+        "[semvm-serve] {} | prompt={} (reused={}) prefill={:.1}ms | gen={} tok ({:.2} t/s) | spec={}/{} | tools={} | metal={:.1}MB",
+        path, prompt_ids.len(), lcp, prefill_ms, gen_ids.len(), tps, spec_accepted, spec_proposed, parsed_tool_calls.len(), metal_mb
     );
 
     if is_stream {

@@ -76,7 +76,15 @@ Every component in `semvm` went through a strict scientific cycle: **Mathematica
    - Zero hardcoded model branches: detects and composes `GatedDeltaNet` (linear recurrent + sigmoid gate with strictly typed `F32`/`BF16`/`F16` tensor loaders), `GQA` / `MHA`, `HyperConnection` multi-stream residual mixing, `PLE` N-grams, sandwich norms, `NoPE`, `Partial-RoPE`, `SwitchGLU` MoE, mixed-precision per-tensor overrides, and native `.gguf` (`F32`/`F16`/`BF16`/`Q4_0`/`Q8_0`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`).
    - Pure-Rust strict Jinja2 AST evaluator (`src/jinja.rs`, zero crates) executes real 2026 templates including **Qwen4-35B's 227-line template**, **Ornith-1.5-9B's Qwen3.5 template**, **Meta Muse-Glimmer-30B's 290-line macro/namespace template**, `Qwen2.5`, and `Qwen3` GGUF.
 
-7. **Layer 1 (`SpectralLMHead` + `Adaptive-RMS`), Layer 2 (Versioned $O(1)$ RLS), and Layer 3 (Algebraic Effects, Capability Policies & Byte-Level DFA Refinements):**
+7. **FlashDecoding Split-KV (`eff_len >= 4096`) & Zero-Weight Prompt-Lookup Speculative Decoding (`qmm_simd_q4_bm8` + Exact GPU Recurrent Rollback):**
+   - **FlashDecoding Split-KV (`gqa_attn_decode_compressed_splitk` + `gqa_attn_splitk_reduce`):** At long contexts (`>= 4K`), standard 1-TG-per-head decode leaves Apple M4's 10 GPU cores under-utilized and exposes `rht4` LUT ALU latency. Splitting the KV time axis across `split_k = 8` (`16` at `>= 16K`) threadgroups per head with exact log-sum-exp reduction and a single inverse FWHT lifts **`12K`-context decode by `+29.0%` on `fp16` (`39.30 → 50.69 t/s`) and `+51.7%` on `rht4` (`31.29 → 47.47 t/s`)** with **`0.0000` PPL delta** (`PASS/PASS/PASS` NIAH)!
+   - **Zero-Weight Prompt-Lookup Speculative Decoding + `qmm_simd_q4_bm8`:** Scans trailing context in `< 5 µs` (4-gram / fallback 3-gram) to propose up to `7` draft tokens (no draft model, 0 extra weights!) and verifies all `1 + K <= 8` tokens in a single hardware **`simdgroup_half8x8` `BM=8 × BN=32` tile (`3.9 KB` SRAM)** with mathematically exact greedy/stochastic rejection sampling, `O(1)` Attention `kv_rewind`, and `< 1.5 ms` bit-exact GPU state rollback for **`GatedDeltaNet` + `PLE`** (without re-running the backbone!).
+   - *Measured End-to-End Speedups on Code Refactoring (**100% Bit-Exact Identical Output** across all 3 architectures!):*
+     - **`Qwen2.5-Coder-1.5B-4bit`:** `94.30 →` **`174.63 t/s`** (**`1.85×` / `+85.2%`**, `184/251` accepted).
+     - **`Ornith-1.5-9B-4bit` (Hybrid GDN):** `20.78 →` **`36.18 t/s`** (**`1.74×` / `+74.1%`**, `181/334` accepted — **breaking Apple M4's physical 1-token DRAM bandwidth ceiling of ~24 t/s!**).
+     - **`Qwen4-35B-A3B-4bit` (Hybrid MoE):** `28.00 →` **`34.03 t/s`** (**`1.22×` / `+21.5%`**, `180/334` accepted).
+
+8. **Layer 1 (`SpectralLMHead` + `Adaptive-RMS`), Layer 2 (Versioned $O(1)$ RLS), and Layer 3 (Algebraic Effects, Capability Policies & Byte-Level DFA Refinements):**
    - **Layer 1:** Activation-PCA `SpectralLMHead` (`Strided-Bucket Top-3`, zero atomics, versioned metadata validation) + sensitivity-calibrated `Adaptive-RMS` SwiGLU compaction (`106.72 t/s` decode on `Qwen2.5-1.5B`).
    - **Layer 2:** Shared-covariance Sherman-Morrison RLS with spectral gate ($q^\top P q < 1.0$), case-sensitive UTF-8 identity, atomic `.safetensors` + `.json` v2 persistence with automatic v1 migration, **100% recall** (`500/500`, `0/200` unseen FP in `2.00 MB` matrices, `1.57 ms` reload).
    - **Layer 3:** Frozen CSR `TokenTrie` + `TypedPipeVM` (**95% = `19/20`** vs `10% = 2/20` unconstrained), live SQLite `SqlVM` (**100% = `12/12`**), and OpenAI `ToolCallVM` (**100% = `6/6`** vs `0/6` unconstrained) upgraded with **algebraic effect sets** (`x-effects` / `x-fails`, `--capabilities` / `X-SemVM-Capabilities` zero-cost compile-time pruning of forbidden tools), **byte-level DFA parameter refinements** (`NoPathTraversal` incl. `\u002e\u002e` decode, `RequiredPrefix` zero-draft bursting, `MaxLen`, sound `i128` `IntRange`), **`ToolInvariant` friction triggers**, and **`DefCache`** content-addressed schema compilation.
@@ -95,6 +103,9 @@ Every component in `semvm` went through a strict scientific cycle: **Mathematica
 | **`mmap` + `memcpy` weight loading for 15–32 GB checkpoints on 24 GB Mac** | Rejected (`43.9 s` load, swap pressure) | `mmap` populates macOS Unified Buffer Cache while `MTLBuffer` allocates another copy. `fcntl(F_NOCACHE)` + `pread()` cut cold load **`3.5×`**. |
 | **32-Threadgroup fused `GatedDeltaNet` + `RMSNormGated` kernel** | Rejected (`20.0 → 16.5 t/s` on Ornith-9B) | `rec_state` (`2 MB/layer × 24–30 layers`) exceeds Apple M4's 8 MB SLC and is DRAM-latency-bound; cutting dispatch from `1,024` TGs to `32` TGs starved GPU latency hiding. Kept 1,024-TG recurrence + high-occupancy fusions instead. |
 | **Zero-Disk GPU `RHT-Q2` (2-bit) on dense 9B MLPs (`Ornith-1.5-9B`)** | Mixed (`PPL 1.27 → 2.58`, repetitive code) | Unlike sparse 256-expert MoE where 2-bit RHT stays coherent (`Qwen4-35B` `PPL 1.4205`), dense 9B MLPs lose capacity at 2 bits; **`RHT-Q3`** (`4.21 GB`, `22.52 t/s`, `PPL 1.3620`) is the sweet spot for dense compression. |
+| **Persistent microblock `GatedDeltaNet` (`micro=64`) on M4 prefill** | Rejected (`-35%` to `-47%` prefill on Ornith-9B) | 1-layer `rec_state` (`2 MB`) already fits inside M4's 8 MB SLC while sequential `qkv_act` (`32 KB`) stays 100% L1-hot; `micro=64` thrashed L1 across `2 MB` of `qkv_act_b`. Kept env-gated OFF (`SEMVM_GDN_MICROBLOCK`). |
+| **FlashDecoding `split_k=8` at short `1K` context** | Rejected (`21.89 → 13.15 t/s` on Ornith@1K) | Running `8×` `rht_forward_tg` + LSE reduction costs more than scanning 1K tokens directly. Raising activation threshold to `eff_len >= 4096` kept short context untouched while delivering **`+51.7%`** at `12K`. |
+| **Scalar nibble-unpacking `qmv_q4_b2..b6` for speculative verification** | Rejected (`4.88×` per `B=5` step on Ornith) | Unpacking the same Q4 nibbles `B` times in scalar ALU became compute-bound (~130B ALU ops). Replacing it with hardware **`simdgroup_half8x8` `qmm_simd_q4_bm8`** (`BM=8 × BN=32`, 3.9 KB SRAM) cut verify latency in half (`2.53×` for up to 8 tokens) and unlocked **`1.22×–1.85×`** real speedup. |
 
 ---
 
@@ -173,6 +184,25 @@ Partition invariance (`16` vs `8+8` & `4+12` on `Qwen3-1.7B-Q4_K_M.gguf`): **`ma
 | **`Qwen3-1.7B-Q4_K_M.gguf`** | **`rht4` (4b, `3.87×`)** | **`57.9 MB`** | **`1,137.5 MB`** | **`545.7 t/s`** | **`60.19 t/s`** | **`1.7830`** | **`PASS / PASS / PASS` (beats FP16 & Q8!)** |
 | `Qwen3-1.7B-Q4_K_M.gguf` | `rht2` (2b, `7.49×`) | `29.9 MB` | `1,109.5 MB` | `539.3 t/s` | `58.57 t/s` | `138.18` | `FAIL / FAIL / FAIL` *(QK-norm 2-bit limit)* |
 
+### 6. FlashDecoding Split-KV (`12K` Context) & Zero-Weight Prompt-Lookup Speculative Decoding (100% Bit-Exact)
+
+**A. FlashDecoding Split-KV at `12,288` tokens (`Qwen2.5-Coder-1.5B-4bit`, `ctx=16384`, `eff_len >= 4096`):**
+
+| KV Mode | KV RAM | Single-Pass Decode@12K | FlashDecoding Split-KV Decode@12K | Speedup | Unseen PPL | NIAH (10% / 50% / 90%) |
+|---|---:|---:|---:|---:|---:|---|
+| `fp16` | `448.0 MB` | `39.30 t/s` | **`50.69 t/s`** | **`1.29×` (`+29.0%`)** | `1.9188` *(exact)* | `PASS / PASS / PASS` |
+| **`rht4`** | **`115.5 MB`** (`3.88×`) | `31.29 t/s` | **`47.47 t/s`** | **`1.52×` (`+51.7%`)** | **`1.9259`** *(exact)* | **`PASS / PASS / PASS`** |
+
+**B. Zero-Weight Prompt-Lookup Speculative Decoding (`qmm_simd_q4_bm8` + `draft <= 7`, Rust Code Refactor, `temp=0.0`, `rht4` KV):**
+
+| Model (Architecture) | Baseline Decode | Prompt-Lookup Speculative | Real Speedup | Accepted Drafts | Bit-Exact Output | Extra Metal RAM |
+|---|---:|---:|---:|---:|:---:|---:|
+| **`Qwen2.5-Coder-1.5B-4bit`** (Pure Attention Dense) | `94.30 t/s` (`2.95s`) | **`174.63 t/s`** (`1.81s`) | **`1.85×` (`+85.2%`)** | `184/251` (`73.3%`) | **YES (100%)** | `+4.7 MB` |
+| **`Ornith-1.5-9B-4bit`** (Hybrid GDN + GQA Dense) | `20.78 t/s` (`14.38s`) | **`36.18 t/s`** (`9.12s`) | **`1.74×` (`+74.1%`)** | `181/334` (`54.2%`) | **YES (100%)** | `+64.0 MB` |
+| **`Qwen4-35B-A3B-4bit`** (Hybrid GDN + 256-Expert MoE) | `28.00 t/s` (`15.85s`) | **`34.03 t/s`** (`13.10s`) | **`1.22×` (`+21.5%`)** | `180/334` (`53.9%`) | **YES (100%)** | `+78.6 MB` |
+
+*(Full structured metrics in [benchmarks/results_flashdecoding_speculative.json](benchmarks/results_flashdecoding_speculative.json).)*
+
 ---
 
 ## Feature & Architecture Comparison (`semvm-native` vs `mlx-lm` vs `Ollama` / `llama.cpp`)
@@ -185,7 +215,7 @@ Partition invariance (`16` vs `8+8` & `4+12` on `Qwen3-1.7B-Q4_K_M.gguf`): **`ma
 | **Prefill Engine** | **100% Composable `B=64` MMA GEMM + FlashAttention (`hd<=256`) + Hybrid `GatedDeltaNet` + `HyperConnection`/`PLE` + GPU Expert-Grouped `SwitchGLU`** (`861 t/s` @ 1K dense, `163 t/s` @ 1K 9B hybrid, `72 t/s` @ 1K 35B MoE) | Batched GEMM (`900 t/s` @ 1K) | Batched GEMM + FlashAttention |
 | **KV-Cache Compression** | **Causal Sink-Anchored `Centered-RHT-Q4` (`3.87×`, beats FP16/Q8 PPL) & `RHT-Q2` (`7.5×`)** + Ring-Buffer SW + Recurrent Snapshots | Uniform Q8 / Q4 | Uniform Q8 / Q4 |
 | **Beyond-RAM 35B/57B (`32.18 GB`) on 24 GB** | **`28.9 t/s` (`RHT-Q2`, `11.09 GB`, `72 t/s` prefill), `26.9 t/s` (`RHT-Q3`, `14.84 GB`, `49 t/s` prefill), `5.2 t/s` exact Q4 in `5.54 GB`** — **Zero-Disk (`0 B` extra)** + Zero-RAM PLE | OOM / `< 1 t/s` (macOS swap thrash) | OS `mmap` paging (~1–4 t/s under heavy swap) |
-| **Vocabulary & FFN Acceleration** | Built-in **`SpectralLMHead`** (`4.5×–9×`) + **`Adaptive-RMS`** dynamic compaction + Zero-Disk GPU `RHT-Q3` dense MLPs | Dense | Dense |
+| **Vocabulary, FFN & Speculative Acceleration** | Built-in **`SpectralLMHead`** (`4.5×–9×`) + **`Adaptive-RMS`** + Zero-Disk GPU `RHT-Q3` dense MLPs + **Zero-Weight Prompt-Lookup Speculative Decoding (`qmm_simd_q4_bm8` + `< 1.5 ms` GPU Hybrid GDN/PLE Rollback: `1.22×–1.85×` bit-exact)** + **FlashDecoding Split-KV (`+51.7%` @ 12K `rht4`)** | Draft-model speculative | Draft-model / n-gram speculative |
 | **Persistent $O(1)$ Memory** | Built-in **Sherman-Morrison RLS v2** (`.safetensors`, `1.5 ms` reload, zero KV growth) | External RAG | External RAG |
 | **Semantic Execution VM** | Built-in Rust **`TypedPipeVM` + live `SqlVM` + OpenAI `ToolCallVM`** (algebraic effects, capability policies, byte-level DFA refinements, `DefCache`, `O(1)` `kv_rewind`) | External grammar only | GBNF syntax grammar only |
 | **HTTP Server & Chat Templates** | **OpenAI (`/v1/*` incl. XML+JSON `tools` & capabilities) + Ollama (`/api/*`) + Pure-Rust Jinja2 AST + Recurrent Prefix Snapshots + SSE Keepalive/Cancel** | OpenAI (`/v1/*`) + Python Jinja2 | Ollama + OpenAI + Go templates |
@@ -284,8 +314,8 @@ curl http://127.0.0.1:8080/api/chat \
 ## Verification Suite
 
 ```bash
-# 100% pure-Rust unit, integration & live Metal GPU regression suite (43/43 passing, 0 warnings)
-CARGO_HOME=.cargo_home cargo test --workspace --offline
+# 100% pure-Rust unit, integration & live Metal GPU regression suite (69/69 passing, 0 warnings)
+CARGO_HOME=.cargo_home cargo test --workspace --offline -- --test-threads=1
 
 # End-to-end SemVM Tool-Calling verification (Safetensors + Native GGUF, 0 Python)
 ./target/release/semvm-native tool-bench models/qwen2.5-coder-1.5b-4bit --kv-cache rht4

@@ -1,0 +1,107 @@
+{
+  "hardware": {
+    "chip": "Apple M4 (10-core GPU)",
+    "unified_ram_gb": 24,
+    "metal_working_set_gb": 17.76,
+    "memory_bandwidth_gbps": 120
+  },
+  "flashdecoding_splitk_12k": {
+    "model": "qwen2.5-coder-1.5b-4bit",
+    "ctx_size": 16384,
+    "niah_len": 12288,
+    "splitk_threshold": 4096,
+    "split_k": 8,
+    "results": [
+      {
+        "kv_mode": "fp16",
+        "kv_ram_mb": 448.0,
+        "single_pass_decode_tps": 39.30,
+        "splitk_decode_tps": 50.69,
+        "speedup": 1.290,
+        "ppl_single_pass": 1.9188,
+        "ppl_splitk": 1.9188,
+        "niah": "PASS/PASS/PASS"
+      },
+      {
+        "kv_mode": "rht4",
+        "kv_ram_mb": 115.5,
+        "single_pass_decode_tps": 31.29,
+        "splitk_decode_tps": 47.47,
+        "speedup": 1.517,
+        "ppl_single_pass": 1.9259,
+        "ppl_splitk": 1.9259,
+        "niah": "PASS/PASS/PASS"
+      }
+    ]
+  },
+  "prompt_lookup_speculative_decoding": {
+    "workload": "Rust struct/method refactor (max_retries -> retry_limit + timeout_ms: u64), temperature=0.0, max_tokens=256, kv_cache=rht4",
+    "verify_kernel": "qmm_simd_q4_bm8 (BM=8, BN=32, BK=32, 3.9 KB SRAM, simdgroup_half8x8)",
+    "max_draft_tokens": 7,
+    "min_draft_tokens": 3,
+    "results": [
+      {
+        "model": "qwen2.5-coder-1.5b-4bit",
+        "architecture": "Pure Attention Dense",
+        "tokens": 241,
+        "baseline_tps": 94.30,
+        "baseline_wall_s": 2.95,
+        "speculative_tps": 174.63,
+        "speculative_wall_s": 1.81,
+        "speedup": 1.852,
+        "accepted_drafts": 184,
+        "proposed_drafts": 251,
+        "acceptance_rate": 0.733,
+        "bit_exact_identical": true,
+        "metal_mb_baseline": 922.5,
+        "metal_mb_speculative": 927.2
+      },
+      {
+        "model": "ornith-1.5-9b-4bit",
+        "architecture": "Hybrid GatedDeltaNet + GQA Dense",
+        "tokens": 256,
+        "baseline_tps": 20.78,
+        "baseline_wall_s": 14.38,
+        "speculative_tps": 36.18,
+        "speculative_wall_s": 9.12,
+        "speedup": 1.741,
+        "accepted_drafts": 181,
+        "proposed_drafts": 334,
+        "acceptance_rate": 0.542,
+        "bit_exact_identical": true,
+        "metal_mb_baseline": 4985.5,
+        "metal_mb_speculative": 5049.5
+      },
+      {
+        "model": "qwen4-35b-a3b-4bit",
+        "architecture": "Hybrid GatedDeltaNet + GQA + 256-Expert MoE (RHT-Q2 Zero-Disk)",
+        "tokens": 256,
+        "baseline_tps": 28.00,
+        "baseline_wall_s": 15.85,
+        "speculative_tps": 34.03,
+        "speculative_wall_s": 13.10,
+        "speedup": 1.215,
+        "accepted_drafts": 180,
+        "proposed_drafts": 334,
+        "acceptance_rate": 0.539,
+        "bit_exact_identical": true,
+        "metal_mb_baseline": 11382.8,
+        "metal_mb_speculative": 11461.4
+      }
+    ]
+  },
+  "falsified_controls": [
+    {
+      "name": "gdn_gated_delta_persistent(micro=64)",
+      "outcome": "Regressed Ornith-1.5-9B prefill by -35% to -47% (1-layer 2 MB rec_state already fits in M4 SLC while 32 KB qkv_act stays L1-hot). Kept env-gated OFF."
+    },
+    {
+      "name": "flashdecoding_splitk_at_1k_context",
+      "outcome": "Regressed Ornith-1.5-9B rht4 decode@1K from 21.89 to 13.15 t/s due to 8x FWHT + reduce overhead. Threshold raised to eff_len >= 4096."
+    },
+    {
+      "name": "scalar_unpacked_qmv_q4_b2_b6",
+      "outcome": "Unpacking Q4 nibbles B times in scalar ALU cost 4.88x per B=5 verify step (vs 2.53x for hardware simdgroup_half8x8 qmm_simd_q4_bm8). Replaced by qmm_simd_q4_bm8."
+    }
+  ]
+}

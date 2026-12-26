@@ -167,9 +167,14 @@ impl Sampler {
         self.sample_pairs(&mut pairs, history, true)
     }
 
-    fn sample_pairs(&mut self, pairs: &mut Vec<(u32, f32)>, history: &[u32], apply_rep: bool) -> u32 {
+    fn build_probs_from_pairs(
+        &mut self,
+        pairs: &mut Vec<(u32, f32)>,
+        history: &[u32],
+        apply_rep: bool,
+    ) -> Vec<(u32, f32)> {
         if pairs.is_empty() {
-            return 0;
+            return Vec::new();
         }
         let temp = self.params.temperature;
         let rep = self.params.repeat_penalty;
@@ -197,16 +202,14 @@ impl Sampler {
             }
         }
 
-        // Deduplicate by token ID first if needed (strided buckets may repeat an ID)
         pairs.sort_unstable_by(cmp_cand_desc);
         if apply_rep {
-            // Preserve highest-score occurrence of any duplicate ID
             let mut seen = std::collections::HashSet::with_capacity(pairs.len());
             pairs.retain(|(id, _)| seen.insert(*id));
         }
 
         if temp <= 1e-4 {
-            return pairs[0].0;
+            return vec![(pairs[0].0, 1.0)];
         }
         if top_k > 0 && pairs.len() > top_k {
             pairs.truncate(top_k);
@@ -222,14 +225,12 @@ impl Sampler {
             sum += pr;
         }
         if sum <= 1e-12 || !sum.is_finite() {
-            return pairs[0].0;
+            return vec![(pairs[0].0, 1.0)];
         }
         for (_, pr) in &mut probs {
             *pr /= sum;
         }
 
-        // min_p filter relative to top-1 probability, followed by exact renormalization
-        // of surviving mass before top_p nucleus (SAM-01: dense K=0 == dense K=V == sparse!).
         if min_p > 0.0 {
             let thresh = probs[0].1 * min_p;
             let keep = probs
@@ -246,7 +247,6 @@ impl Sampler {
             }
         }
 
-        // top_p nucleus filter
         if top_p > 0.0 && top_p < 1.0 {
             let mut cum = 0.0f32;
             let mut keep = probs.len();
@@ -258,8 +258,122 @@ impl Sampler {
                 }
             }
             probs.truncate(keep.max(1));
+            let p_sum: f32 = probs.iter().map(|x| x.1).sum();
+            if p_sum > 1e-12 && p_sum.is_finite() {
+                for (_, pr) in &mut probs {
+                    *pr /= p_sum;
+                }
+            }
         }
+        probs
+    }
 
+    fn build_probs_dense(&mut self, logits: &[f32], history: &[u32]) -> Vec<(u32, f32)> {
+        if logits.is_empty() {
+            return Vec::new();
+        }
+        let temp = self.params.temperature;
+        let rep = self.params.repeat_penalty;
+        let top_k = self.params.top_k;
+        let recent_start = history.len().saturating_sub(self.params.repeat_last_n);
+        let recent = &history[recent_start..];
+        let use_rep = rep > 1.0 && !recent.is_empty();
+
+        if use_rep {
+            self.mark_recent(logits.len(), recent);
+        }
+        if temp <= 1e-4 {
+            let mut best_i = 0u32;
+            let mut best_v = f32::NEG_INFINITY;
+            for (i, &raw) in logits.iter().enumerate() {
+                let mut v = raw;
+                if use_rep && Self::is_recent_set(&self.rep_bitset, i as u32) {
+                    v = if v > 0.0 { v / rep } else { v * rep };
+                }
+                if v > best_v {
+                    best_v = v;
+                    best_i = i as u32;
+                }
+            }
+            if use_rep {
+                self.clear_recent(recent);
+            }
+            return vec![(best_i, 1.0)];
+        }
+        let mut cands = Vec::with_capacity(logits.len());
+        for (i, &raw) in logits.iter().enumerate() {
+            let mut v = raw;
+            if use_rep && Self::is_recent_set(&self.rep_bitset, i as u32) {
+                v = if v > 0.0 { v / rep } else { v * rep };
+            }
+            cands.push((i as u32, v));
+        }
+        if top_k > 0 && top_k < cands.len() {
+            cands.select_nth_unstable_by(top_k - 1, cmp_cand_desc);
+            cands.truncate(top_k);
+        }
+        if use_rep {
+            self.clear_recent(recent);
+        }
+        self.build_probs_from_pairs(&mut cands, history, false)
+    }
+
+    /// Mathematically exact speculative verification for a deterministic point-mass draft token:
+    /// - Greedy (`temperature <= 1e-4`): accepts iff `argmax == draft_tok` (100% bit-identical).
+    /// - Stochastic (`temperature > 1e-4`): accepts `draft_tok` with probability `p(draft_tok)`;
+    ///   on reject, samples from `p(x) * 1[x != draft_tok] / (1 - p(draft_tok))`.
+    /// Marginal output distribution equals `sample_dense(logits, history)` identically!
+    pub fn sample_speculative_verify(
+        &mut self,
+        logits: &[f32],
+        history: &[u32],
+        draft_tok: u32,
+    ) -> (u32, bool) {
+        if self.params.temperature <= 1e-4 {
+            let best = self.sample_dense(logits, history);
+            return (best, best == draft_tok);
+        }
+        let probs = self.build_probs_dense(logits, history);
+        if probs.is_empty() {
+            return (0, false);
+        }
+        let p_draft = probs
+            .iter()
+            .find(|&&(id, _)| id == draft_tok)
+            .map(|&(_, p)| p)
+            .unwrap_or(0.0);
+        if p_draft >= 1.0 - 1e-7 {
+            return (draft_tok, true);
+        }
+        let u = self.next_f32();
+        if u < p_draft {
+            return (draft_tok, true);
+        }
+        let rem_sum = (1.0 - p_draft).max(1e-12);
+        let r = self.next_f32() * rem_sum;
+        let mut acc = 0.0f32;
+        let mut fallback = probs[0].0;
+        for &(id, pr) in &probs {
+            if id == draft_tok {
+                continue;
+            }
+            fallback = id;
+            acc += pr;
+            if r <= acc {
+                return (id, false);
+            }
+        }
+        (fallback, false)
+    }
+
+    fn sample_pairs(&mut self, pairs: &mut Vec<(u32, f32)>, history: &[u32], apply_rep: bool) -> u32 {
+        let probs = self.build_probs_from_pairs(pairs, history, apply_rep);
+        if probs.is_empty() {
+            return 0;
+        }
+        if probs.len() == 1 {
+            return probs[0].0;
+        }
         let total: f32 = probs.iter().map(|x| x.1).sum();
         let mut r = self.next_f32() * total;
         for &(id, pr) in &probs {
@@ -270,4 +384,44 @@ impl Sampler {
         }
         probs[0].0
     }
+}
+
+/// Zero-Weight Prompt-Lookup / Suffix-Match draft proposer (`O(W)` backwards scan, `< 5 us` in Rust).
+/// Finds the most recent exact 4-gram (fallback 3-gram) match of the trailing history in the prompt/context
+/// and proposes up to `max_draft` continuation tokens (stopping before special/EOS tokens).
+pub fn propose_prompt_lookup<F>(history: &[u32], max_draft: usize, is_stop: F) -> Vec<u32>
+where
+    F: Fn(u32) -> bool,
+{
+    let n = history.len();
+    if n < 12 || max_draft == 0 {
+        return Vec::new();
+    }
+    let window_start = n.saturating_sub(32_768);
+    for ngram in [4usize, 3usize] {
+        if n <= ngram + 2 {
+            continue;
+        }
+        let needle = &history[n - ngram..n];
+        let search_end = n - ngram;
+        let mut i = search_end;
+        while i > window_start {
+            i -= 1;
+            if &history[i..i + ngram] == needle {
+                let start = i + ngram;
+                let avail = (search_end.saturating_sub(start)).min(max_draft);
+                let mut out = Vec::with_capacity(avail);
+                for &tok in &history[start..start + avail] {
+                    if is_stop(tok) {
+                        break;
+                    }
+                    out.push(tok);
+                }
+                if out.len() >= 2 {
+                    return out;
+                }
+            }
+        }
+    }
+    Vec::new()
 }

@@ -183,6 +183,17 @@ fn gdn_microblock_from_env() -> usize {
     }
 }
 
+fn splitk_min_len_from_env() -> usize {
+    match std::env::var("SEMVM_SPLITK_MIN") {
+        Ok(s) => match s.trim().parse::<usize>() {
+            Ok(0) => usize::MAX,
+            Ok(n) => n,
+            Err(_) => 4096,
+        },
+        Err(_) => 4096,
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct NormGatedArgs {
@@ -723,6 +734,19 @@ pub struct EngineStateSnapshot {
     gdn_rec_states: Vec<Vec<u8>>,
     ple_states: Vec<(Vec<i64>, Vec<u8>)>,
     norm_out: Vec<u8>,
+}
+
+const MAX_SPEC_VERIFY_B: usize = 8;
+
+struct SpecVerifyScratch {
+    logits_b: MetalBuf,
+    gdn_conv_bak: Vec<MetalBuf>,
+    gdn_rec_bak: Vec<MetalBuf>,
+    gdn_qkv_saved: Vec<MetalBuf>,
+    gdn_a_saved: Vec<MetalBuf>,
+    gdn_b_saved: Vec<MetalBuf>,
+    ple_conv_bak: Vec<MetalBuf>,
+    ple_norm_conv_saved: Vec<MetalBuf>,
 }
 
 struct PrefillScratch {
@@ -2059,10 +2083,10 @@ struct UniversalPipes {
     switch_down_grouped_q4_f16: LazyPipe,
     switch_down_grouped_q4_bf16: LazyPipe,
     moe_reduce_tokens_batch: LazyPipe,
-    gdn_conv1d_silu_norm_qk_batch: LazyPipe,
-    gdn_rms_norm_gated_silu_batch: LazyPipe,
     gqa_attn_decode_compressed_splitk: LazyPipe,
     gqa_attn_splitk_reduce: LazyPipe,
+    copy_f32_vec4: LazyPipe,
+    qmm_simd_q4_bm8: LazyPipe,
 }
 
 impl UniversalPipes {
@@ -2167,10 +2191,10 @@ impl UniversalPipes {
             switch_down_grouped_q4_f16: LazyPipe::new("switch_down_grouped_q4_f16"),
             switch_down_grouped_q4_bf16: LazyPipe::new("switch_down_grouped_q4_bf16"),
             moe_reduce_tokens_batch: LazyPipe::new("moe_reduce_tokens_batch"),
-            gdn_conv1d_silu_norm_qk_batch: LazyPipe::new("gdn_conv1d_silu_norm_qk_batch"),
-            gdn_rms_norm_gated_silu_batch: LazyPipe::new("gdn_rms_norm_gated_silu_batch"),
             gqa_attn_decode_compressed_splitk: LazyPipe::new("gqa_attn_decode_compressed_splitk"),
             gqa_attn_splitk_reduce: LazyPipe::new("gqa_attn_splitk_reduce"),
+            copy_f32_vec4: LazyPipe::new("copy_f32_vec4"),
+            qmm_simd_q4_bm8: LazyPipe::new("qmm_simd_q4_bm8"),
         }
     }
 }
@@ -2280,9 +2304,11 @@ pub struct UniversalEngine {
     full_logits: MetalBuf,
     argmax_out: MetalBuf,
     prefill_scratch: Option<PrefillScratch>,
+    spec_scratch: Option<SpecVerifyScratch>,
     /// Relay T2.2: GDN persistent microblock size for batched prefill
     /// (0 = sequential per-step dispatches, the reference path).
     gdn_microblock: usize,
+    splitk_min_len: usize,
 
     // Bidirectional MTLSharedEvents for Single-Command-Buffer GPU <-> CPU <-> NVMe streaming handshake!
     gpu_ready_ev: MetalEvent,
@@ -2504,7 +2530,9 @@ impl UniversalEngine {
             full_logits: ctx.alloc(spec.vocab_size * 4)?,
             argmax_out: ctx.alloc(16)?,
             prefill_scratch: None,
+            spec_scratch: None,
             gdn_microblock: gdn_microblock_from_env(),
+            splitk_min_len: splitk_min_len_from_env(),
             gpu_ready_ev,
             cpu_ready_ev,
             event_seq: 0,
@@ -3100,7 +3128,9 @@ impl UniversalEngine {
             full_logits: ctx.alloc(spec.vocab_size * 4)?,
             argmax_out: ctx.alloc(16)?,
             prefill_scratch: None,
+            spec_scratch: None,
             gdn_microblock: gdn_microblock_from_env(),
+            splitk_min_len: splitk_min_len_from_env(),
             gpu_ready_ev,
             cpu_ready_ev,
             event_seq: 0,
@@ -4362,8 +4392,8 @@ impl UniversalEngine {
                     let seq_len = pos + 1;
                     let sw = self.spec.layer_sliding_window[l] as usize;
                     let eff_len = if sw > 0 { seq_len.min(sw) } else { seq_len };
-                    if eff_len >= 1024 {
-                        let split_k: u32 = if eff_len >= 8192 { 16 } else { 8 };
+                    if eff_len >= self.splitk_min_len {
+                        let split_k: u32 = if eff_len >= 16384 { 16 } else { 8 };
                         let ca_args = AttnCompressedArgs {
                             n_heads: self.spec.num_attention_heads as u32,
                             n_kv_heads: self.spec.num_key_value_heads as u32,
@@ -5474,7 +5504,15 @@ impl UniversalEngine {
         };
         let gx = ((lin.out_dim + 31) / 32) as u32;
         if lin.bits == 4 && lin.group_size == 64 {
-            if batch > 32 {
+            if batch <= 8 {
+                cmd.dispatch(
+                    self.pipes.qmm_simd_q4_bm8.get(&self.ctx),
+                    (gx, 1, 1),
+                    (128, 1, 1),
+                    &[&lin.w, lin.s.as_ref().unwrap(), lin.b.as_ref().unwrap(), x, bias_buf, out],
+                    &args,
+                );
+            } else if batch > 32 {
                 let gx64 = ((lin.out_dim + 63) / 64) as u32;
                 let gy = ((batch + 63) / 64) as u32;
                 cmd.dispatch(
@@ -5533,7 +5571,96 @@ impl UniversalEngine {
         cmd.dispatch(self.pipes.rms_norm_batch_universal.get(&self.ctx), (batch as u32, 1, 1), (256, 1, 1), &[x, w, out], &args);
     }
 
+    fn encode_copy_f32(&self, cmd: &mut MetalCmd, src: &MetalBuf, dst: &MetalBuf, n_floats: usize) {
+        if n_floats == 0 {
+            return;
+        }
+        let n = n_floats as u32;
+        let ea = ElemArgs { n, _p0: 0, _p1: 0, _p2: 0 };
+        let n4 = (n + 3) / 4;
+        cmd.dispatch(
+            self.pipes.copy_f32_vec4.get(&self.ctx),
+            ((n4 + 255) / 256, 1, 1),
+            (256, 1, 1),
+            &[src, dst],
+            &ea,
+        );
+    }
+
+    fn ensure_spec_scratch(&mut self) -> Result<(), String> {
+        if self.spec_scratch.is_some() {
+            return Ok(());
+        }
+        let logits_b = self.ctx.alloc_uninit(MAX_SPEC_VERIFY_B * self.spec.vocab_size * 4)?;
+        let mut gdn_conv_bak = Vec::new();
+        let mut gdn_rec_bak = Vec::new();
+        let mut gdn_qkv_saved = Vec::new();
+        let mut gdn_a_saved = Vec::new();
+        let mut gdn_b_saved = Vec::new();
+        let mut ple_conv_bak = Vec::new();
+        let mut ple_norm_conv_saved = Vec::new();
+        let hc_dim = self.spec.hc_count.max(1) * self.spec.hidden_size;
+        for layer in &self.layers {
+            if let Some(ref ple) = layer.ple {
+                ple_conv_bak.push(self.ctx.alloc_uninit(ple.conv_state.len().max(16))?);
+                ple_norm_conv_saved.push(self.ctx.alloc_uninit(MAX_SPEC_VERIFY_B * hc_dim * 4)?);
+            }
+            if let LayerMixer::GatedDeltaNet {
+                in_proj_qkv,
+                in_proj_a,
+                conv_state,
+                rec_state,
+                ..
+            } = &layer.mixer
+            {
+                gdn_conv_bak.push(self.ctx.alloc_uninit(conv_state.len().max(16))?);
+                gdn_rec_bak.push(self.ctx.alloc_uninit(rec_state.len().max(16))?);
+                gdn_qkv_saved.push(self.ctx.alloc_uninit(MAX_SPEC_VERIFY_B * in_proj_qkv.out_dim * 4)?);
+                gdn_a_saved.push(self.ctx.alloc_uninit(MAX_SPEC_VERIFY_B * in_proj_a.out_dim * 4)?);
+                gdn_b_saved.push(self.ctx.alloc_uninit(MAX_SPEC_VERIFY_B * in_proj_a.out_dim * 4)?);
+            }
+        }
+        self.spec_scratch = Some(SpecVerifyScratch {
+            logits_b,
+            gdn_conv_bak,
+            gdn_rec_bak,
+            gdn_qkv_saved,
+            gdn_a_saved,
+            gdn_b_saved,
+            ple_conv_bak,
+            ple_norm_conv_saved,
+        });
+        Ok(())
+    }
+
+    pub fn can_speculative_verify(&self, batch: usize) -> bool {
+        if batch < 4
+            || batch > MAX_SPEC_VERIFY_B
+            || !self.can_batch_prefill()
+            || self.kv_len + batch > self.opts.max_seq
+        {
+            return false;
+        }
+        // Ensure rewinding to `kv_len + 1` after advancing by `batch` never crosses any
+        // Attention layer's sliding-window / ring-buffer eviction frontier.
+        self.layers.iter().all(|l| match &l.mixer {
+            LayerMixer::Attention {
+                kv_cap,
+                oldest_resident,
+                ..
+            } => {
+                let worst_oldest = (*oldest_resident).max((self.kv_len + batch).saturating_sub(*kv_cap));
+                worst_oldest <= self.kv_len + 1
+            }
+            _ => true,
+        })
+    }
+
     fn prefill_chunk_batched(&mut self, chunk: &[u32]) -> Result<(), String> {
+        self.run_batched_chunk_inner(chunk, false)
+    }
+
+    fn run_batched_chunk_inner(&mut self, chunk: &[u32], capture_spec: bool) -> Result<(), String> {
         let batch = chunk.len();
         let pos_start = self.kv_len;
         if pos_start + batch > self.opts.max_seq {
@@ -5548,6 +5675,12 @@ impl UniversalEngine {
             }
         }
         self.ensure_prefill_scratch()?;
+        if capture_spec {
+            if batch > MAX_SPEC_VERIFY_B {
+                return Err("speculative verify batch exceeds MAX_SPEC_VERIFY_B".into());
+            }
+            self.ensure_spec_scratch()?;
+        }
         {
             let sc = self.prefill_scratch.as_mut().unwrap();
             sc.tok_ids.as_mut_slice::<u32>(batch).copy_from_slice(chunk);
@@ -5570,6 +5703,7 @@ impl UniversalEngine {
             }
         }
         let sc = self.prefill_scratch.as_ref().unwrap();
+        let spec_capture = if capture_spec { self.spec_scratch.as_ref() } else { None };
         let h_dim = self.spec.hidden_size as u32;
         let q_dim = (self.spec.num_attention_heads * self.spec.head_dim) as u32;
         let mut cmd = self.ctx.begin_cmd()?;
@@ -5641,10 +5775,18 @@ impl UniversalEngine {
 
         // 2. All Transformer Layers (100% composable: PLE + HyperConnection + GatedDeltaNet/Attention + Dense/MoE!)
         let mut ple_idx = 0usize;
+        let mut gdn_idx = 0usize;
         for (l, layer) in self.layers.iter().enumerate() {
             if let Some(ref ple) = layer.ple {
+                if let Some(sp) = spec_capture {
+                    self.encode_copy_f32(&mut cmd, &ple.conv_state, &sp.ple_conv_bak[ple_idx], ple.conv_state.len() / 4);
+                }
                 let res_buf = if self.spec.hc_count > 1 { &sc.hyper_b } else { &sc.h_b };
                 self.encode_ple_layer_batch(&mut cmd, ple, &sc.ple_emb_b[ple_idx], res_buf, sc, batch);
+                if let Some(sp) = spec_capture {
+                    let hc_dim = self.spec.hc_count.max(1) * self.spec.hidden_size;
+                    self.encode_copy_f32(&mut cmd, &sc.ple_norm_conv_b, &sp.ple_norm_conv_saved[ple_idx], batch * hc_dim);
+                }
                 ple_idx += 1;
             }
             match &layer.in_norm {
@@ -5681,10 +5823,20 @@ impl UniversalEngine {
                     conv_state,
                     rec_state,
                 } => {
+                    if let Some(sp) = spec_capture {
+                        self.encode_copy_f32(&mut cmd, conv_state, &sp.gdn_conv_bak[gdn_idx], conv_state.len() / 4);
+                        self.encode_copy_f32(&mut cmd, rec_state, &sp.gdn_rec_bak[gdn_idx], rec_state.len() / 4);
+                    }
                     self.encode_linear_batch(&mut cmd, in_proj_qkv, &sc.norm_b, &sc.qkv_b, batch, false);
                     self.encode_linear_batch(&mut cmd, in_proj_z, &sc.norm_b, &sc.z_b, batch, false);
                     self.encode_linear_batch(&mut cmd, in_proj_a, &sc.norm_b, &sc.a_b, batch, false);
                     self.encode_linear_batch(&mut cmd, in_proj_b, &sc.norm_b, &sc.b_b, batch, false);
+                    if let Some(sp) = spec_capture {
+                        self.encode_copy_f32(&mut cmd, &sc.qkv_b, &sp.gdn_qkv_saved[gdn_idx], batch * in_proj_qkv.out_dim);
+                        self.encode_copy_f32(&mut cmd, &sc.a_b, &sp.gdn_a_saved[gdn_idx], batch * in_proj_a.out_dim);
+                        self.encode_copy_f32(&mut cmd, &sc.b_b, &sp.gdn_b_saved[gdn_idx], batch * in_proj_a.out_dim);
+                    }
+                    gdn_idx += 1;
 
                     let conv_dim = in_proj_qkv.out_dim;
                     let val_dim = in_proj_z.out_dim;
@@ -5750,52 +5902,50 @@ impl UniversalEngine {
                             | (if self.spec.gdn_gate_sigmoid { 2 } else { 0 }),
                     };
 
-                    // 3-Dispatch Persistent Batched GatedDeltaNet (enabled by default for dk==128, batch>=4!):
-                    //   1) `gdn_conv1d_silu_norm_qk_batch` (keeps conv_state & weights in registers across full chunk!)
-                    //   2) `gdn_gated_delta_persistent` (reads/writes `rec_state` ONCE instead of `batch` times — 64x less DRAM!)
-                    //   3) `gdn_rms_norm_gated_silu_batch` (1 parallel dispatch for all `batch` tokens!)
-                    let micro = if dk == 128
+                    // Opt-in persistent microblock path (`SEMVM_GDN_PERSIST_MICRO > 0`).
+                    // Default is 0 (sequential SLC-hot `gdn_gated_delta_step`), which empirically
+                    // beats micro=64 on Apple M4 because 1-layer rec_state (2 MB) already sits in SLC
+                    // while 32 KB qkv_act stays 100% L1-hot.
+                    let micro = if self.gdn_microblock > 0
+                        && dk == 128
                         && batch >= 4
                         && sc.qkv_act_b.len() >= batch * conv_dim * 4
                         && sc.gdn_out_b.len() >= batch * val_dim * 4
                     {
-                        if self.gdn_microblock > 0 { self.gdn_microblock.min(batch) } else { batch }
+                        self.gdn_microblock.min(batch)
                     } else {
                         0
                     };
                     if micro > 0 {
-                        // Phase 1: causal conv (+norm) across full chunk in 1 dispatch when fused!
-                        if use_fused_cn {
-                            let cnb_args = ConvNormQkArgs { _pad: batch as u32, ..cn_args };
-                            cmd.dispatch(
-                                self.pipes.gdn_conv1d_silu_norm_qk_batch.get(&self.ctx),
-                                ((2 * n_k + n_v) as u32, 1, 1),
-                                (128, 1, 1),
-                                &[&sc.qkv_b, conv_state, conv1d_w, &sc.qkv_act_b],
-                                &cnb_args,
-                            );
-                        } else {
-                            for t in 0..batch {
-                                let qkv_off = (t * conv_dim * 4) as u64;
-                                cmd.dispatch_with_offsets(
-                                    self.pipes.gdn_conv1d_silu.get(&self.ctx),
-                                    (((conv_dim + 255) / 256) as u32, 1, 1),
-                                    (256, 1, 1),
-                                    &[(&sc.qkv_b, qkv_off), (conv_state, 0), (conv1d_w, 0), (&sc.qkv_act_b, qkv_off)],
-                                    &c_args,
-                                );
-                                cmd.dispatch_with_offsets(
-                                    self.pipes.gdn_normalize_qk.get(&self.ctx),
-                                    ((n_k * 2) as u32, 1, 1),
-                                    (dk.min(128) as u32, 1, 1),
-                                    &[(&sc.qkv_act_b, qkv_off)],
-                                    &nqk_args,
-                                );
-                            }
-                        }
-                        // Phase 2: persistent GatedDeltaNet recurrence (1 dispatch per microblock, state stays in registers!)
                         for block_start in (0..batch).step_by(micro) {
                             let m = micro.min(batch - block_start);
+                            for t in block_start..block_start + m {
+                                let qkv_off = (t * conv_dim * 4) as u64;
+                                if use_fused_cn {
+                                    cmd.dispatch_with_offsets(
+                                        self.pipes.gdn_conv1d_silu_norm_qk.get(&self.ctx),
+                                        ((2 * n_k + n_v) as u32, 1, 1),
+                                        (128, 1, 1),
+                                        &[(&sc.qkv_b, qkv_off), (conv_state, 0), (conv1d_w, 0), (&sc.qkv_act_b, qkv_off)],
+                                        &cn_args,
+                                    );
+                                } else {
+                                    cmd.dispatch_with_offsets(
+                                        self.pipes.gdn_conv1d_silu.get(&self.ctx),
+                                        (((conv_dim + 255) / 256) as u32, 1, 1),
+                                        (256, 1, 1),
+                                        &[(&sc.qkv_b, qkv_off), (conv_state, 0), (conv1d_w, 0), (&sc.qkv_act_b, qkv_off)],
+                                        &c_args,
+                                    );
+                                    cmd.dispatch_with_offsets(
+                                        self.pipes.gdn_normalize_qk.get(&self.ctx),
+                                        ((n_k * 2) as u32, 1, 1),
+                                        (dk.min(128) as u32, 1, 1),
+                                        &[(&sc.qkv_act_b, qkv_off)],
+                                        &nqk_args,
+                                    );
+                                }
+                            }
                             let pa = GdnPersistArgs {
                                 num_k_heads: n_k as u32,
                                 num_v_heads: n_v as u32,
@@ -5825,15 +5975,17 @@ impl UniversalEngine {
                                 ],
                                 &pa,
                             );
+                            for t in block_start..block_start + m {
+                                let z_off = (t * val_dim * 4) as u64;
+                                cmd.dispatch_with_offsets(
+                                    self.pipes.gdn_rms_norm_gated_silu.get(&self.ctx),
+                                    (n_v as u32, 1, 1),
+                                    (dv.min(128) as u32, 1, 1),
+                                    &[(&sc.gdn_out_b, z_off), (&sc.z_b, z_off), (norm_w, 0), (&sc.gdn_norm_b, z_off)],
+                                    &ng_args,
+                                );
+                            }
                         }
-                        // Phase 3: batched RMSNormGated across all `batch` tokens in 1 dispatch!
-                        cmd.dispatch(
-                            self.pipes.gdn_rms_norm_gated_silu_batch.get(&self.ctx),
-                            (n_v as u32, batch as u32, 1),
-                            (dv.min(128) as u32, 1, 1),
-                            &[&sc.gdn_out_b, &sc.z_b, norm_w, &sc.gdn_norm_b],
-                            &ng_args,
-                        );
                     } else {
                     for t in 0..batch {
                         let qkv_off = (t * conv_dim * 4) as u64;
@@ -6503,31 +6655,304 @@ impl UniversalEngine {
             }
         }
 
-        // 3. Extract last token's hidden/hyper state and run final norm/HC mixer -> `self.norm_out`!
-        if self.spec.hc_count > 1 {
-            let hc_dim = (self.spec.hc_count * self.spec.hidden_size) as u32;
-            let cp_args = CopyRowArgs { dim: hc_dim, src_row: (batch - 1) as u32, _p0: 0, _p1: 0 };
-            cmd.dispatch(
-                self.pipes.copy_row_f32.get(&self.ctx),
-                ((hc_dim + 255) / 256, 1, 1),
-                (256, 1, 1),
-                &[&sc.hyper_b, &self.hyper],
-                &cp_args,
-            );
-        } else {
+        // 3. Final norm + optional batched lm_head for speculative verification!
+        if let Some(sp) = spec_capture {
+            if let Some(ref mixer) = self.final_hc_mixer {
+                self.encode_hc_pre_batch(&mut cmd, mixer, sc, batch);
+            } else if let Some((ref fn_w, fn_bf16)) = self.final_norm {
+                self.encode_rms_batch(
+                    &mut cmd,
+                    &sc.h_b,
+                    fn_w,
+                    fn_bf16,
+                    self.spec.rms_norm_eps,
+                    self.spec.final_norm_offset,
+                    &sc.norm_b,
+                    batch,
+                );
+            }
+            let head = self.lm_head.as_ref().unwrap_or(&self.embed);
+            self.encode_linear_batch(&mut cmd, head, &sc.norm_b, &sp.logits_b, batch, false);
+            if (self.spec.output_multiplier - 1.0).abs() > 1e-6 || self.spec.final_logit_softcap > 0.0 {
+                let n = (batch * self.spec.vocab_size) as u32;
+                let sca = ScaledSoftcapArgs {
+                    n,
+                    mult: self.spec.output_multiplier,
+                    cap: self.spec.final_logit_softcap,
+                    _pad: 0,
+                };
+                cmd.dispatch(
+                    self.pipes.logit_scale_softcap_inplace.get(&self.ctx),
+                    ((n + 255) / 256, 1, 1),
+                    (256, 1, 1),
+                    &[&sp.logits_b],
+                    &sca,
+                );
+            }
             let cp_args = CopyRowArgs { dim: h_dim, src_row: (batch - 1) as u32, _p0: 0, _p1: 0 };
             cmd.dispatch(
                 self.pipes.copy_row_f32.get(&self.ctx),
                 ((h_dim + 255) / 256, 1, 1),
                 (256, 1, 1),
-                &[&sc.h_b, &self.h],
+                &[&sc.norm_b, &self.norm_out],
                 &cp_args,
             );
+        } else {
+            if self.spec.hc_count > 1 {
+                let hc_dim = (self.spec.hc_count * self.spec.hidden_size) as u32;
+                let cp_args = CopyRowArgs { dim: hc_dim, src_row: (batch - 1) as u32, _p0: 0, _p1: 0 };
+                cmd.dispatch(
+                    self.pipes.copy_row_f32.get(&self.ctx),
+                    ((hc_dim + 255) / 256, 1, 1),
+                    (256, 1, 1),
+                    &[&sc.hyper_b, &self.hyper],
+                    &cp_args,
+                );
+            } else {
+                let cp_args = CopyRowArgs { dim: h_dim, src_row: (batch - 1) as u32, _p0: 0, _p1: 0 };
+                cmd.dispatch(
+                    self.pipes.copy_row_f32.get(&self.ctx),
+                    ((h_dim + 255) / 256, 1, 1),
+                    (256, 1, 1),
+                    &[&sc.h_b, &self.h],
+                    &cp_args,
+                );
+            }
+            self.encode_final_norm(&mut cmd);
         }
-        self.encode_final_norm(&mut cmd);
         cmd.commit_and_wait()?;
         self.record_kv_advance(pos_start + batch);
         Ok(())
+    }
+
+    /// Zero-Weight Speculative Verification of `[prev_tok, draft[0..K]]` in 1 single batched forward pass!
+    /// Returns `(emitted_tokens, accepted_draft_count)`:
+    /// - `emitted_tokens.len() == 1 + accepted_draft_count` (`draft[0..accepted]` + 1 verified correction/bonus token).
+    /// - On partial acceptance (`accepted < draft.len()`), rewinds Attention KV in O(1) AND performs
+    ///   bit-exact `< 1.5 ms` GPU recurrent rollback (`GatedDeltaNet` + `PLE`) WITHOUT re-running the backbone!
+    /// - Leaves KV/recurrent state at exact position `pos_before + 1 + accepted` (with `emitted.last()` NOT yet fed).
+    pub fn verify_draft_batch(
+        &mut self,
+        prev_tok: u32,
+        draft: &[u32],
+        sampler: &mut Sampler,
+        history: &[u32],
+    ) -> Result<(Vec<u32>, usize), String> {
+        let k = draft.len();
+        let batch = 1 + k;
+        if !self.can_speculative_verify(batch) {
+            let tok = self.step_sample(prev_tok, sampler, history)?;
+            return Ok((vec![tok], 0));
+        }
+        let pos_before = self.kv_len;
+        let mut ple_hist_bak: Vec<Vec<i64>> = Vec::new();
+        for layer in &self.layers {
+            if let Some(ref ple) = layer.ple {
+                ple_hist_bak.push(ple.token_hist.clone());
+            }
+        }
+        let mut chunk = Vec::with_capacity(batch);
+        chunk.push(prev_tok);
+        chunk.extend_from_slice(draft);
+
+        self.run_batched_chunk_inner(&chunk, true)?;
+
+        let vocab = self.spec.vocab_size;
+        let mut running_hist = history.to_vec();
+        let mut emitted = Vec::with_capacity(batch);
+        let mut accepted = 0usize;
+        {
+            let sp = self.spec_scratch.as_ref().unwrap();
+            let logits_all = sp.logits_b.as_slice::<f32>(batch * vocab);
+            for i in 0..k {
+                let row = &logits_all[i * vocab..(i + 1) * vocab];
+                let (tok, ok) = sampler.sample_speculative_verify(row, &running_hist, draft[i]);
+                emitted.push(tok);
+                running_hist.push(tok);
+                if ok {
+                    accepted += 1;
+                } else {
+                    break;
+                }
+            }
+            if accepted == k {
+                let last_row = &logits_all[k * vocab..batch * vocab];
+                let bonus = sampler.sample_dense(last_row, &running_hist);
+                emitted.push(bonus);
+            }
+        }
+
+        if accepted < k {
+            let keep = 1 + accepted;
+            // Attention KV ring-buffer bounds were verified up-front in `can_speculative_verify`,
+            // and recurrent GatedDeltaNet / PLE state is rolled back bit-exactly right below.
+            self.kv_len = pos_before + keep;
+            // Bit-exact GPU recurrent state rollback (`GatedDeltaNet` + `PLE`) using saved projections!
+            if self.has_recurrent_layers() || self.has_ple() {
+                let mut pi_hist = 0usize;
+                for layer in &mut self.layers {
+                    if let Some(ref mut ple) = layer.ple {
+                        ple.token_hist = ple_hist_bak[pi_hist].clone();
+                        for &tok in &chunk[..keep] {
+                            ple_hist_advance(&mut ple.token_hist, tok);
+                        }
+                        pi_hist += 1;
+                    }
+                }
+                let sp = self.spec_scratch.as_ref().unwrap();
+                let mut cmd = self.ctx.begin_cmd()?;
+                let mut pi = 0usize;
+                let mut gi = 0usize;
+                let hc_dim = (self.spec.hc_count.max(1) * self.spec.hidden_size) as u32;
+                for layer in &self.layers {
+                    if let Some(ref ple) = layer.ple {
+                        self.encode_copy_f32(&mut cmd, &sp.ple_conv_bak[pi], &ple.conv_state, ple.conv_state.len() / 4);
+                        for t in 0..keep {
+                            let off = (t * hc_dim as usize * 4) as u64;
+                            let ca = PleConvArgs {
+                                hc_dim,
+                                k_size: ple.conv_k as u32,
+                                dilation: ple.conv_dilation as u32,
+                                is_bf16: if ple.conv1d_w.1 { 1 } else { 0 },
+                            };
+                            cmd.dispatch_with_offsets(
+                                self.pipes.ple_dilated_conv1d_silu_add.get(&self.ctx),
+                                ((hc_dim + 255) / 256, 1, 1),
+                                (256, 1, 1),
+                                &[
+                                    (&self.ple_key_raw, 0),
+                                    (&self.ple_key_raw, 0),
+                                    (&sp.ple_norm_conv_saved[pi], off),
+                                    (&ple.conv_state, 0),
+                                    (&ple.conv1d_w.0, 0),
+                                ],
+                                &ca,
+                            );
+                        }
+                        pi += 1;
+                    }
+                    if let LayerMixer::GatedDeltaNet {
+                        in_proj_qkv,
+                        in_proj_z,
+                        in_proj_a,
+                        conv1d_w,
+                        conv1d_bf16,
+                        a_log,
+                        dt_bias,
+                        dt_bias_bf16,
+                        conv_state,
+                        rec_state,
+                        ..
+                    } = &layer.mixer
+                    {
+                        self.encode_copy_f32(&mut cmd, &sp.gdn_conv_bak[gi], conv_state, conv_state.len() / 4);
+                        self.encode_copy_f32(&mut cmd, &sp.gdn_rec_bak[gi], rec_state, rec_state.len() / 4);
+                        let conv_dim = in_proj_qkv.out_dim;
+                        let val_dim = in_proj_z.out_dim;
+                        let n_v = if self.spec.linear_num_value_heads > 0 {
+                            self.spec.linear_num_value_heads
+                        } else {
+                            in_proj_a.out_dim
+                        };
+                        let dv = if self.spec.linear_value_head_dim > 0 {
+                            self.spec.linear_value_head_dim
+                        } else {
+                            val_dim / n_v.max(1)
+                        };
+                        let dk = if self.spec.linear_key_head_dim > 0 {
+                            self.spec.linear_key_head_dim
+                        } else {
+                            dv
+                        };
+                        let n_k = if self.spec.linear_num_key_heads > 0 {
+                            self.spec.linear_num_key_heads
+                        } else {
+                            (conv_dim - val_dim) / (2 * dk.max(1))
+                        };
+                        let use_fused_cn = dk <= 128 && dv <= 128 && conv_dim == 2 * n_k * dk + n_v * dv;
+                        let cn_args = ConvNormQkArgs {
+                            conv_dim: conv_dim as u32,
+                            num_k_heads: n_k as u32,
+                            head_k_dim: dk as u32,
+                            head_v_dim: dv as u32,
+                            is_bf16: if *conv1d_bf16 { 1 } else { 0 },
+                            eps: 1e-6,
+                            inv_scale: 1.0 / (dk as f32).sqrt(),
+                            _pad: 0,
+                        };
+                        let c_args = ConvArgs {
+                            conv_dim: conv_dim as u32,
+                            is_bf16: if *conv1d_bf16 { 1 } else { 0 },
+                            _p1: 0,
+                            _p2: 0,
+                        };
+                        let nqk_args = NormQkArgs {
+                            num_k_heads: n_k as u32,
+                            head_k_dim: dk as u32,
+                            eps: 1e-6,
+                            inv_scale: 1.0 / (dk as f32).sqrt(),
+                        };
+                        let gdn_args = GdnArgs {
+                            num_k_heads: n_k as u32,
+                            num_v_heads: n_v as u32,
+                            head_k_dim: dk as u32,
+                            head_v_dim: dv as u32,
+                            dt_bf16: if *dt_bias_bf16 { 1 } else { 0 },
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                        };
+                        let gdn_rows = n_v * dv;
+                        for t in 0..keep {
+                            let qkv_off = (t * conv_dim * 4) as u64;
+                            let ab_off = (t * in_proj_a.out_dim * 4) as u64;
+                            if use_fused_cn {
+                                cmd.dispatch_with_offsets(
+                                    self.pipes.gdn_conv1d_silu_norm_qk.get(&self.ctx),
+                                    ((2 * n_k + n_v) as u32, 1, 1),
+                                    (128, 1, 1),
+                                    &[(&sp.gdn_qkv_saved[gi], qkv_off), (conv_state, 0), (conv1d_w, 0), (&self.qkv_act, 0)],
+                                    &cn_args,
+                                );
+                            } else {
+                                cmd.dispatch_with_offsets(
+                                    self.pipes.gdn_conv1d_silu.get(&self.ctx),
+                                    (((conv_dim + 255) / 256) as u32, 1, 1),
+                                    (256, 1, 1),
+                                    &[(&sp.gdn_qkv_saved[gi], qkv_off), (conv_state, 0), (conv1d_w, 0), (&self.qkv_act, 0)],
+                                    &c_args,
+                                );
+                                cmd.dispatch(
+                                    self.pipes.gdn_normalize_qk.get(&self.ctx),
+                                    ((n_k * 2) as u32, 1, 1),
+                                    (dk.min(128) as u32, 1, 1),
+                                    &[&self.qkv_act],
+                                    &nqk_args,
+                                );
+                            }
+                            cmd.dispatch_with_offsets(
+                                self.pipes.gdn_gated_delta_step.get(&self.ctx),
+                                (((gdn_rows + 3) / 4) as u32, 1, 1),
+                                (128, 1, 1),
+                                &[
+                                    (&self.qkv_act, 0),
+                                    (&sp.gdn_a_saved[gi], ab_off),
+                                    (&sp.gdn_b_saved[gi], ab_off),
+                                    (a_log, 0),
+                                    (dt_bias, 0),
+                                    (rec_state, 0),
+                                    (&self.gdn_out, 0),
+                                ],
+                                &gdn_args,
+                            );
+                        }
+                        gi += 1;
+                    }
+                }
+                cmd.commit_and_wait()?;
+            }
+        }
+        Ok((emitted, accepted))
     }
 
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), String> {
@@ -7579,5 +8004,173 @@ mod relay_t31_tests {
         let bytes_logical: usize = logical.iter().map(|d| d.len).sum();
         let bytes_unique: usize = unique.iter().map(|d| d.len).sum();
         assert!(bytes_unique < bytes_logical);
+    }
+}
+
+#[cfg(test)]
+mod speculative_and_splitk_tests {
+    use super::*;
+    use crate::sampler::{propose_prompt_lookup, Sampler, SamplingParams};
+    use crate::tokenizer::BpeTokenizer;
+
+    #[test]
+    fn prompt_lookup_finds_4gram_3gram_and_stops_at_eos() {
+        let hist = vec![10, 20, 30, 40, 50, 60, 70, 99, 1, 2, 10, 20, 30, 40];
+        let draft = propose_prompt_lookup(&hist, 5, |id| id == 99);
+        assert_eq!(draft, vec![50, 60, 70], "must match 4-gram and stop before EOS=99");
+
+        // Fallback to 3-gram when 4-gram does not match
+        let hist3 = vec![7, 20, 30, 40, 88, 89, 1, 2, 99, 20, 30, 40];
+        let draft3 = propose_prompt_lookup(&hist3, 4, |_| false);
+        assert_eq!(draft3, vec![88, 89, 1, 2]);
+
+        // No match -> empty
+        let hist_none = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        assert!(propose_prompt_lookup(&hist_none, 4, |_| false).is_empty());
+    }
+
+    #[test]
+    fn speculative_verify_greedy_and_stochastic_exactness() {
+        let logits = vec![-1.0f32, 3.5, 0.2, 2.0, -0.5];
+        let greedy_params = SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            repeat_last_n: 0,
+            seed: 42,
+        };
+        let mut greedy = Sampler::new(greedy_params);
+        let (tok_ok, acc_ok) = greedy.sample_speculative_verify(&logits, &[], 1);
+        assert_eq!((tok_ok, acc_ok), (1, true));
+        let (tok_bad, acc_bad) = greedy.sample_speculative_verify(&logits, &[], 3);
+        assert_eq!((tok_bad, acc_bad), (1, false));
+
+        // Stochastic: verify marginal distribution over 20,000 draws matches softmax(logits)
+        let mut params = SamplingParams::default();
+        params.temperature = 1.0;
+        params.top_k = 0;
+        params.top_p = 1.0;
+        params.min_p = 0.0;
+        params.repeat_penalty = 1.0;
+        params.seed = 42;
+        let mut sampler = Sampler::new(params);
+
+        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f64> = logits.iter().map(|&x| ((x - max_l) as f64).exp()).collect();
+        let z: f64 = exps.iter().sum();
+        let true_p: Vec<f64> = exps.iter().map(|&e| e / z).collect();
+
+        let trials = 20_000usize;
+        let mut counts = vec![0usize; logits.len()];
+        let draft_tok = 3u32; // sub-optimal token with non-trivial probability
+        for _ in 0..trials {
+            let (tok, _acc) = sampler.sample_speculative_verify(&logits, &[], draft_tok);
+            counts[tok as usize] += 1;
+        }
+        for i in 0..logits.len() {
+            let emp = counts[i] as f64 / trials as f64;
+            assert!(
+                (emp - true_p[i]).abs() < 0.015,
+                "marginal mismatch at tok {}: emp={:.4} vs true={:.4}",
+                i,
+                emp,
+                true_p[i]
+            );
+        }
+    }
+
+    fn verify_speculative_parity_for_model(dir: &Path, kv_mode: KvCacheMode) {
+        if !dir.exists() || MetalCtx::new().is_err() {
+            return;
+        }
+        let tok = BpeTokenizer::from_path(dir).unwrap();
+        let mut eng = UniversalEngine::load(
+            dir,
+            UniversalOptions {
+                max_seq: 512,
+                sparse_alpha: 0.0,
+                use_spectral_head: false,
+                slab_manifest: None,
+                kv_mode,
+                profile: "auto".into(),
+                ram_budget_gb: None,
+                io_threads: 2,
+            },
+        )
+        .unwrap();
+        let prompt = "def add(a, b):\n    return a + b\n\ndef add(a, b):\n";
+        let pids = tok.encode(prompt);
+        assert!(pids.len() >= 8);
+
+        // 1. Sequential greedy ground truth: 16 tokens
+        eng.reset_state();
+        eng.prefill(&pids).unwrap();
+        let first = eng.current_greedy().unwrap();
+        let mut ref_toks = vec![first];
+        let mut cur = first;
+        for _ in 1..16 {
+            cur = eng.step_greedy(cur).unwrap();
+            ref_toks.push(cur);
+        }
+
+        // 2. Speculative verify with FULL acceptance (4 draft tokens) + 1 partial-acceptance rollback (2 right, 1 wrong, 2 tail) + sequential tail
+        eng.reset_state();
+        eng.prefill(&pids).unwrap();
+        let mut sampler = Sampler::new(SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            repeat_last_n: 0,
+            seed: 42,
+        });
+        let mut history = pids.clone();
+        let mut spec_toks = Vec::new();
+        let first_s = eng.current_greedy().unwrap();
+        spec_toks.push(first_s);
+        history.push(first_s);
+
+        // Step A: exact 4-token draft -> must accept all 4 + produce bonus 5th token!
+        let draft_a = ref_toks[1..5].to_vec();
+        let (emitted_a, acc_a) = eng
+            .verify_draft_batch(first_s, &draft_a, &mut sampler, &history)
+            .unwrap();
+        assert_eq!(acc_a, 4, "exact 4-token draft must achieve 4/4 acceptance");
+        assert_eq!(emitted_a, ref_toks[1..6], "5 emitted tokens (4 draft + 1 bonus) must match greedy reference");
+        spec_toks.extend_from_slice(&emitted_a);
+        history.extend_from_slice(&emitted_a);
+
+        // Step B: partial-acceptance draft: 2 right, 1 WRONG, 2 trailing garbage -> must accept 2, emit corrected 3rd, and cleanly rollback state!
+        let wrong_tok = if ref_toks[8] == 1 { 2 } else { 1 };
+        let draft_b = vec![ref_toks[6], ref_toks[7], wrong_tok, 3, 4];
+        let (emitted_b, acc_b) = eng
+            .verify_draft_batch(*spec_toks.last().unwrap(), &draft_b, &mut sampler, &history)
+            .unwrap();
+        assert_eq!(acc_b, 2, "partial draft must accept exactly 2/5");
+        assert_eq!(emitted_b, ref_toks[6..9], "partial verify must emit 2 accepted + 1 exact correction");
+        spec_toks.extend_from_slice(&emitted_b);
+        history.extend_from_slice(&emitted_b);
+
+        // Step C: continue sequentially to 16 tokens -> proves Attention KV & GatedDeltaNet/PLE state after rollback are bit-exact!
+        let mut last = *spec_toks.last().unwrap();
+        while spec_toks.len() < 16 {
+            last = eng.step_greedy(last).unwrap();
+            spec_toks.push(last);
+        }
+        assert_eq!(
+            spec_toks, ref_toks,
+            "speculative full+partial rollback diverged from sequential greedy on {:?} ({:?})",
+            dir, kv_mode
+        );
+    }
+
+    #[test]
+    fn speculative_verify_bit_exact_on_attention_and_hybrid_gdn() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        verify_speculative_parity_for_model(&base.join("qwen2.5-coder-1.5b-4bit"), KvCacheMode::Fp16);
+        verify_speculative_parity_for_model(&base.join("ornith-1.5-9b-4bit"), KvCacheMode::Rht4);
     }
 }

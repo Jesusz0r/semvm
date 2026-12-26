@@ -6525,3 +6525,495 @@ kernel void flash_attn_compressed_hd256(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+// ============================================================================
+// 26. FlashDecoding Split-KV Parallel Decode Attention (Model-Agnostic, Any KV Mode)
+//     Saturates all Apple M4 GPU cores at 2K-500K context by splitting KV time axis
+//     across `split_k` (passed in a._p0) threadgroups per head + exact LSE reduction!
+// ============================================================================
+
+// Grid: (n_heads, split_k, 1), TG: (256, 1, 1)
+kernel void gqa_attn_decode_compressed_splitk(
+    const device float* q        [[buffer(0)]],
+    const device uchar* k_data   [[buffer(1)]],
+    const device half*  k_scales [[buffer(2)]],
+    const device uchar* v_data   [[buffer(3)]],
+    const device half*  v_scales [[buffer(4)]],
+    const device float* k_mu     [[buffer(5)]],
+    device float*       part_out [[buffer(6)]], // [n_heads, split_k, head_dim] (in Hadamard domain if kv_mode >= 3)
+    device float*       part_m   [[buffer(7)]], // [n_heads, split_k]
+    device float*       part_l   [[buffer(8)]], // [n_heads, split_k]
+    constant AttnCompressedArgs& a [[buffer(9)]], // a._p0 = split_k
+    uint2 tg_pos                 [[threadgroup_position_in_grid]],
+    uint2 tid2                   [[thread_position_in_threadgroup]]
+) {
+    constexpr uint NSG = 8u;
+    uint tid     = tid2.x;
+    uint h       = tg_pos.x;
+    uint sp      = tg_pos.y;
+    uint split_k = a._p0;
+    if (h >= a.n_heads || sp >= split_k) return;
+
+    uint t_begin = (a.sliding_window > 0u && a.seq_len > a.sliding_window)
+        ? (a.seq_len - a.sliding_window)
+        : 0u;
+    uint total_tok = (a.seq_len > t_begin) ? (a.seq_len - t_begin) : 0u;
+    uint chunk     = (total_tok + split_k - 1u) / split_k;
+    uint s_begin   = t_begin + sp * chunk;
+    uint s_end     = min(a.seq_len, s_begin + chunk);
+    uint slot_idx  = h * split_k + sp;
+
+    if (s_begin >= s_end) {
+        if (tid == 0u) {
+            part_m[slot_idx] = -1e30f;
+            part_l[slot_idx] = 0.0f;
+        }
+        return;
+    }
+
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint kv_h  = h / (a.n_heads / a.n_kv_heads);
+    uint hd    = a.head_dim;
+    uint d_per_lane = (hd + 31u) >> 5;
+    uint q_base = h * hd;
+
+    threadgroup float sh_q[256];
+    threadgroup float sh_m[NSG];
+    threadgroup float sh_l[NSG];
+    threadgroup float sh_acc[NSG * 256u];
+
+    if (tid < hd) sh_q[tid] = q[q_base + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float mu_shift = 0.0f;
+    if (a.kv_mode >= 3u && a.softcap > 0.0f) {
+        float dp = (tid < hd) ? (sh_q[tid] * k_mu[kv_h * hd + tid]) : 0.0f;
+        float s = simd_sum(dp);
+        if (lane == 0u) sh_m[sg_id] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        for (uint i = 0u; i < NSG; ++i) tot += sh_m[i];
+        mu_shift = tot * a.scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (a.kv_mode >= 3u) {
+        rht_forward_tg(sh_q, tid, hd);
+    }
+
+    float m_sg = -1e30f;
+    float l_sg = 0.0f;
+    ulong kv_base_vec = ulong(kv_h) * ulong(a.kv_cap);
+
+    if (hd == 128u) {
+        uint d0 = lane << 2;
+        float4 qv = float4(sh_q[d0], sh_q[d0 + 1u], sh_q[d0 + 2u], sh_q[d0 + 3u]);
+        float4 av = float4(0.0f);
+        if (a.kv_mode == 3u) {
+            for (uint t = s_begin + sg_id; t < s_end; t += NSG) {
+                uint slot = (t < a.kv_cap) ? t : (t % a.kv_cap);
+                ulong vidx = kv_base_vec + ulong(slot);
+                float k_sc = float(k_scales[vidx]);
+                ushort kp = ((const device ushort*)k_data)[vidx * 32ul + lane];
+                float4 kv = float4(LM4_LUT[kp & 0xFu], LM4_LUT[(kp >> 4u) & 0xFu], LM4_LUT[(kp >> 8u) & 0xFu], LM4_LUT[(kp >> 12u) & 0xFu]);
+                float score = simd_sum(dot(qv, kv)) * (k_sc * a.scale) + mu_shift;
+                if (a.softcap > 0.0f) score = a.softcap * tanh(score / a.softcap);
+                float m_new = max(m_sg, score);
+                float alpha = exp(m_sg - m_new);
+                float p     = exp(score - m_new);
+                l_sg = l_sg * alpha + p;
+                m_sg = m_new;
+                float pv = p * float(v_scales[vidx]);
+                ushort vp = ((const device ushort*)v_data)[vidx * 32ul + lane];
+                float4 vv = float4(LM4_LUT[vp & 0xFu], LM4_LUT[(vp >> 4u) & 0xFu], LM4_LUT[(vp >> 8u) & 0xFu], LM4_LUT[(vp >> 12u) & 0xFu]);
+                av = fma(av, alpha, pv * vv);
+            }
+        } else if (a.kv_mode == 4u) {
+            for (uint t = s_begin + sg_id; t < s_end; t += NSG) {
+                uint slot = (t < a.kv_cap) ? t : (t % a.kv_cap);
+                ulong vidx = kv_base_vec + ulong(slot);
+                float k_sc = float(k_scales[vidx]);
+                uchar kp = k_data[vidx * 32ul + lane];
+                float4 kv = float4(LM2_LUT[kp & 3u], LM2_LUT[(kp >> 2u) & 3u], LM2_LUT[(kp >> 4u) & 3u], LM2_LUT[(kp >> 6u) & 3u]);
+                float score = simd_sum(dot(qv, kv)) * (k_sc * a.scale) + mu_shift;
+                if (a.softcap > 0.0f) score = a.softcap * tanh(score / a.softcap);
+                float m_new = max(m_sg, score);
+                float alpha = exp(m_sg - m_new);
+                float p     = exp(score - m_new);
+                l_sg = l_sg * alpha + p;
+                m_sg = m_new;
+                float pv = p * float(v_scales[vidx]);
+                uchar vp = v_data[vidx * 32ul + lane];
+                float4 vv = float4(LM2_LUT[vp & 3u], LM2_LUT[(vp >> 2u) & 3u], LM2_LUT[(vp >> 4u) & 3u], LM2_LUT[(vp >> 6u) & 3u]);
+                av = fma(av, alpha, pv * vv);
+            }
+        } else if (a.kv_mode == 2u) {
+            for (uint t = s_begin + sg_id; t < s_end; t += NSG) {
+                uint slot = (t < a.kv_cap) ? t : (t % a.kv_cap);
+                ulong vidx = kv_base_vec + ulong(slot);
+                float k_sc = float(k_scales[vidx]);
+                char4 kp = ((const device char4*)k_data)[vidx * 32ul + lane];
+                float score = simd_sum(dot(qv, float4(kp))) * (k_sc * a.scale);
+                if (a.softcap > 0.0f) score = a.softcap * tanh(score / a.softcap);
+                float m_new = max(m_sg, score);
+                float alpha = exp(m_sg - m_new);
+                float p     = exp(score - m_new);
+                l_sg = l_sg * alpha + p;
+                m_sg = m_new;
+                float pv = p * float(v_scales[vidx]);
+                char4 vp = ((const device char4*)v_data)[vidx * 32ul + lane];
+                av = fma(av, alpha, pv * float4(vp));
+            }
+        } else {
+            for (uint t = s_begin + sg_id; t < s_end; t += NSG) {
+                uint slot = (t < a.kv_cap) ? t : (t % a.kv_cap);
+                ulong vidx = kv_base_vec + ulong(slot);
+                half4 kp = ((const device half4*)k_data)[vidx * 32ul + lane];
+                float score = simd_sum(dot(qv, float4(kp))) * a.scale;
+                if (a.softcap > 0.0f) score = a.softcap * tanh(score / a.softcap);
+                float m_new = max(m_sg, score);
+                float alpha = exp(m_sg - m_new);
+                float p     = exp(score - m_new);
+                l_sg = l_sg * alpha + p;
+                m_sg = m_new;
+                half4 vp = ((const device half4*)v_data)[vidx * 32ul + lane];
+                av = fma(av, alpha, p * float4(vp));
+            }
+        }
+        if (lane == 0u) { sh_m[sg_id] = m_sg; sh_l[sg_id] = l_sg; }
+        sh_acc[sg_id * 256u + d0 + 0u] = av.x;
+        sh_acc[sg_id * 256u + d0 + 1u] = av.y;
+        sh_acc[sg_id * 256u + d0 + 2u] = av.z;
+        sh_acc[sg_id * 256u + d0 + 3u] = av.w;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if (hd == 256u) {
+        uint d0 = lane << 3;
+        float4 qv0 = float4(sh_q[d0], sh_q[d0 + 1u], sh_q[d0 + 2u], sh_q[d0 + 3u]);
+        float4 qv1 = float4(sh_q[d0 + 4u], sh_q[d0 + 5u], sh_q[d0 + 6u], sh_q[d0 + 7u]);
+        float4 av0 = float4(0.0f);
+        float4 av1 = float4(0.0f);
+        if (a.kv_mode == 3u) {
+            for (uint t = s_begin + sg_id; t < s_end; t += NSG) {
+                uint slot = (t < a.kv_cap) ? t : (t % a.kv_cap);
+                ulong vidx = kv_base_vec + ulong(slot);
+                float k_sc = float(k_scales[vidx]);
+                uint kp = ((const device uint*)k_data)[vidx * 32ul + lane];
+                float4 kv0 = float4(LM4_LUT[kp & 0xFu], LM4_LUT[(kp >> 4u) & 0xFu], LM4_LUT[(kp >> 8u) & 0xFu], LM4_LUT[(kp >> 12u) & 0xFu]);
+                float4 kv1 = float4(LM4_LUT[(kp >> 16u) & 0xFu], LM4_LUT[(kp >> 20u) & 0xFu], LM4_LUT[(kp >> 24u) & 0xFu], LM4_LUT[(kp >> 28u) & 0xFu]);
+                float score = simd_sum(dot(qv0, kv0) + dot(qv1, kv1)) * (k_sc * a.scale) + mu_shift;
+                if (a.softcap > 0.0f) score = a.softcap * tanh(score / a.softcap);
+                float m_new = max(m_sg, score);
+                float alpha = exp(m_sg - m_new);
+                float p     = exp(score - m_new);
+                l_sg = l_sg * alpha + p;
+                m_sg = m_new;
+                float pv = p * float(v_scales[vidx]);
+                uint vp = ((const device uint*)v_data)[vidx * 32ul + lane];
+                float4 vv0 = float4(LM4_LUT[vp & 0xFu], LM4_LUT[(vp >> 4u) & 0xFu], LM4_LUT[(vp >> 8u) & 0xFu], LM4_LUT[(vp >> 12u) & 0xFu]);
+                float4 vv1 = float4(LM4_LUT[(vp >> 16u) & 0xFu], LM4_LUT[(vp >> 20u) & 0xFu], LM4_LUT[(vp >> 24u) & 0xFu], LM4_LUT[(vp >> 28u) & 0xFu]);
+                av0 = fma(av0, alpha, pv * vv0);
+                av1 = fma(av1, alpha, pv * vv1);
+            }
+        } else if (a.kv_mode == 4u) {
+            for (uint t = s_begin + sg_id; t < s_end; t += NSG) {
+                uint slot = (t < a.kv_cap) ? t : (t % a.kv_cap);
+                ulong vidx = kv_base_vec + ulong(slot);
+                float k_sc = float(k_scales[vidx]);
+                ushort kp = ((const device ushort*)k_data)[vidx * 32ul + lane];
+                float4 kv0 = float4(LM2_LUT[kp & 3u], LM2_LUT[(kp >> 2u) & 3u], LM2_LUT[(kp >> 4u) & 3u], LM2_LUT[(kp >> 6u) & 3u]);
+                float4 kv1 = float4(LM2_LUT[(kp >> 8u) & 3u], LM2_LUT[(kp >> 10u) & 3u], LM2_LUT[(kp >> 12u) & 3u], LM2_LUT[(kp >> 14u) & 3u]);
+                float score = simd_sum(dot(qv0, kv0) + dot(qv1, kv1)) * (k_sc * a.scale) + mu_shift;
+                if (a.softcap > 0.0f) score = a.softcap * tanh(score / a.softcap);
+                float m_new = max(m_sg, score);
+                float alpha = exp(m_sg - m_new);
+                float p     = exp(score - m_new);
+                l_sg = l_sg * alpha + p;
+                m_sg = m_new;
+                float pv = p * float(v_scales[vidx]);
+                ushort vp = ((const device ushort*)v_data)[vidx * 32ul + lane];
+                float4 vv0 = float4(LM2_LUT[vp & 3u], LM2_LUT[(vp >> 2u) & 3u], LM2_LUT[(vp >> 4u) & 3u], LM2_LUT[(vp >> 6u) & 3u]);
+                float4 vv1 = float4(LM2_LUT[(vp >> 8u) & 3u], LM2_LUT[(vp >> 10u) & 3u], LM2_LUT[(vp >> 12u) & 3u], LM2_LUT[(vp >> 14u) & 3u]);
+                av0 = fma(av0, alpha, pv * vv0);
+                av1 = fma(av1, alpha, pv * vv1);
+            }
+        } else if (a.kv_mode == 2u) {
+            for (uint t = s_begin + sg_id; t < s_end; t += NSG) {
+                uint slot = (t < a.kv_cap) ? t : (t % a.kv_cap);
+                ulong vidx = kv_base_vec + ulong(slot);
+                float k_sc = float(k_scales[vidx]);
+                const device char4* kp = ((const device char4*)k_data) + vidx * 64ul + (lane << 1);
+                float score = simd_sum(dot(qv0, float4(kp[0])) + dot(qv1, float4(kp[1]))) * (k_sc * a.scale);
+                if (a.softcap > 0.0f) score = a.softcap * tanh(score / a.softcap);
+                float m_new = max(m_sg, score);
+                float alpha = exp(m_sg - m_new);
+                float p     = exp(score - m_new);
+                l_sg = l_sg * alpha + p;
+                m_sg = m_new;
+                float pv = p * float(v_scales[vidx]);
+                const device char4* vp = ((const device char4*)v_data) + vidx * 64ul + (lane << 1);
+                av0 = fma(av0, alpha, pv * float4(vp[0]));
+                av1 = fma(av1, alpha, pv * float4(vp[1]));
+            }
+        } else {
+            for (uint t = s_begin + sg_id; t < s_end; t += NSG) {
+                uint slot = (t < a.kv_cap) ? t : (t % a.kv_cap);
+                ulong vidx = kv_base_vec + ulong(slot);
+                const device half4* kp = ((const device half4*)k_data) + vidx * 64ul + (lane << 1);
+                float score = simd_sum(dot(qv0, float4(kp[0])) + dot(qv1, float4(kp[1]))) * a.scale;
+                if (a.softcap > 0.0f) score = a.softcap * tanh(score / a.softcap);
+                float m_new = max(m_sg, score);
+                float alpha = exp(m_sg - m_new);
+                float p     = exp(score - m_new);
+                l_sg = l_sg * alpha + p;
+                m_sg = m_new;
+                const device half4* vp = ((const device half4*)v_data) + vidx * 64ul + (lane << 1);
+                av0 = fma(av0, alpha, p * float4(vp[0]));
+                av1 = fma(av1, alpha, p * float4(vp[1]));
+            }
+        }
+        if (lane == 0u) { sh_m[sg_id] = m_sg; sh_l[sg_id] = l_sg; }
+        sh_acc[sg_id * 256u + d0 + 0u] = av0.x;
+        sh_acc[sg_id * 256u + d0 + 1u] = av0.y;
+        sh_acc[sg_id * 256u + d0 + 2u] = av0.z;
+        sh_acc[sg_id * 256u + d0 + 3u] = av0.w;
+        sh_acc[sg_id * 256u + d0 + 4u] = av1.x;
+        sh_acc[sg_id * 256u + d0 + 5u] = av1.y;
+        sh_acc[sg_id * 256u + d0 + 6u] = av1.z;
+        sh_acc[sg_id * 256u + d0 + 7u] = av1.w;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        float q_reg[8];
+        float acc[8];
+        for (uint j = 0u; j < d_per_lane; ++j) {
+            uint d = lane + (j << 5);
+            q_reg[j] = (d < hd) ? sh_q[d] : 0.0f;
+            acc[j]   = 0.0f;
+        }
+        for (uint t = s_begin + sg_id; t < s_end; t += NSG) {
+            uint slot = (t < a.kv_cap) ? t : (t % a.kv_cap);
+            ulong vec_idx = kv_base_vec + ulong(slot);
+            float k_sc = (a.kv_mode >= 2u) ? float(k_scales[vec_idx]) : 1.0f;
+            float v_sc = (a.kv_mode >= 2u) ? float(v_scales[vec_idx]) : 1.0f;
+            float dot_part = 0.0f;
+            for (uint j = 0u; j < d_per_lane; ++j) {
+                uint d = lane + (j << 5);
+                if (d < hd) dot_part += q_reg[j] * decode_kv_elem(k_data, vec_idx, d, hd, a.kv_mode, k_sc);
+            }
+            float score = simd_sum(dot_part) * a.scale + mu_shift;
+            if (a.softcap > 0.0f) score = a.softcap * tanh(score / a.softcap);
+            float m_new = max(m_sg, score);
+            float alpha = exp(m_sg - m_new);
+            float p     = exp(score - m_new);
+            l_sg = l_sg * alpha + p;
+            m_sg = m_new;
+            for (uint j = 0u; j < d_per_lane; ++j) {
+                uint d = lane + (j << 5);
+                if (d < hd) acc[j] = fma(acc[j], alpha, p * decode_kv_elem(v_data, vec_idx, d, hd, a.kv_mode, v_sc));
+            }
+        }
+        if (lane == 0u) { sh_m[sg_id] = m_sg; sh_l[sg_id] = l_sg; }
+        for (uint j = 0u; j < d_per_lane; ++j) {
+            uint d = lane + (j << 5);
+            if (d < hd) sh_acc[sg_id * 256u + d] = acc[j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid < hd) {
+        float m_sp = -1e30f;
+        for (uint s = 0u; s < NSG; ++s) {
+            if (sh_l[s] > 0.0f) m_sp = max(m_sp, sh_m[s]);
+        }
+        float l_sp = 0.0f;
+        float val  = 0.0f;
+        for (uint s = 0u; s < NSG; ++s) {
+            if (sh_l[s] > 0.0f) {
+                float w = exp(sh_m[s] - m_sp);
+                l_sp += sh_l[s] * w;
+                val  += sh_acc[s * 256u + tid] * w;
+            }
+        }
+        part_out[ulong(slot_idx) * ulong(hd) + tid] = (l_sp > 0.0f) ? (val / l_sp) : 0.0f;
+        if (tid == 0u) {
+            part_m[slot_idx] = m_sp;
+            part_l[slot_idx] = l_sp;
+        }
+    }
+}
+
+// Exact Log-Sum-Exp reduction across `split_k` partial outputs + single inverse RHT!
+// Grid: (n_heads, 1, 1), TG: (256, 1, 1)
+kernel void gqa_attn_splitk_reduce(
+    const device float* part_out [[buffer(0)]], // [n_heads, split_k, head_dim]
+    const device float* part_m   [[buffer(1)]], // [n_heads, split_k]
+    const device float* part_l   [[buffer(2)]], // [n_heads, split_k]
+    device float*       out      [[buffer(3)]], // [n_heads, head_dim]
+    constant AttnCompressedArgs& a [[buffer(4)]], // a._p0 = split_k
+    uint tg_pos                  [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_position_in_threadgroup]]
+) {
+    uint h = tg_pos;
+    if (h >= a.n_heads) return;
+    uint split_k = a._p0;
+    uint hd = a.head_dim;
+
+    threadgroup float sh_out[256];
+    if (tid < hd) {
+        float m_glob = -1e30f;
+        for (uint s = 0u; s < split_k; ++s) {
+            uint idx = h * split_k + s;
+            if (part_l[idx] > 0.0f) m_glob = max(m_glob, part_m[idx]);
+        }
+        float l_glob = 0.0f;
+        float acc    = 0.0f;
+        for (uint s = 0u; s < split_k; ++s) {
+            uint idx = h * split_k + s;
+            float ls = part_l[idx];
+            if (ls > 0.0f) {
+                float w = ls * exp(part_m[idx] - m_glob);
+                l_glob += w;
+                acc    += part_out[ulong(idx) * ulong(hd) + tid] * w;
+            }
+        }
+        sh_out[tid] = (l_glob > 0.0f) ? (acc / l_glob) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (a.kv_mode >= 3u) {
+        rht_inverse_tg(sh_out, tid, hd);
+    }
+    if (tid < hd) {
+        out[ulong(h) * ulong(hd) + tid] = sh_out[tid];
+    }
+}
+
+// Fast float buffer copy (for <0.5 ms GPU-to-GPU recurrent state snapshot/rollback in speculative verify)
+// Grid: (ceil(n / 1024), 1, 1), TG: (256, 1, 1) where each thread copies float4 when 4-aligned
+kernel void copy_f32_vec4(
+    const device float* src [[buffer(0)]],
+    device float*       dst [[buffer(1)]],
+    constant ElemArgs&  a   [[buffer(2)]],
+    uint gid                [[thread_position_in_grid]]
+) {
+    uint i4 = gid << 2;
+    if (i4 + 3u < a.n) {
+        *(device float4*)(dst + i4) = *(const device float4*)(src + i4);
+    } else {
+        for (uint j = i4; j < a.n; ++j) dst[j] = src[j];
+    }
+}
+
+// Hardware-Accelerated Small-Batch Q4 g=64 GEMM (`1 <= batch <= 8`) via Apple M4 `simdgroup_half8x8`!
+// Tile: BM=8, BN=32, BK=32 (ONLY 3.9 KB threadgroup SRAM -> max occupancy!).
+// Dequantizes every Q4 weight ONCE into `sh_W[32, 36]`, loads `sh_X[8, 36]` in 1 coalesced pass,
+// and executes ONLY 4 hardware `simdgroup_half8x8` MMAs per BK=32 (4x less MMA & 2.3x higher occupancy
+// than `qmm_simd_q4`, and ~10x less ALU than unpacking nibbles per batch element!).
+// Grid: (ceil(out_dim / 32), 1, 1), TG: (128, 1, 1) -> 4 SIMD groups, each owns one 8x8 output tile
+kernel void qmm_simd_q4_bm8(
+    const device uint*   w      [[buffer(0)]],
+    const device ushort* scales [[buffer(1)]],
+    const device ushort* biases [[buffer(2)]],
+    const device float*  x      [[buffer(3)]], // [batch, in_dim]
+    const device ushort* bias   [[buffer(4)]],
+    device float*        out    [[buffer(5)]], // [batch, out_dim]
+    constant QmmSimdArgs& a     [[buffer(6)]],
+    uint tg_pos                 [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_position_in_threadgroup]]
+) {
+    constexpr uint STRIDE = 36u;
+    threadgroup half  sh_X[8u * STRIDE];
+    threadgroup half  sh_W[32u * STRIDE];
+    threadgroup float sh_C[8u * 32u];
+
+    uint sg_id = tid >> 5;
+    uint sg_n  = sg_id * 8u;
+    uint n_base = tg_pos * 32u;
+
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint n_words  = a.in_dim >> 3;
+    uint n_groups = n_words >> 3;
+
+    uint loc_r  = tid >> 2;   // 0..31
+    uint loc_w  = tid & 3u;   // 0..3 (each thread covers 8 K elements)
+    uint loc_k0 = loc_w << 3; // 0, 8, 16, 24
+
+    uint w_row   = n_base + loc_r;
+    bool valid_w = (w_row < a.out_dim);
+    bool valid_x = (loc_r < a.batch);
+
+    ulong r_w_off = valid_w ? (ulong(w_row) * ulong(n_words)) : 0ul;
+    ulong r_s_off = valid_w ? (ulong(w_row) * ulong(n_groups)) : 0ul;
+
+    for (uint k_base = 0u; k_base < a.in_dim; k_base += 32u) {
+        // 1. Load X tile [8, 32] -> half (first 32 threads = 1 SIMD group, 8 floats/thread)
+        if (loc_r < 8u) {
+            uint x_dst = loc_r * STRIDE + loc_k0;
+            if (valid_x && (k_base + loc_k0 + 7u < a.in_dim)) {
+                const device float* xp = x + ulong(loc_r) * ulong(a.in_dim) + k_base + loc_k0;
+                float4 v0 = *(const device float4*)(xp);
+                float4 v1 = *(const device float4*)(xp + 4u);
+                sh_X[x_dst + 0u] = half(v0.x); sh_X[x_dst + 1u] = half(v0.y);
+                sh_X[x_dst + 2u] = half(v0.z); sh_X[x_dst + 3u] = half(v0.w);
+                sh_X[x_dst + 4u] = half(v1.x); sh_X[x_dst + 5u] = half(v1.y);
+                sh_X[x_dst + 6u] = half(v1.z); sh_X[x_dst + 7u] = half(v1.w);
+            } else {
+                for (uint j = 0u; j < 8u; ++j) {
+                    uint kg = k_base + loc_k0 + j;
+                    sh_X[x_dst + j] = (valid_x && kg < a.in_dim)
+                        ? half(x[ulong(loc_r) * ulong(a.in_dim) + kg]) : half(0.0h);
+                }
+            }
+        }
+
+        // 2. Cooperative dequantize W_q4 tile [32, 32] -> half ONCE (all 128 threads active!)
+        uint w_dst = loc_r * STRIDE + loc_k0;
+        if (valid_w && (k_base + loc_k0 < a.in_dim)) {
+            uint wi = (k_base >> 3) + loc_w;
+            uint g  = wi >> 3;
+            uint q  = w[r_w_off + wi];
+            float s = load_sb(scales, r_s_off + g, a.is_bf16);
+            float b = load_sb(biases, r_s_off + g, a.is_bf16);
+            sh_W[w_dst + 0u] = half(fma(float((q >>  0u) & 0xFu), s, b));
+            sh_W[w_dst + 1u] = half(fma(float((q >>  4u) & 0xFu), s, b));
+            sh_W[w_dst + 2u] = half(fma(float((q >>  8u) & 0xFu), s, b));
+            sh_W[w_dst + 3u] = half(fma(float((q >> 12u) & 0xFu), s, b));
+            sh_W[w_dst + 4u] = half(fma(float((q >> 16u) & 0xFu), s, b));
+            sh_W[w_dst + 5u] = half(fma(float((q >> 20u) & 0xFu), s, b));
+            sh_W[w_dst + 6u] = half(fma(float((q >> 24u) & 0xFu), s, b));
+            sh_W[w_dst + 7u] = half(fma(float((q >> 28u) & 0xFu), s, b));
+        } else {
+            for (uint j = 0u; j < 8u; ++j) sh_W[w_dst + j] = half(0.0h);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Hardware Apple M4 simdgroup_half8x8 MMA: ONLY 4 instructions per BK=32!
+        #pragma unroll
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 A, B;
+            simdgroup_load(A, &sh_X[kk], STRIDE);
+            simdgroup_load(B, &sh_W[sg_n * STRIDE + kk], STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc, A, B, acc);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 4. Epilogue: store 4x [8, 8] tiles into sh_C [8, 32] and write out [batch, out_dim]
+    simdgroup_store(acc, &sh_C[sg_n], 32u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (loc_r < a.batch) {
+        ulong out_row_base = ulong(loc_r) * ulong(a.out_dim);
+        for (uint j = 0u; j < 8u; ++j) {
+            uint row = n_base + loc_k0 + j;
+            if (row < a.out_dim) {
+                float v = sh_C[loc_r * 32u + loc_k0 + j];
+                if ((a.flags & 1u) != 0u) v += load_sb(bias, row, a.is_bf16);
+                if ((a.flags & 2u) != 0u) out[out_row_base + row] += v;
+                else out[out_row_base + row] = v;
+            }
+        }
+    }
+}
