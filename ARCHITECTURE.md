@@ -65,11 +65,11 @@ Instead of per-model code paths, `ModelSpec::detect()` (for Safetensors) and `Gg
 
 ## 2. Beyond-RAM Execution Engine (`compiler.rs`, `nvme_arena.rs`, `crates/semvm-core/src/slab.rs`)
 
-### Hardware-Relative Planner (`plan_slab_profile`)
-Automatically queries macOS RAM and Metal `recommendedMaxWorkingSetSize` (`17.76 GB` on 24 GB M4, scaling identically to 64 GB / 128 GB / 512 GB Macs) and selects:
-- **`fast` (`RHT-Q2` Resident):** Fits `32.18 GB` `Qwen4-35B-A3B-4bit` into **`10.96 GB` Metal** (`28.00 t/s`).
-- **`quality` (`RHT-Q3` Resident):** Fits `32.18 GB` `Qwen4-35B-A3B-4bit` into **`14.71 GB` Metal** (`22.45–25.79 t/s`, `PPL 1.2905`).
-- **`exact` / `--ram-budget` (`HyperSlab Q4` Zero-Copy NVMe Streaming):** Runs exact Q4 experts in **`5.54 GB` Metal** (`60/256` slots per layer, `7.83 t/s`, `87.8%` hit rate, `PPL 1.2800`).
+### Zero-Disk Hardware-Relative Planner (`plan_direct_moe_profile`)
+Automatically queries macOS RAM and Metal `recommendedMaxWorkingSetSize` (`17.76 GB` on 24 GB M4, scaling identically to 64 GB / 128 GB / 512 GB Macs) and runs **directly from the original `.safetensors` with `0 bytes` duplicated on disk** (no `.semvm_cache/` required):
+- **`fast` (`RHT-Q2` Zero-Disk GPU):** Streams 1 layer at a time from `.safetensors` through the zero-barrier SIMD-warp Metal kernel `repack_expert_to_rht_affine` straight into **`10.96 GB` Metal** (`2.18 GB` RSS, `27.49 t/s`).
+- **`quality` (`RHT-Q3` Zero-Disk GPU):** Same on-the-fly GPU repack into **`14.71 GB` Metal** (`2.18 GB` RSS, `25.32 t/s`, `PPL 1.2833`).
+- **`exact` / `--ram-budget` (Direct Safetensors Q4 NVMe Streaming):** Streams exact Q4 expert slices straight from original `.safetensors` shards into **`5.54 GB` Metal** (`60/256` slots per layer, `1.26 s` cold load, `5.59 t/s`, `87.8%` hit rate, `PPL 1.2734`). Pre-packed `.slab` files remain supported via explicit `--slab-manifest`.
 
 ### Single-Command-Buffer `MTLSharedEvent` Direct NVMe Arena
 1. Each MoE layer owns one fixed `StorageModeShared` `MTLBuffer` slot arena (`[capacity, record_stride]`).

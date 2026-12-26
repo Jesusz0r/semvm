@@ -12,14 +12,14 @@
 //!   - **Layer 1 `SpectralLMHead`** + **Layer 3 SemVM Constrained Decoding** (`SqlVM`, `TypedPipeVM`, `ToolCallVM`)
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use crate::compiler::{f16_to_f32, f32_to_f16};
 use crate::gguf::{ggml_to_kernel_code, GgufFile};
 use crate::json::Json;
 use crate::metal::{MetalBuf, MetalCmd, MetalCtx, MetalEvent, MetalPipeline};
-use crate::nvme_arena::{plan_slab_profile, ArenaStats, MetalSlabArena};
+use crate::nvme_arena::{plan_direct_moe_profile, plan_slab_profile, ArenaStats, DirectMoePlan, MetalSlabArena};
 use crate::safetensors::{DType, SafetensorsFile, SafetensorsStore};
 use crate::sampler::Sampler;
 use semvm_core::search::{SearchConfig, SearchController, StepDecision};
@@ -1671,7 +1671,7 @@ pub struct UniversalEngine {
     final_norm: Option<(MetalBuf, bool)>,
     final_hc_mixer: Option<HyperConnection>,
     layers: Vec<UniversalLayer>,
-    ple_store: Option<SafetensorsStore>,
+    ple_store: Option<Arc<SafetensorsStore>>,
     arena: Option<MetalSlabArena>,
     spectral: Option<SpectralHeadBufs>,
 
@@ -1985,7 +1985,7 @@ impl UniversalEngine {
         let spec = ModelSpec::detect(model_dir)?;
         spec.validate(opts.max_seq)?;
         let ctx = MetalCtx::new()?;
-        let store = SafetensorsStore::open_dir(model_dir)?;
+        let store = Arc::new(SafetensorsStore::open_dir(model_dir)?);
         let pipes = Self::build_pipes();
 
         let embed = UniversalLinear::load_auto(&store, &ctx, "model.embed_tokens", spec.hidden_size)?;
@@ -2296,19 +2296,8 @@ impl UniversalEngine {
                     } else {
                         let d = UniversalLinear::load_auto(&store, &ctx, &format!("{}.mlp.down_proj", p), gate.out_dim)?;
                         if d.bits == 4 && d.group_size == 64 && d.out_dim % 64 == 0 {
+                            // Zero-disk-duplication: transpose in RAM/GPU (~150 ms) without duplicating weights on disk!
                             let dt = compile_down_t_q4(&ctx, &d)?;
-                            let _ = std::fs::create_dir_all(model_dir.join(".semvm_cache"));
-                            let tmp_path = cache_path.with_extension("safetensors.tmp");
-                            if crate::safetensors::write_safetensors(
-                                &tmp_path,
-                                &[
-                                    ("w", DType::U32, &[d.in_dim, d.out_dim / 8], dt.w_t.as_slice::<u8>(dt.w_t.len())),
-                                    ("s", DType::F16, &[d.in_dim, d.out_dim / 64], dt.s_t.as_slice::<u8>(dt.s_t.len())),
-                                    ("b", DType::F16, &[d.in_dim, d.out_dim / 64], dt.b_t.as_slice::<u8>(dt.b_t.len())),
-                                ],
-                            ).is_ok() {
-                                let _ = std::fs::rename(&tmp_path, &cache_path);
-                            }
                             (None, Some(dt))
                         } else {
                             (Some(d), None)
@@ -2331,8 +2320,6 @@ impl UniversalEngine {
                 ffn,
             });
         }
-        let ple_store = if has_ple { Some(store) } else { drop(store); None };
-
         let (arena, active_profile) = if let Some(ref mp) = opts.slab_manifest {
             let m = crate::nvme_arena::SlabManifest::load(mp)?;
             let ar = MetalSlabArena::open(&ctx, mp, m.num_experts, opts.io_threads)?;
@@ -2340,13 +2327,54 @@ impl UniversalEngine {
             (Some(ar), label)
         } else if has_moe_layers {
             let ws = ctx.info().working_set_bytes;
-            let (mpath, cap_slots, label) =
-                plan_slab_profile(model_dir, ws, &opts.profile, opts.ram_budget_gb)?;
-            let ar = MetalSlabArena::open(&ctx, &mpath, cap_slots, opts.io_threads)?;
-            (Some(ar), label)
+            if opts.profile == "stream_q2" {
+                let (mpath, cap_slots, label) =
+                    plan_slab_profile(model_dir, ws, &opts.profile, opts.ram_budget_gb)?;
+                let ar = MetalSlabArena::open(&ctx, &mpath, cap_slots, opts.io_threads)?;
+                (Some(ar), label)
+            } else {
+                // Zero-disk-duplication MoE execution directly from original `.safetensors`!
+                match plan_direct_moe_profile(
+                    spec.num_hidden_layers,
+                    spec.num_experts,
+                    spec.hidden_size,
+                    spec.moe_intermediate_size,
+                    ws,
+                    &opts.profile,
+                    opts.ram_budget_gb,
+                ) {
+                    DirectMoePlan::ResidentGpu { mode, label } => {
+                        let ar = MetalSlabArena::open_direct_resident_gpu(
+                            &ctx,
+                            &store,
+                            spec.num_hidden_layers,
+                            spec.num_experts,
+                            spec.hidden_size,
+                            spec.moe_intermediate_size,
+                            &mode,
+                            opts.io_threads,
+                        )?;
+                        (Some(ar), label)
+                    }
+                    DirectMoePlan::DirectStreamQ4 { cap_slots, label } => {
+                        let ar = MetalSlabArena::open_direct_streaming(
+                            &ctx,
+                            Arc::clone(&store),
+                            spec.num_hidden_layers,
+                            spec.num_experts,
+                            spec.hidden_size,
+                            spec.moe_intermediate_size,
+                            cap_slots,
+                            opts.io_threads,
+                        )?;
+                        (Some(ar), label)
+                    }
+                }
+            }
         } else {
             (None, "dense-resident".into())
         };
+        let ple_store = if has_ple { Some(store) } else { None };
 
         let spectral = if opts.use_spectral_head {
             let sp_path = model_dir.join(".semvm_cache/spectral_lm_head.safetensors");

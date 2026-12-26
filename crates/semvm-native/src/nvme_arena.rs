@@ -18,8 +18,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
+use crate::compiler::{dequant_expert_matrix, quantize_matrix_affine};
 use crate::json::Json;
 use crate::metal::{MetalBuf, MetalCtx};
+use crate::safetensors::{DType, SafetensorsStore};
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -126,6 +128,354 @@ impl SlabManifest {
             down_b_off,
         })
     }
+
+    /// Build an in-memory manifest with exact 9-slice offsets for zero-disk-duplication execution!
+    pub fn synthetic(
+        mode: &str,
+        num_layers: usize,
+        num_experts: usize,
+        hidden_size: usize,
+        moe_intermediate_size: usize,
+        bits: u32,
+        rht_block_size: usize,
+        is_bf16: bool,
+    ) -> Self {
+        let gw_len = moe_intermediate_size * (hidden_size / 64) * (bits as usize * 8);
+        let gs_len = moe_intermediate_size * (hidden_size / 64) * 2;
+        let dw_len = hidden_size * (moe_intermediate_size / 64) * (bits as usize * 8);
+        let ds_len = hidden_size * (moe_intermediate_size / 64) * 2;
+        let gate_w_off = 0u32;
+        let gate_s_off = gw_len as u32;
+        let gate_b_off = (gw_len + gs_len) as u32;
+        let up_w_off = (gw_len + 2 * gs_len) as u32;
+        let up_s_off = (2 * gw_len + 2 * gs_len) as u32;
+        let up_b_off = (2 * gw_len + 3 * gs_len) as u32;
+        let down_w_off = (2 * gw_len + 4 * gs_len) as u32;
+        let down_s_off = (2 * gw_len + 4 * gs_len + dw_len) as u32;
+        let down_b_off = (2 * gw_len + 4 * gs_len + dw_len + ds_len) as u32;
+        let record_bytes = 2 * gw_len + 4 * gs_len + dw_len + 2 * ds_len;
+        Self {
+            mode: mode.to_string(),
+            num_layers,
+            num_experts,
+            hidden_size,
+            moe_intermediate_size,
+            bits,
+            rht_block_size,
+            record_bytes,
+            record_stride: record_bytes,
+            is_bf16,
+            slab_filename: String::new(),
+            gate_w_off,
+            gate_s_off,
+            gate_b_off,
+            up_w_off,
+            up_s_off,
+            up_b_off,
+            down_w_off,
+            down_s_off,
+            down_b_off,
+        }
+    }
+
+    pub fn dst_offs(&self) -> [u32; 9] {
+        [
+            self.gate_w_off,
+            self.gate_s_off,
+            self.gate_b_off,
+            self.up_w_off,
+            self.up_s_off,
+            self.up_b_off,
+            self.down_w_off,
+            self.down_s_off,
+            self.down_b_off,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DirectSliceLoc {
+    fd: i32,
+    file_off: usize,
+    nbytes: usize,
+}
+
+#[derive(Debug, Clone)]
+enum DirectProjSource {
+    Stacked {
+        w: DirectSliceLoc,
+        s: Option<DirectSliceLoc>,
+        b: Option<DirectSliceLoc>,
+        per_e_w: usize,
+        per_e_s: usize,
+        per_e_b: usize,
+        w_dtype: DType,
+        sb_dtype: DType,
+        in_bits: u32,
+        group_size: usize,
+        rows: usize,
+        cols: usize,
+    },
+    PerExpert {
+        experts: Vec<(DirectSliceLoc, Option<DirectSliceLoc>, Option<DirectSliceLoc>)>,
+        w_dtype: DType,
+        sb_dtype: DType,
+        in_bits: u32,
+        group_size: usize,
+        rows: usize,
+        cols: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct DirectExpertMap {
+    /// `layers[l]` = `[gate_proj, up_proj, down_proj]`
+    layers: Vec<[DirectProjSource; 3]>,
+    pub source_is_bf16: bool,
+    pub all_q4_g64: bool,
+}
+
+impl DirectExpertMap {
+    fn detect(
+        store: &SafetensorsStore,
+        num_layers: usize,
+        num_experts: usize,
+        hidden_size: usize,
+        moe_inter: usize,
+    ) -> Result<Self, String> {
+        let mut layers = Vec::with_capacity(num_layers);
+        let mut source_is_bf16 = false;
+        let mut all_q4_g64 = true;
+
+        for l in 0..num_layers {
+            let switch_prefix = format!("model.layers.{}.mlp.switch_mlp", l);
+            let has_switch = store
+                .resolve_name(&format!("{}.gate_proj.weight", switch_prefix))
+                .is_some();
+
+            let mut projs: Vec<DirectProjSource> = Vec::with_capacity(3);
+            for (proj, rows, cols, alt) in [
+                ("gate_proj", moe_inter, hidden_size, "w1"),
+                ("up_proj", moe_inter, hidden_size, "w3"),
+                ("down_proj", hidden_size, moe_inter, "w2"),
+            ] {
+                if has_switch {
+                    let wk = store
+                        .resolve_name(&format!("{}.{}.weight", switch_prefix, proj))
+                        .ok_or_else(|| format!("missing switch_mlp {}.{}.weight", switch_prefix, proj))?;
+                    let (wfd, woff, wlen, wm) = store.tensor_location(&wk)?;
+                    let per_e_w = wlen / num_experts;
+                    if let (Some(sk), Some(bk)) = (
+                        store.resolve_name(&format!("{}.{}.scales", switch_prefix, proj)),
+                        store.resolve_name(&format!("{}.{}.biases", switch_prefix, proj)),
+                    ) {
+                        let (sfd, soff, slen, sm) = store.tensor_location(&sk)?;
+                        let (bfd, boff, blen, _bm) = store.tensor_location(&bk)?;
+                        let n_groups = *sm.shape.last().unwrap_or(&1);
+                        let gs = cols / n_groups.max(1);
+                        let in_bits = ((*wm.shape.last().unwrap_or(&0) * 32) / cols.max(1)) as u32;
+                        if sm.dtype == DType::BF16 {
+                            source_is_bf16 = true;
+                        }
+                        if in_bits != 4 || gs != 64 {
+                            all_q4_g64 = false;
+                        }
+                        projs.push(DirectProjSource::Stacked {
+                            w: DirectSliceLoc { fd: wfd, file_off: woff, nbytes: wlen },
+                            s: Some(DirectSliceLoc { fd: sfd, file_off: soff, nbytes: slen }),
+                            b: Some(DirectSliceLoc { fd: bfd, file_off: boff, nbytes: blen }),
+                            per_e_w,
+                            per_e_s: slen / num_experts,
+                            per_e_b: blen / num_experts,
+                            w_dtype: wm.dtype,
+                            sb_dtype: sm.dtype,
+                            in_bits,
+                            group_size: gs,
+                            rows,
+                            cols,
+                        });
+                    } else {
+                        all_q4_g64 = false;
+                        if wm.dtype == DType::BF16 {
+                            source_is_bf16 = true;
+                        }
+                        projs.push(DirectProjSource::Stacked {
+                            w: DirectSliceLoc { fd: wfd, file_off: woff, nbytes: wlen },
+                            s: None,
+                            b: None,
+                            per_e_w,
+                            per_e_s: 0,
+                            per_e_b: 0,
+                            w_dtype: wm.dtype,
+                            sb_dtype: wm.dtype,
+                            in_bits: if wm.dtype == DType::F32 { 32 } else { 16 },
+                            group_size: 64,
+                            rows,
+                            cols,
+                        });
+                    }
+                } else {
+                    let mut experts = Vec::with_capacity(num_experts);
+                    let mut w_dtype = DType::F16;
+                    let mut sb_dtype = DType::F16;
+                    let mut in_bits = 16u32;
+                    let mut group_size = 64usize;
+                    for e in 0..num_experts {
+                        let cand_prefixes = [
+                            format!("model.layers.{}.mlp.experts.{}.{}", l, e, proj),
+                            format!("model.layers.{}.mlp.experts.{}.{}", l, e, alt),
+                            format!("model.layers.{}.block_sparse_moe.experts.{}.{}", l, e, proj),
+                            format!("model.layers.{}.block_sparse_moe.experts.{}.{}", l, e, alt),
+                        ];
+                        let base = cand_prefixes
+                            .iter()
+                            .find(|p| store.resolve_name(&format!("{}.weight", p)).is_some())
+                            .ok_or_else(|| {
+                                format!("Cannot locate expert weights for layer {} expert {} ({})", l, e, proj)
+                            })?;
+                        let wk = store.resolve_name(&format!("{}.weight", base)).unwrap();
+                        let (wfd, woff, wlen, wm) = store.tensor_location(&wk)?;
+                        w_dtype = wm.dtype;
+                        if let (Some(sk), Some(bk)) = (
+                            store.resolve_name(&format!("{}.scales", base)),
+                            store.resolve_name(&format!("{}.biases", base)),
+                        ) {
+                            let (sfd, soff, slen, sm) = store.tensor_location(&sk)?;
+                            let (bfd, boff, blen, _bm) = store.tensor_location(&bk)?;
+                            sb_dtype = sm.dtype;
+                            let n_groups = *sm.shape.last().unwrap_or(&1);
+                            group_size = cols / n_groups.max(1);
+                            in_bits = ((*wm.shape.last().unwrap_or(&0) * 32) / cols.max(1)) as u32;
+                            if sm.dtype == DType::BF16 {
+                                source_is_bf16 = true;
+                            }
+                            if in_bits != 4 || group_size != 64 {
+                                all_q4_g64 = false;
+                            }
+                            experts.push((
+                                DirectSliceLoc { fd: wfd, file_off: woff, nbytes: wlen },
+                                Some(DirectSliceLoc { fd: sfd, file_off: soff, nbytes: slen }),
+                                Some(DirectSliceLoc { fd: bfd, file_off: boff, nbytes: blen }),
+                            ));
+                        } else {
+                            all_q4_g64 = false;
+                            sb_dtype = wm.dtype;
+                            in_bits = if wm.dtype == DType::F32 { 32 } else { 16 };
+                            if wm.dtype == DType::BF16 {
+                                source_is_bf16 = true;
+                            }
+                            experts.push((
+                                DirectSliceLoc { fd: wfd, file_off: woff, nbytes: wlen },
+                                None,
+                                None,
+                            ));
+                        }
+                    }
+                    projs.push(DirectProjSource::PerExpert {
+                        experts,
+                        w_dtype,
+                        sb_dtype,
+                        in_bits,
+                        group_size,
+                        rows,
+                        cols,
+                    });
+                }
+            }
+            let [p0, p1, p2]: [DirectProjSource; 3] = projs.try_into().unwrap();
+            layers.push([p0, p1, p2]);
+        }
+
+        Ok(Self {
+            layers,
+            source_is_bf16,
+            all_q4_g64,
+        })
+    }
+
+    /// Zero-copy `pread()` of 1 Q4 g=64 expert's 9 slices straight into an `MTLBuffer` slot!
+    fn read_q4_expert(&self, layer: usize, eid: u32, dst: *mut u8, dst_offs: &[u32; 9]) -> Result<(), String> {
+        let e = eid as usize;
+        for p in 0..3 {
+            let (w_loc, s_loc, b_loc) = match &self.layers[layer][p] {
+                DirectProjSource::Stacked { w, s, b, per_e_w, per_e_s, per_e_b, .. } => {
+                    let s = s.ok_or("direct Q4 streaming requires quantized scales")?;
+                    let b = b.ok_or("direct Q4 streaming requires quantized biases")?;
+                    (
+                        DirectSliceLoc { fd: w.fd, file_off: w.file_off + e * per_e_w, nbytes: *per_e_w },
+                        DirectSliceLoc { fd: s.fd, file_off: s.file_off + e * per_e_s, nbytes: *per_e_s },
+                        DirectSliceLoc { fd: b.fd, file_off: b.file_off + e * per_e_b, nbytes: *per_e_b },
+                    )
+                }
+                DirectProjSource::PerExpert { experts, .. } => {
+                    let (w, s, b) = experts[e];
+                    (
+                        w,
+                        s.ok_or("direct Q4 streaming requires quantized scales")?,
+                        b.ok_or("direct Q4 streaming requires quantized biases")?,
+                    )
+                }
+            };
+            let base_i = p * 3;
+            unsafe {
+                pread_exact_raw(w_loc.fd, dst.add(dst_offs[base_i] as usize), w_loc.nbytes, w_loc.file_off as i64)?;
+                pread_exact_raw(s_loc.fd, dst.add(dst_offs[base_i + 1] as usize), s_loc.nbytes, s_loc.file_off as i64)?;
+                pread_exact_raw(b_loc.fd, dst.add(dst_offs[base_i + 2] as usize), b_loc.nbytes, b_loc.file_off as i64)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+enum ReadSource {
+    SlabFile {
+        _file: File,
+        fd: i32,
+        rec_stride: usize,
+        n_experts: usize,
+        rec_bytes: usize,
+    },
+    DirectSafetensors {
+        _store: Arc<SafetensorsStore>,
+        map: DirectExpertMap,
+        dst_offs: [u32; 9],
+    },
+    ResidentOnly,
+}
+
+unsafe impl Send for ReadSource {}
+unsafe impl Sync for ReadSource {}
+
+impl ReadSource {
+    fn read_expert(&self, layer: usize, eid: u32, dst: *mut u8) -> Result<(), String> {
+        match self {
+            ReadSource::SlabFile { fd, rec_stride, n_experts, rec_bytes, .. } => {
+                let off = ((layer * n_experts + eid as usize) * rec_stride) as i64;
+                pread_exact_raw(*fd, dst, *rec_bytes, off)
+            }
+            ReadSource::DirectSafetensors { map, dst_offs, .. } => {
+                map.read_q4_expert(layer, eid, dst, dst_offs)
+            }
+            ReadSource::ResidentOnly => Err("read_expert called on ResidentOnly arena".into()),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct RepackRhtArgs {
+    num_experts: u32,
+    rows: u32,
+    cols: u32,
+    in_bits: u32,
+    in_is_bf16: u32,
+    out_bits: u32,
+    apply_rht: u32,
+    clip_sigma: f32,
+    record_bytes: u32,
+    dst_w_off: u32,
+    dst_s_off: u32,
+    dst_b_off: u32,
 }
 
 /// Exact `pread()` loop directly into a raw `MTLBuffer` destination pointer.
@@ -336,8 +686,7 @@ pub struct MetalSlabArena {
     pub cap_slots: usize,
     pub is_resident: bool,
     pub layer_bufs: Vec<MetalBuf>,
-    _file: File,
-    fd: i32,
+    source: Arc<ReadSource>,
     state: Arc<(Mutex<SharedState>, Condvar)>,
     workers: Vec<JoinHandle<()>>,
     hits: AtomicU64,
@@ -465,8 +814,7 @@ impl MetalSlabArena {
                 cap_slots: cap,
                 is_resident: true,
                 layer_bufs,
-                _file: file,
-                fd,
+                source: Arc::new(ReadSource::ResidentOnly),
                 state: Arc::new((
                     Mutex::new(SharedState {
                         layers: lrus,
@@ -487,7 +835,26 @@ impl MetalSlabArena {
             });
         }
 
-        // Streaming mode: spawn persistent async NVMe workers writing DIRECTLY into `MTLBuffer` slots!
+        let source = Arc::new(ReadSource::SlabFile {
+            _file: file,
+            fd,
+            rec_stride: manifest.record_stride,
+            n_experts: manifest.num_experts,
+            rec_bytes: manifest.record_bytes,
+        });
+        Self::finish_streaming_arena(manifest, cap, layer_bufs, lrus, source, num_io_threads)
+    }
+
+    fn finish_streaming_arena(
+        manifest: SlabManifest,
+        cap: usize,
+        layer_bufs: Vec<MetalBuf>,
+        lrus: Vec<LayerLru>,
+        source: Arc<ReadSource>,
+        num_io_threads: usize,
+    ) -> Result<Self, String> {
+        let demand_bytes = Arc::new(AtomicU64::new(0));
+        let prefetch_bytes = Arc::new(AtomicU64::new(0));
         let state = Arc::new((
             Mutex::new(SharedState {
                 layers: lrus,
@@ -499,11 +866,10 @@ impl MetalSlabArena {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mut workers = Vec::new();
         let rec_bytes = manifest.record_bytes;
-        let rec_stride = manifest.record_stride;
-        let n_experts = manifest.num_experts;
 
         for _ in 0..num_io_threads.clamp(2, 8) {
             let st = Arc::clone(&state);
+            let src = Arc::clone(&source);
             let db_ctr = Arc::clone(&demand_bytes);
             let pb_ctr = Arc::clone(&prefetch_bytes);
             let h = thread::spawn(move || {
@@ -525,9 +891,8 @@ impl MetalSlabArena {
                             let guard = lock.lock().unwrap();
                             guard.layers[j.layer].buf_ptr
                         };
-                        let off = ((j.layer * n_experts + j.expert_id as usize) * rec_stride) as i64;
                         let dst = unsafe { (buf_ptr as *mut u8).add(j.slot as usize * rec_bytes) };
-                        let read_res = pread_exact_raw(fd, dst, rec_bytes, off);
+                        let read_res = src.read_expert(j.layer, j.expert_id, dst);
 
                         let (lock, cvar) = &*st;
                         let mut guard = lock.lock().unwrap();
@@ -557,8 +922,7 @@ impl MetalSlabArena {
             cap_slots: cap,
             is_resident: false,
             layer_bufs,
-            _file: file,
-            fd,
+            source,
             state,
             workers,
             hits: AtomicU64::new(0),
@@ -569,6 +933,375 @@ impl MetalSlabArena {
             prefetch_bytes,
             nvme_ns: AtomicU64::new(0),
             stop_flag,
+        })
+    }
+
+    /// ZERO-DISK-DUPLICATION streaming directly from original `.safetensors` shards (Q4 g=64)!
+    /// Creates ZERO files on disk — streams expert slices straight from original shards into `MTLBuffer` LRU slots.
+    pub fn open_direct_streaming(
+        ctx: &MetalCtx,
+        store: Arc<SafetensorsStore>,
+        num_layers: usize,
+        num_experts: usize,
+        hidden_size: usize,
+        moe_inter: usize,
+        cap_slots: usize,
+        num_io_threads: usize,
+    ) -> Result<Self, String> {
+        let map = DirectExpertMap::detect(&store, num_layers, num_experts, hidden_size, moe_inter)?;
+        if !map.all_q4_g64 {
+            return Err("direct safetensors NVMe streaming requires Q4 g=64 source experts; use fast/quality on-the-fly GPU repack or compile a .slab".into());
+        }
+        let manifest = SlabManifest::synthetic(
+            "q4_direct",
+            num_layers,
+            num_experts,
+            hidden_size,
+            moe_inter,
+            4,
+            0,
+            map.source_is_bf16,
+        );
+        let cap = cap_slots.clamp(16.min(num_experts), num_experts);
+        let layer_bytes = cap
+            .checked_mul(manifest.record_bytes)
+            .ok_or("direct arena layer buffer overflow")?;
+        let mut layer_bufs = Vec::with_capacity(num_layers);
+        let mut lrus = Vec::with_capacity(num_layers);
+        for _ in 0..num_layers {
+            let buf = ctx.alloc_uninit(layer_bytes)?;
+            let ptr = buf.as_mut_ptr_shared() as usize;
+            lrus.push(LayerLru::new(num_experts, cap, ptr));
+            layer_bufs.push(buf);
+        }
+
+        if cap >= num_experts {
+            // Resident direct load from safetensors (zero disk duplication!)
+            let dst_offs = manifest.dst_offs();
+            let rec_bytes = manifest.record_bytes;
+            let ptrs: Vec<usize> = layer_bufs.iter().map(|b| b.as_mut_ptr_shared() as usize).collect();
+            let next_layer = AtomicU64::new(0);
+            let load_err: Mutex<Option<String>> = Mutex::new(None);
+            let n_threads = num_io_threads.clamp(1, 8);
+            thread::scope(|s| {
+                for _ in 0..n_threads {
+                    s.spawn(|| loop {
+                        if load_err.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let l = next_layer.fetch_add(1, Ordering::Relaxed) as usize;
+                        if l >= num_layers {
+                            break;
+                        }
+                        let base_ptr = ptrs[l] as *mut u8;
+                        for e in 0..num_experts {
+                            let dst = unsafe { base_ptr.add(e * rec_bytes) };
+                            if let Err(err) = map.read_q4_expert(l, e as u32, dst, &dst_offs) {
+                                let mut g = load_err.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(format!("direct Q4 resident load L{} E{}: {}", l, e, err));
+                                }
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(err) = load_err.into_inner().unwrap() {
+                return Err(err);
+            }
+            return Ok(Self {
+                manifest,
+                cap_slots: cap,
+                is_resident: true,
+                layer_bufs,
+                source: Arc::new(ReadSource::ResidentOnly),
+                state: Arc::new((
+                    Mutex::new(SharedState {
+                        layers: lrus,
+                        queue: VecDeque::new(),
+                        shutdown: false,
+                    }),
+                    Condvar::new(),
+                )),
+                workers: Vec::new(),
+                hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+                prefetch_ready_hits: AtomicU64::new(0),
+                prefetch_inflight_hits: AtomicU64::new(0),
+                demand_bytes: Arc::new(AtomicU64::new(0)),
+                prefetch_bytes: Arc::new(AtomicU64::new(0)),
+                nvme_ns: AtomicU64::new(0),
+                stop_flag: Arc::new(AtomicBool::new(false)),
+            });
+        }
+
+        let dst_offs = manifest.dst_offs();
+        let source = Arc::new(ReadSource::DirectSafetensors {
+            _store: store,
+            map,
+            dst_offs,
+        });
+        Self::finish_streaming_arena(manifest, cap, layer_bufs, lrus, source, num_io_threads)
+    }
+
+    /// ZERO-DISK-DUPLICATION on-the-fly Apple Metal GPU repacker:
+    /// Streams 1 layer at a time from original `.safetensors` (Q4/Q8/F16/BF16) into a small
+    /// reusable scratch buffer and runs `repack_expert_to_rht_affine` (zero-barrier SIMD warp)
+    /// directly into the final resident `RHT-Q2` / `RHT-Q3` / `Q4` `MTLBuffer`s (~0.2s GPU total,
+    /// 0 bytes written to disk!).
+    pub fn open_direct_resident_gpu(
+        ctx: &MetalCtx,
+        store: &SafetensorsStore,
+        num_layers: usize,
+        num_experts: usize,
+        hidden_size: usize,
+        moe_inter: usize,
+        mode: &str,
+        num_io_threads: usize,
+    ) -> Result<Self, String> {
+        let (bits, apply_rht, clip_sigma, rht_blk) = match mode {
+            "rht_q2" | "fast" => (2u32, true, 1.85f32, 64usize),
+            "rht_q3" | "quality" => (3u32, true, 0.0f32, 64usize),
+            "q4" | "exact" => (4u32, false, 0.0f32, 0usize),
+            other => return Err(format!("unsupported zero-disk resident mode '{}'", other)),
+        };
+
+        let map = DirectExpertMap::detect(store, num_layers, num_experts, hidden_size, moe_inter)?;
+        // GPU repack always outputs F16 scales/biases matching `switch_gate_up_silu_q2_f16` / `q3_f16` / `q4_f16`!
+        let manifest = SlabManifest::synthetic(
+            mode,
+            num_layers,
+            num_experts,
+            hidden_size,
+            moe_inter,
+            bits,
+            rht_blk,
+            false,
+        );
+        let dst_offs = manifest.dst_offs();
+
+        let layer_bytes = num_experts
+            .checked_mul(manifest.record_bytes)
+            .ok_or("resident arena layer buffer overflow")?;
+        let mut layer_bufs = Vec::with_capacity(num_layers);
+        let mut lrus = Vec::with_capacity(num_layers);
+        for _ in 0..num_layers {
+            let buf = ctx.alloc_uninit(layer_bytes)?;
+            let ptr = buf.as_mut_ptr_shared() as usize;
+            lrus.push(LayerLru::new(num_experts, num_experts, ptr));
+            layer_bufs.push(buf);
+        }
+
+        // Size one reusable scratch buffer triple for the largest projection of 1 layer
+        let mut max_w_bytes = 64usize;
+        let mut max_sb_bytes = 64usize;
+        for l in 0..num_layers {
+            for p in 0..3 {
+                match &map.layers[l][p] {
+                    DirectProjSource::Stacked { w, s, .. } => {
+                        max_w_bytes = max_w_bytes.max(w.nbytes);
+                        if let Some(sl) = s {
+                            max_sb_bytes = max_sb_bytes.max(sl.nbytes);
+                        }
+                    }
+                    DirectProjSource::PerExpert { experts, .. } => {
+                        let w_tot: usize = experts.iter().map(|x| x.0.nbytes).sum();
+                        let s_tot: usize = experts.iter().filter_map(|x| x.1.map(|l| l.nbytes)).sum();
+                        max_w_bytes = max_w_bytes.max(w_tot);
+                        max_sb_bytes = max_sb_bytes.max(s_tot);
+                    }
+                }
+            }
+        }
+        let mut scratch_w = ctx.alloc_uninit(max_w_bytes)?;
+        let mut scratch_s = ctx.alloc_uninit(max_sb_bytes)?;
+        let mut scratch_b = ctx.alloc_uninit(max_sb_bytes)?;
+        let repack_pipe = ctx.pipeline("repack_expert_to_rht_affine")?;
+
+        for l in 0..num_layers {
+            for p in 0..3 {
+                let proj = &map.layers[l][p];
+                let (in_bits, group_size, w_dtype, sb_dtype, rows, cols) = match proj {
+                    DirectProjSource::Stacked { in_bits, group_size, w_dtype, sb_dtype, rows, cols, .. } => {
+                        (*in_bits, *group_size, *w_dtype, *sb_dtype, *rows, *cols)
+                    }
+                    DirectProjSource::PerExpert { in_bits, group_size, w_dtype, sb_dtype, rows, cols, .. } => {
+                        (*in_bits, *group_size, *w_dtype, *sb_dtype, *rows, *cols)
+                    }
+                };
+                let gpu_supported =
+                    (cols % 64 == 0)
+                        && ((in_bits == 4 && group_size == 64)
+                            || (in_bits == 8 && group_size == 64)
+                            || (in_bits == 16 && (w_dtype == DType::F16 || w_dtype == DType::BF16)));
+
+                if gpu_supported {
+                    let sw_ptr = scratch_w.as_mut_ptr();
+                    let ss_ptr = scratch_s.as_mut_ptr();
+                    let sb_ptr = scratch_b.as_mut_ptr();
+                    match proj {
+                        DirectProjSource::Stacked { w, s, b, .. } => {
+                            // Single contiguous pread() for all experts of this projection!
+                            pread_exact_raw(w.fd, sw_ptr, w.nbytes, w.file_off as i64)?;
+                            if let (Some(sl), Some(bl)) = (s, b) {
+                                pread_exact_raw(sl.fd, ss_ptr, sl.nbytes, sl.file_off as i64)?;
+                                pread_exact_raw(bl.fd, sb_ptr, bl.nbytes, bl.file_off as i64)?;
+                            }
+                        }
+                        DirectProjSource::PerExpert { experts, .. } => {
+                            let mut w_off = 0usize;
+                            let mut s_off = 0usize;
+                            let mut b_off = 0usize;
+                            for &(wl, sl, bl) in experts {
+                                unsafe {
+                                    pread_exact_raw(wl.fd, sw_ptr.add(w_off), wl.nbytes, wl.file_off as i64)?;
+                                    w_off += wl.nbytes;
+                                    if let (Some(sloc), Some(bloc)) = (sl, bl) {
+                                        pread_exact_raw(sloc.fd, ss_ptr.add(s_off), sloc.nbytes, sloc.file_off as i64)?;
+                                        pread_exact_raw(bloc.fd, sb_ptr.add(b_off), bloc.nbytes, bloc.file_off as i64)?;
+                                        s_off += sloc.nbytes;
+                                        b_off += bloc.nbytes;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let in_is_bf16 = if in_bits == 16 {
+                        w_dtype == DType::BF16
+                    } else {
+                        sb_dtype == DType::BF16
+                    };
+                    let base_i = p * 3;
+                    let args = RepackRhtArgs {
+                        num_experts: num_experts as u32,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                        in_bits,
+                        in_is_bf16: if in_is_bf16 { 1 } else { 0 },
+                        out_bits: bits,
+                        apply_rht: if apply_rht { 1 } else { 0 },
+                        clip_sigma,
+                        record_bytes: manifest.record_bytes as u32,
+                        dst_w_off: dst_offs[base_i],
+                        dst_s_off: dst_offs[base_i + 1],
+                        dst_b_off: dst_offs[base_i + 2],
+                    };
+                    let mut cmd = ctx.begin_cmd()?;
+                    cmd.dispatch(
+                        &repack_pipe,
+                        ((cols / 64) as u32, rows as u32, num_experts as u32),
+                        (32, 1, 1),
+                        &[&scratch_w, &scratch_s, &scratch_b, &layer_bufs[l]],
+                        &args,
+                    );
+                    cmd.commit_and_wait()?;
+                } else {
+                    // Generic CPU fallback for exotic source quantizations (e.g. Q6 / g=32 / F32) — still 0 bytes on disk!
+                    let base_ptr = layer_bufs[l].as_mut_ptr_shared() as usize;
+                    let rec_bytes = manifest.record_bytes;
+                    let base_i = p * 3;
+                    let next_e = AtomicU64::new(0);
+                    let err_mu: Mutex<Option<String>> = Mutex::new(None);
+                    let nt = num_io_threads.clamp(1, 8);
+                    thread::scope(|sc| {
+                        for _ in 0..nt {
+                            sc.spawn(|| loop {
+                                if err_mu.lock().unwrap().is_some() {
+                                    break;
+                                }
+                                let e = next_e.fetch_add(1, Ordering::Relaxed) as usize;
+                                if e >= num_experts {
+                                    break;
+                                }
+                                let r: Result<(), String> = (|| {
+                                    let (w_loc, s_loc, b_loc) = match proj {
+                                        DirectProjSource::Stacked { w, s, b, per_e_w, per_e_s, per_e_b, .. } => (
+                                            DirectSliceLoc { fd: w.fd, file_off: w.file_off + e * per_e_w, nbytes: *per_e_w },
+                                            s.map(|sl| DirectSliceLoc { fd: sl.fd, file_off: sl.file_off + e * per_e_s, nbytes: *per_e_s }),
+                                            b.map(|bl| DirectSliceLoc { fd: bl.fd, file_off: bl.file_off + e * per_e_b, nbytes: *per_e_b }),
+                                        ),
+                                        DirectProjSource::PerExpert { experts, .. } => experts[e],
+                                    };
+                                    let mut wb = vec![0u8; w_loc.nbytes];
+                                    pread_exact_raw(w_loc.fd, wb.as_mut_ptr(), wb.len(), w_loc.file_off as i64)?;
+                                    let sb_vec = if let Some(sl) = s_loc {
+                                        let mut v = vec![0u8; sl.nbytes];
+                                        pread_exact_raw(sl.fd, v.as_mut_ptr(), v.len(), sl.file_off as i64)?;
+                                        Some(v)
+                                    } else {
+                                        None
+                                    };
+                                    let bb_vec = if let Some(bl) = b_loc {
+                                        let mut v = vec![0u8; bl.nbytes];
+                                        pread_exact_raw(bl.fd, v.as_mut_ptr(), v.len(), bl.file_off as i64)?;
+                                        Some(v)
+                                    } else {
+                                        None
+                                    };
+                                    let fp = dequant_expert_matrix(
+                                        &wb,
+                                        w_dtype,
+                                        sb_vec.as_deref(),
+                                        bb_vec.as_deref(),
+                                        sb_dtype,
+                                        rows,
+                                        cols,
+                                        if sb_vec.is_some() { in_bits } else { 0 },
+                                        group_size,
+                                    );
+                                    let cs = if clip_sigma > 0.0 { Some(clip_sigma) } else { None };
+                                    let (qw, qs, qb) = quantize_matrix_affine(&fp, rows, cols, bits, apply_rht, cs);
+                                    unsafe {
+                                        let dst_rec = (base_ptr as *mut u8).add(e * rec_bytes);
+                                        std::ptr::copy_nonoverlapping(qw.as_ptr(), dst_rec.add(dst_offs[base_i] as usize), qw.len());
+                                        std::ptr::copy_nonoverlapping(qs.as_ptr(), dst_rec.add(dst_offs[base_i + 1] as usize), qs.len());
+                                        std::ptr::copy_nonoverlapping(qb.as_ptr(), dst_rec.add(dst_offs[base_i + 2] as usize), qb.len());
+                                    }
+                                    Ok(())
+                                })();
+                                if let Err(msg) = r {
+                                    let mut g = err_mu.lock().unwrap();
+                                    if g.is_none() {
+                                        *g = Some(msg);
+                                    }
+                                    break;
+                                }
+                            });
+                        }
+                    });
+                    if let Some(err) = err_mu.into_inner().unwrap() {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        // Scratch buffers drop here automatically (~170 MB freed immediately!)
+        Ok(Self {
+            manifest,
+            cap_slots: num_experts,
+            is_resident: true,
+            layer_bufs,
+            source: Arc::new(ReadSource::ResidentOnly),
+            state: Arc::new((
+                Mutex::new(SharedState {
+                    layers: lrus,
+                    queue: VecDeque::new(),
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            workers: Vec::new(),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            prefetch_ready_hits: AtomicU64::new(0),
+            prefetch_inflight_hits: AtomicU64::new(0),
+            demand_bytes: Arc::new(AtomicU64::new(0)),
+            prefetch_bytes: Arc::new(AtomicU64::new(0)),
+            nvme_ns: AtomicU64::new(0),
+            stop_flag: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -736,10 +1469,7 @@ impl MetalSlabArena {
         let mut first_err: Option<String> = None;
 
         if !to_read.is_empty() {
-            let fd = self.fd;
             let rec_bytes = self.manifest.record_bytes;
-            let rec_stride = self.manifest.record_stride;
-            let n_experts = self.manifest.num_experts;
 
             // Push misses 1..N to the FRONT of the persistent worker queue
             if to_read.len() > 1 {
@@ -759,9 +1489,8 @@ impl MetalSlabArena {
 
             // Execute miss 0 directly on caller thread in parallel with workers!
             let (eid0, slot0, buf_ptr0) = to_read[0];
-            let off0 = ((layer * n_experts + eid0 as usize) * rec_stride) as i64;
             let dst0 = unsafe { (buf_ptr0 as *mut u8).add(slot0 as usize * rec_bytes) };
-            let read0 = pread_exact_raw(fd, dst0, rec_bytes, off0);
+            let read0 = self.source.read_expert(layer, eid0, dst0);
 
             let (lock, cvar) = &*self.state;
             let mut guard = lock.lock().unwrap();
@@ -959,4 +1688,94 @@ pub fn plan_slab_profile(
         cap_slots,
         format!("{} [{}/{} slots]", label, cap_slots, m.num_experts),
     ))
+}
+
+/// Zero-disk-duplication hardware-relative MoE execution plan:
+/// Chooses on-the-fly GPU RHT-Q2/RHT-Q3 resident repack OR direct-from-safetensors NVMe streaming
+/// based on host Metal working set & `--profile` / `--ram-budget`, requiring ZERO `.slab` files on disk!
+#[derive(Debug, Clone)]
+pub enum DirectMoePlan {
+    ResidentGpu { mode: String, label: String },
+    DirectStreamQ4 { cap_slots: usize, label: String },
+}
+
+pub fn plan_direct_moe_profile(
+    num_layers: usize,
+    num_experts: usize,
+    hidden_size: usize,
+    moe_inter: usize,
+    working_set_bytes: u64,
+    profile: &str,
+    ram_budget_gb: Option<f64>,
+) -> DirectMoePlan {
+    let ws_gb = working_set_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let budget_gb = ram_budget_gb.unwrap_or(ws_gb * 0.85);
+    let base_overhead_gb = 2.0;
+    let expert_budget_bytes =
+        ((budget_gb - base_overhead_gb).max(1.5) * 1024.0 * 1024.0 * 1024.0) as usize;
+
+    let total_bytes = |bits: u32| -> usize {
+        let m = SlabManifest::synthetic("m", num_layers, num_experts, hidden_size, moe_inter, bits, 0, false);
+        num_layers * num_experts * m.record_bytes
+    };
+    let rec_q4 = SlabManifest::synthetic("q4", num_layers, num_experts, hidden_size, moe_inter, 4, 0, false).record_bytes;
+
+    let stream_slots = |forced: Option<usize>| -> usize {
+        if let Some(f) = forced {
+            f.min(num_experts)
+        } else {
+            let per_layer = expert_budget_bytes / num_layers.max(1);
+            (per_layer / rec_q4.max(1)).clamp(16.min(num_experts), num_experts)
+        }
+    };
+
+    match profile {
+        "fast" | "rht_q2" => DirectMoePlan::ResidentGpu {
+            mode: "rht_q2".into(),
+            label: format!("fast (RHT-Q2 Zero-Disk GPU) [{}/{} slots]", num_experts, num_experts),
+        },
+        "quality" | "rht_q3" => DirectMoePlan::ResidentGpu {
+            mode: "rht_q3".into(),
+            label: format!("quality (RHT-Q3 Zero-Disk GPU) [{}/{} slots]", num_experts, num_experts),
+        },
+        "stream_q4" => {
+            let cap = stream_slots(Some(64));
+            DirectMoePlan::DirectStreamQ4 {
+                cap_slots: cap,
+                label: format!("stream_q4 (Direct Safetensors NVMe) [{}/{} slots]", cap, num_experts),
+            }
+        }
+        "exact" | "q4" => {
+            let cap = stream_slots(None);
+            DirectMoePlan::DirectStreamQ4 {
+                cap_slots: cap,
+                label: format!("exact (Direct Safetensors Q4) [{}/{} slots]", cap, num_experts),
+            }
+        }
+        _ => {
+            // Auto: pick highest-precision zero-disk resident mode fitting in Metal budget, else direct Q4 streaming!
+            if total_bytes(4) <= expert_budget_bytes {
+                DirectMoePlan::DirectStreamQ4 {
+                    cap_slots: num_experts,
+                    label: format!("auto -> Q4 Direct Resident [{}/{} slots]", num_experts, num_experts),
+                }
+            } else if total_bytes(3) <= expert_budget_bytes {
+                DirectMoePlan::ResidentGpu {
+                    mode: "rht_q3".into(),
+                    label: format!("auto -> RHT-Q3 Zero-Disk GPU [{}/{} slots]", num_experts, num_experts),
+                }
+            } else if total_bytes(2) <= expert_budget_bytes {
+                DirectMoePlan::ResidentGpu {
+                    mode: "rht_q2".into(),
+                    label: format!("auto -> RHT-Q2 Zero-Disk GPU [{}/{} slots]", num_experts, num_experts),
+                }
+            } else {
+                let cap = stream_slots(None);
+                DirectMoePlan::DirectStreamQ4 {
+                    cap_slots: cap,
+                    label: format!("auto -> Q4 Direct NVMe Streaming [{}/{} slots]", cap, num_experts),
+                }
+            }
+        }
+    }
 }

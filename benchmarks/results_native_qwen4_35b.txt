@@ -1,41 +1,41 @@
 === semvm-native Full Hardware Benchmark Suite ===
 Hardware: Apple M4, 24 GB Unified RAM, 17.76 GB Metal Recommended Working Set (~120 GB/s DRAM, ~3.5 GB/s NVMe)
 Runtime : 1.7 MB Pure Rust + Apple Metal Standalone Binary (Zero Python, Zero MLX, Zero External Crates)
-Tests   : cargo test --workspace --offline -> 35/35 PASS live on Apple M4 Metal GPU (0 warnings)
+Tests   : cargo test --workspace --offline -> 36/36 PASS live on Apple M4 Metal GPU (0 warnings)
 
 === 1. Beyond-RAM 35B MoE: Qwen4-35B-A3B-4bit (mlx-community/Qwen4-35B-A3B-4bit) ===
 Checkpoint: 32.18 GB on disk (56.8B total params: ~35B MoE + ~20.5B PLE N-gram + ViT; 1.81x larger than 17.76 GB Metal limit)
 Techniques: Zero-RAM MMAP/NVMe PLE N-gram Lookup (~11.5 GB -> 0 MB GPU RAM) + Composable HyperConnection
             + RHT-64 Slab MoE + Single-CmdBuf MTLSharedEvent Direct NVMe Streaming + Causal Centered-RHT-KV (k_mu = k[0])
 
-[fast: RHT-Q2 Resident (256/256 slots) + Zero-RAM PLE]
-  Cold Load        : 4.80 s
+[fast: RHT-Q2 Zero-Disk GPU Repack (256/256 slots) + Zero-RAM PLE — 0 bytes extra on disk]
+  Cold Load        : 13.07 s (on-the-fly Metal SIMD repack from original .safetensors)
   KV-Cache         : rht4 auto (73.0 MB)
   Metal Allocated  : 10.96 GB (2.94x smaller than 32.18 GB checkpoint)
-  Peak RSS         : 7.42 GB
-  Prefill          : 41 tok in 1.40 s (29.39 t/s)
-  Decode           : 64 tok in 2.29 s (28.00 t/s)
-  Held-out PPL     : 1.4086
+  Peak RSS         : 2.18 GB
+  Prefill          : 41 tok in 1.36 s (30.09 t/s)
+  Decode           : 64 tok in 2.33 s (27.49 t/s)
+  Held-out PPL     : 1.4393
 
-[quality: RHT-Q3 Resident (256/256 slots) + Zero-RAM PLE]
-  Cold Load        : 13.46 s
+[quality: RHT-Q3 Zero-Disk GPU Repack (256/256 slots) + Zero-RAM PLE — 0 bytes extra on disk]
+  Cold Load        : 12.96 s (on-the-fly Metal SIMD repack from original .safetensors)
   KV-Cache         : rht4 auto (73.0 MB)
   Metal Allocated  : 14.71 GB (2.19x smaller than 32.18 GB checkpoint)
-  Peak RSS         : 6.59 GB
-  Prefill          : 41 tok in 1.88 s (21.75 t/s)
-  Decode           : 64 tok in 2.85 s (22.45 t/s)
-  Held-out PPL     : 1.2905
+  Peak RSS         : 2.18 GB
+  Prefill          : 41 tok in 1.42 s (28.79 t/s)
+  Decode           : 64 tok in 2.53 s (25.32 t/s)
+  Held-out PPL     : 1.2833
 
-[stream_q4: Exact Q4 Zero-Copy NVMe Streaming (60/256 slots, --ram-budget 6.0) + Zero-RAM PLE]
-  Cold Load        : 1.53 s
+[exact: Direct Safetensors Q4 Zero-Copy NVMe Streaming (60/256 slots, --ram-budget 6.0) + Zero-RAM PLE — 0 bytes extra on disk]
+  Cold Load        : 1.26 s
   KV-Cache         : rht4 auto (73.0 MB)
   Metal Allocated  : 5.54 GB (5.81x smaller than 32.18 GB checkpoint)
-  Peak RSS         : 5.99 GB
-  Prefill          : 41 tok in 6.40 s (6.41 t/s)
-  Decode           : 64 tok in 8.18 s (7.83 t/s)
-  Arena Cache Hit  : 87.8% (hits=17709, misses=2451, prefetch_ready=1615, prefetch_inflight=38)
-  Eff Resolve Rate : 5.45 GB/s (9723.4 MB total: 4136.1 MB demand + 5587.3 MB prefetch)
-  Held-out PPL     : 1.2800
+  Peak RSS         : 6.00 GB
+  Prefill          : 41 tok in 8.74 s (4.69 t/s)
+  Decode           : 64 tok in 11.45 s (5.59 t/s)
+  Arena Cache Hit  : 87.8% (hits=17707, misses=2453, prefetch_ready=1465, prefetch_inflight=182)
+  Eff Resolve Rate : 2.29 GB/s (9704.8 MB total: 4139.4 MB demand + 5565.4 MB prefetch)
+  Held-out PPL     : 1.2734
 
 [Chat Mode: Native 227-line Qwen4 Jinja2 Template (tuples + sort(attribute=...)), RHT-Q3]
   Cold Load        : 6.48 s

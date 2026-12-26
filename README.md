@@ -44,13 +44,13 @@ Every component in `semvm` went through a strict scientific cycle: **Mathematica
 2. **Single-Command-Buffer Bidirectional `MTLSharedEvent` Handshake (`GPU ↔ CPU ↔ NVMe`):**
    - *Problem:* Streaming MoE experts from NVMe in Python/MLX forces 40 full CPU↔GPU command-queue flushes (`mx.eval`) + intermediate `Vec<u8>` copies + `mx.stack` per token (~`72 ms/tok` of pure sync bubble).
    - *Breakthrough:* All 40 MoE layers live in **1 contiguous `MTLBuffer` (`StorageModeShared`) per layer** and execute inside **1 single `MTLCommandBuffer` per token** using two `MTLSharedEvent`s (`gpu_ready_ev` and `cpu_ready_ev`). After each layer's router runs on GPU, it signals `gpu_ready_ev` without ending the command buffer; CPU spin-polls in **~200 ns**, fires bounded Lookahead Prefetch for layer `l+1` via direct `pread()` **straight into `MTLBuffer` slots (zero `Vec<u8>`, zero `memcpy`)**, resolves layer `l`'s transactional all-or-nothing O(1) LRU slots, and signals `cpu_ready_ev` (with safe GPU abort cleanup on any I/O error).
-   - *Measured Result (`Qwen4-35B-A3B-4bit`, `32.18 GB` checkpoint running in **`5.54 GB` Metal RAM** — `5.81×` compression!):* **`7.83 tok/s`**, `1.53 s` cold load, `87.8%` cache hit (`1,615` ready prefetch hits), **`PPL = 1.2800`**.
+   - *Measured Result (`Qwen4-35B-A3B-4bit`, `32.18 GB` checkpoint running in **`5.54 GB` Metal RAM** — `5.81×` compression, **`0 bytes` extra on disk**!):* **`5.59 tok/s`** directly from original `.safetensors` (`1.26 s` cold load, `87.8%` cache hit, exact **`PPL = 1.2734`**; or `7.83 tok/s` with optional pre-packed `.slab`).
 
-3. **Fast Walsh-Hadamard Randomized Rotation (`RHT-64` / `FWHT-64`) + Gaussian Clipping (`1.85σ`):**
-   - *Math:* Rotating weight blocks by an orthogonal Walsh-Hadamard matrix $Q_{64} = \mathrm{diag}(s) H_{64}$ spreads heavy-tailed weight outliers into near-Gaussian distributions before 2-bit / 3-bit affine quantization, while $W Q_{64} (x Q_{64})^\top = W x^\top$ holds identically. In Metal, `rotate_rht64` runs as a 6-stage butterfly in `threadgroup` memory in **`< 2 µs`** with zero extra matrix storage.
-   - *Measured Result (`Qwen4-35B-A3B-4bit`, `32.18 GB` on disk):*
-     - **`RHT-64 Q3` (`14.71 GB` Metal, `2.19×` smaller):** **`22.45–26.57 tok/s`**, held-out **`PPL = 1.2905`** (within `+0.01` of exact Q4 `1.2800`).
-     - **`RHT-64 Q2` (`10.96 GB` Metal, `2.94×` smaller):** **`28.00 tok/s`**, **`4.80 s`** cold load, held-out **`PPL = 1.4086`** (`6.8 GB` Metal headroom on a 24 GB Mac!).
+3. **Zero-Disk On-The-Fly GPU `RHT-64` (`FWHT-64`) + Gaussian Clipping (`1.85σ`):**
+   - *Math:* Rotating weight blocks by an orthogonal Walsh-Hadamard matrix $Q_{64} = \mathrm{diag}(s) H_{64}$ spreads heavy-tailed weight outliers into near-Gaussian distributions before 2-bit / 3-bit affine quantization, while $W Q_{64} (x Q_{64})^\top = W x^\top$ holds identically. Our zero-barrier SIMD-warp Metal kernel (`repack_expert_to_rht_affine`, `32` lanes, `0 bytes` threadgroup memory) repacks all 35B MoE parameters **on-the-fly during cold load directly from the original `.safetensors`** (`~13 s` total including NVMe read, **`0 bytes` duplicated on disk**, **`2.18 GB` RSS**!).
+   - *Measured Result (`Qwen4-35B-A3B-4bit`, `32.18 GB` on disk, **zero `.semvm_cache/`**):*
+     - **`RHT-64 Q3` (`14.71 GB` Metal, `2.18 GB` RSS):** **`25.32 tok/s`** decode / **`28.79 tok/s`** prefill, held-out **`PPL = 1.2833`** (`ΔPPL = +0.0099` vs exact Q4 `1.2734`).
+     - **`RHT-64 Q2` (`10.96 GB` Metal, `2.18 GB` RSS):** **`27.49 tok/s`** decode / **`30.09 tok/s`** prefill, held-out **`PPL = 1.4393`** (`6.8 GB` Metal headroom on a 24 GB Mac!).
 
 4. **Causal Sink-Anchored Orthogonal KV-Cache Compression (`Centered-RHT-KV`, `k_mu = k[0]`) + Monotonic Ring-Buffer Sliding Window:**
    - *Discovery & Theorem:* Naive Hadamard / Polar / TurboQuant KV-cache rotation **catastrophically fails on real models** (`PPL = 8,754.96` on `Qwen2.5-1.5B`!) because Layer 0 keys carry a massive common-mode channel bias (`||μ|| = 888.2`), which rotation smears into every coordinate. Averaging `k_mu` over the first prefill chunk fixes PPL but breaks causal partition invariance (`16` vs `8+8`).
@@ -94,13 +94,13 @@ Every component in `semvm` went through a strict scientific cycle: **Mathematica
 
 ### 1. Beyond-RAM 35B MoE — `Qwen4-35B-A3B-4bit` (`32.18 GB` on disk, 56.8B total params: ~35B MoE + ~20.5B PLE N-gram + ViT)
 
-Checkpoint is **`1.81×` larger than the host's `17.76 GB` Metal working set** (`~11.5 GB` PLE N-gram tables kept at **`0 MB` GPU RAM** via Zero-RAM MMAP/NVMe lookup):
+Checkpoint is **`1.81×` larger than the host's `17.76 GB` Metal working set** (`~11.5 GB` PLE N-gram tables kept at **`0 MB` GPU RAM** via Zero-RAM MMAP/NVMe lookup, and **`0 bytes` duplicated on disk** — runs directly from original `.safetensors` with no `.semvm_cache/`!):
 
-| Profile | Runtime | Cold Load | KV-Cache | Metal RAM | Prefill | Decode | Held-Out PPL | Compression vs 32.18 GB |
-|---|---|---:|---|---:|---:|---:|---:|---:|
-| **`fast` (`RHT-Q2` Resident, 256/256)** | `1.7 MB` Rust+Metal | **`4.80 s`** | `rht4` (73 MB) | **`10.96 GB`** | **`29.39 t/s`** | **`28.00 t/s`** | `1.4086` | **`2.94×` smaller** |
-| **`quality` (`RHT-Q3` Resident, 256/256)** | `1.7 MB` Rust+Metal | `13.46 s` | `rht4` (73 MB) | **`14.71 GB`** | `21.75 t/s` | **`22.45 t/s`** *(25.79 t/s chat)* | **`1.2905`** | **`2.19×` smaller** |
-| **`stream_q4` (Exact Q4 NVMe, 60/256, `--ram-budget 6.0`)** | `1.7 MB` Rust+Metal | **`1.53 s`** | `rht4` (73 MB) | **`5.54 GB`** | `6.41 t/s` | **`7.83 t/s`** (`87.8%` hit, `5.45 GB/s` eff.) | **`1.2800`** | **`5.81×` smaller** |
+| Profile | Extra Disk | Cold Load | KV-Cache | Metal RAM | Peak RSS | Prefill | Decode | Held-Out PPL |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| **`fast` (`RHT-Q2` Zero-Disk GPU, 256/256)** | **`0 B`** | `13.07 s` | `rht4` (73 MB) | **`10.96 GB`** | **`2.18 GB`** | **`30.09 t/s`** | **`27.49 t/s`** | `1.4393` |
+| **`quality` (`RHT-Q3` Zero-Disk GPU, 256/256)** | **`0 B`** | `12.96 s` | `rht4` (73 MB) | **`14.71 GB`** | **`2.18 GB`** | **`28.79 t/s`** | **`25.32 t/s`** | **`1.2833`** |
+| **`exact` (Direct Safetensors Q4, 60/256, `--ram-budget 6.0`)** | **`0 B`** | **`1.26 s`** | `rht4` (73 MB) | **`5.54 GB`** | `6.00 GB` | `4.69 t/s` | **`5.59 t/s`** (`87.8%` hit) | **`1.2734`** |
 
 *(Full raw logs in [benchmarks/results_native_qwen4_35b.txt](benchmarks/results_native_qwen4_35b.txt) and [benchmarks/results_beyond_ram_35b.json](benchmarks/results_beyond_ram_35b.json).)*
 
@@ -155,7 +155,7 @@ Partition invariance (`16` vs `8+8` & `4+12` on `Qwen3-1.7B-Q4_K_M.gguf`): **`ma
 | **Weight Format** | **BOTH** HuggingFace/MLX `.safetensors` (mixed `FP16`/`BF16` + `Q2`–`Q8`) **AND** native `.gguf` (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q3_K`, `IQ4_XS`, `Q8_0`, `Q4_0`) | Native MLX `.safetensors` | Requires GGUF conversion |
 | **Prefill Engine** | **`simdgroup_half8x8` MMA GEMM + Online FlashAttention-Metal** (`861 t/s` @ 1K, `2–3×` less RAM than MLX) | Batched GEMM (`900 t/s` @ 1K) | Batched GEMM + FlashAttention |
 | **KV-Cache Compression** | **Causal Sink-Anchored `Centered-RHT-Q4` (`3.87×`, beats FP16/Q8 PPL) & `RHT-Q2` (`7.5×`)** + Ring-Buffer SW | Uniform Q8 / Q4 | Uniform Q8 / Q4 |
-| **Beyond-RAM 35B/57B (`32.18 GB`) on 24 GB** | **`28.0 t/s` (`RHT-Q2`, `10.96 GB`), `22.5–25.8 t/s` (`RHT-Q3`, `14.71 GB`), `7.83 t/s` exact Q4 in `5.54 GB`** + Zero-RAM PLE (`0 MB` GPU) | OOM / `< 1 t/s` (macOS swap thrash) | OS `mmap` paging (~1–4 t/s under heavy swap) |
+| **Beyond-RAM 35B/57B (`32.18 GB`) on 24 GB** | **`27.5 t/s` (`RHT-Q2`, `10.96 GB`), `25.3 t/s` (`RHT-Q3`, `14.71 GB`), `5.6 t/s` exact Q4 in `5.54 GB`** — **Zero-Disk (`0 B` extra)** + Zero-RAM PLE | OOM / `< 1 t/s` (macOS swap thrash) | OS `mmap` paging (~1–4 t/s under heavy swap) |
 | **Vocabulary & FFN Acceleration** | Built-in **`SpectralLMHead`** (`4.5×–9×`) + **`Adaptive-RMS`** dynamic compaction | Dense | Dense |
 | **Persistent $O(1)$ Memory** | Built-in **Sherman-Morrison RLS v2** (`.safetensors`, `1.5 ms` reload, zero KV growth) | External RAG | External RAG |
 | **Semantic Execution VM** | Built-in Rust **`TypedPipeVM` + live `SqlVM` + OpenAI `ToolCallVM`** (`100%` typed schema guarantee + `O(1)` `kv_rewind`) | External grammar only | GBNF syntax grammar only |
@@ -251,7 +251,7 @@ curl http://127.0.0.1:8080/api/chat \
 ## Verification Suite
 
 ```bash
-# 100% pure-Rust unit, integration & live Metal GPU regression suite (35/35 passing, 0 warnings)
+# 100% pure-Rust unit, integration & live Metal GPU regression suite (36/36 passing, 0 warnings)
 CARGO_HOME=.cargo_home cargo test --workspace --offline
 
 # End-to-end SemVM Tool-Calling verification (Safetensors + Native GGUF, 0 Python)

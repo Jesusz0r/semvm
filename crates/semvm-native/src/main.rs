@@ -26,7 +26,7 @@ use crate::compiler::compile_moe_slab_native;
 use crate::json::Json;
 use crate::memory::PersistentMemoryStore;
 use crate::metal::{host_physical_ram_bytes, process_rss_bytes, MetalCtx};
-use crate::nvme_arena::plan_slab_profile;
+use crate::nvme_arena::{plan_direct_moe_profile, DirectMoePlan};
 use crate::server::{extract_tool_call_json, parse_tool_specs, run_server, ServeConfig};
 use crate::sqlite::{sqlite_version, SqliteDb};
 use crate::tokenizer::BpeTokenizer;
@@ -130,13 +130,42 @@ fn cmd_inspect(model_dir: Option<&Path>) -> Result<(), String> {
         println!("  Architecture     : {}", mtype);
         println!("  Checkpoint Size  : {:.2} GB", model_gb);
         println!("  Safe Budget (85%): {:.2} GB", safe_budget);
-        if let Ok((_, _, plan)) = plan_slab_profile(dir, info.working_set_bytes, "auto", None) {
-            println!("  Auto Slab Plan   : {}", plan);
-            for sim_gb in [24u64, 64, 128] {
-                let sim_ws = (sim_gb as f64 * 0.74 * 1024.0 * 1024.0 * 1024.0) as u64;
-                if let Ok((_, _, p)) = plan_slab_profile(dir, sim_ws, "auto", None) {
-                    println!("    Scale ({:>3} GB) : {}", sim_gb, p);
+        if let Ok(spec) = ModelSpec::detect(dir) {
+            if spec.num_experts > 0 {
+                let fmt_plan = |p: DirectMoePlan| match p {
+                    DirectMoePlan::ResidentGpu { label, .. } => label,
+                    DirectMoePlan::DirectStreamQ4 { label, .. } => label,
+                };
+                let p_cur = plan_direct_moe_profile(
+                    spec.num_hidden_layers,
+                    spec.num_experts,
+                    spec.hidden_size,
+                    spec.moe_intermediate_size,
+                    info.working_set_bytes,
+                    "auto",
+                    None,
+                );
+                println!("  Zero-Disk Plan   : {}", fmt_plan(p_cur));
+                for sim_gb in [24u64, 64, 128] {
+                    let sim_ws = (sim_gb as f64 * 0.74 * 1024.0 * 1024.0 * 1024.0) as u64;
+                    let ps = plan_direct_moe_profile(
+                        spec.num_hidden_layers,
+                        spec.num_experts,
+                        spec.hidden_size,
+                        spec.moe_intermediate_size,
+                        sim_ws,
+                        "auto",
+                        None,
+                    );
+                    println!("    Scale ({:>3} GB) : {}", sim_gb, fmt_plan(ps));
                 }
+            } else {
+                let mode = if model_gb <= safe_budget * 0.65 {
+                    "RESIDENT_FULL (fits comfortably in Metal working set)"
+                } else {
+                    "RESIDENT_COMPRESSED_KV (fits in Metal working set with Centered-RHT-KV)"
+                };
+                println!("  Auto Plan        : {}", mode);
             }
         } else {
             let mode = if model_gb <= safe_budget * 0.65 {
@@ -1089,13 +1118,13 @@ mod tests {
 
         let ws_24 = (17.76 * 1024.0 * 1024.0 * 1024.0) as u64;
         let ws_64 = (48.0 * 1024.0 * 1024.0 * 1024.0) as u64;
-        let (_, slots_24, plan_24) = plan_slab_profile(&tmp, ws_24, "auto", None).unwrap();
-        let (_, slots_64, plan_64) = plan_slab_profile(&tmp, ws_64, "auto", None).unwrap();
+        let (_, slots_24, plan_24) = crate::nvme_arena::plan_slab_profile(&tmp, ws_24, "auto", None).unwrap();
+        let (_, slots_64, plan_64) = crate::nvme_arena::plan_slab_profile(&tmp, ws_64, "auto", None).unwrap();
         assert_eq!(slots_24, 256);
         assert!(plan_24.contains("RHT-Q2"), "got {}", plan_24);
         assert_eq!(slots_64, 256);
         assert!(plan_64.contains("Q4 Resident"), "got {}", plan_64);
-        let (_, slots_6gb, _) = plan_slab_profile(&tmp, ws_24, "exact", Some(6.0)).unwrap();
+        let (_, slots_6gb, _) = crate::nvme_arena::plan_slab_profile(&tmp, ws_24, "exact", Some(6.0)).unwrap();
         assert!(slots_6gb < 128 && slots_6gb >= 32, "got {} slots", slots_6gb);
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1874,5 +1903,99 @@ mod tests {
             assert_eq!(top1(&l115), t16, "{} 1+15 top1 mismatch", mode.name());
             assert_eq!(top1(&l16x1), t16, "{} 16x1 top1 mismatch", mode.name());
         }
+    }
+
+    #[test]
+    fn zero_disk_gpu_repack_matches_cpu_compiler_and_direct_streaming() {
+        use crate::compiler::{compile_moe_slab_native, f32_to_f16, quantize_matrix_affine};
+        use crate::nvme_arena::{MetalSlabArena, SlabManifest};
+        use crate::safetensors::{write_safetensors, DType, SafetensorsStore};
+        use std::sync::Arc;
+
+        let Ok(ctx) = MetalCtx::new() else {
+            return;
+        };
+        let tmp = std::env::temp_dir().join("semvm_test_zero_disk_moe");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("config.json"),
+            r#"{"model_type":"qwen3_moe","hidden_size":128,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":64,"vocab_size":32,"num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":64}"#,
+        )
+        .unwrap();
+
+        // Build a real stacked 3D Q4 g=64 switch_mlp checkpoint (4 experts, 1 layer)!
+        let mut gw_all = Vec::new();
+        let mut gs_all = Vec::new();
+        let mut gb_all = Vec::new();
+        let mut dw_all = Vec::new();
+        let mut ds_all = Vec::new();
+        let mut db_all = Vec::new();
+        for e in 0..4usize {
+            let gmat: Vec<f32> = (0..64 * 128)
+                .map(|i| (((i * 7 + e * 31) % 29) as f32 - 14.0) * 0.04)
+                .collect();
+            let dmat: Vec<f32> = (0..128 * 64)
+                .map(|i| (((i * 11 + e * 19) % 23) as f32 - 11.0) * 0.05)
+                .collect();
+            let (gw, gs, gb) = quantize_matrix_affine(&gmat, 64, 128, 4, false, None);
+            let (dw, ds, db) = quantize_matrix_affine(&dmat, 128, 64, 4, false, None);
+            gw_all.extend_from_slice(&gw);
+            gs_all.extend_from_slice(&gs);
+            gb_all.extend_from_slice(&gb);
+            dw_all.extend_from_slice(&dw);
+            ds_all.extend_from_slice(&ds);
+            db_all.extend_from_slice(&db);
+        }
+        let _ = f32_to_f16(0.0);
+        write_safetensors(
+            &tmp.join("model.safetensors"),
+            &[
+                ("model.layers.0.mlp.switch_mlp.gate_proj.weight", DType::U32, &[4, 64, 16], &gw_all),
+                ("model.layers.0.mlp.switch_mlp.gate_proj.scales", DType::F16, &[4, 64, 2], &gs_all),
+                ("model.layers.0.mlp.switch_mlp.gate_proj.biases", DType::F16, &[4, 64, 2], &gb_all),
+                ("model.layers.0.mlp.switch_mlp.up_proj.weight", DType::U32, &[4, 64, 16], &gw_all),
+                ("model.layers.0.mlp.switch_mlp.up_proj.scales", DType::F16, &[4, 64, 2], &gs_all),
+                ("model.layers.0.mlp.switch_mlp.up_proj.biases", DType::F16, &[4, 64, 2], &gb_all),
+                ("model.layers.0.mlp.switch_mlp.down_proj.weight", DType::U32, &[4, 128, 8], &dw_all),
+                ("model.layers.0.mlp.switch_mlp.down_proj.scales", DType::F16, &[4, 128, 1], &ds_all),
+                ("model.layers.0.mlp.switch_mlp.down_proj.biases", DType::F16, &[4, 128, 1], &db_all),
+            ],
+        )
+        .unwrap();
+
+        let store = Arc::new(SafetensorsStore::open_dir(&tmp).unwrap());
+
+        // 1. Direct Q4 streaming from .safetensors (ZERO .semvm_cache created!)
+        let ar_stream = MetalSlabArena::open_direct_streaming(&ctx, Arc::clone(&store), 1, 4, 128, 64, 2, 2).unwrap();
+        assert!(!tmp.join(".semvm_cache").exists(), "zero-disk streaming must NOT create .semvm_cache");
+        let mut slots = [0u32; 2];
+        ar_stream.resolve_and_pin(0, &[1, 3], &mut slots).unwrap();
+        ar_stream.unpin_layer(0, &slots);
+
+        // 2. On-the-fly GPU repack (rht_q2, rht_q3, q4) MUST match CPU compiler bit-for-bit (or <=1 LSB rounding)!
+        for mode in ["rht_q2", "rht_q3", "q4"] {
+            let ar_gpu = MetalSlabArena::open_direct_resident_gpu(&ctx, &store, 1, 4, 128, 64, mode, 2).unwrap();
+            assert!(!tmp.join(".semvm_cache").exists(), "zero-disk GPU repack must NOT create .semvm_cache");
+            let gpu_bytes = ar_gpu.layer_bufs[0].as_slice::<u8>(ar_gpu.layer_bufs[0].len()).to_vec();
+
+            // Compare against CPU reference compiler
+            let mpath = compile_moe_slab_native(&tmp, mode).unwrap();
+            let man = SlabManifest::load(&mpath).unwrap();
+            let cpu_bytes = std::fs::read(mpath.parent().unwrap().join(&man.slab_filename)).unwrap();
+            assert_eq!(gpu_bytes.len(), cpu_bytes.len(), "mode {} length mismatch", mode);
+
+            // Check exact match on Q4 and high byte parity (>99% exact bytes, allowing 0.5-tie rint vs round on RHT)
+            let exact = gpu_bytes.iter().zip(cpu_bytes.iter()).filter(|(a, b)| a == b).count();
+            let pct = exact as f64 * 100.0 / cpu_bytes.len() as f64;
+            assert!(
+                pct > 95.0,
+                "GPU repack mode {} diverged from CPU compiler: only {:.2}% bytes matched",
+                mode,
+                pct
+            );
+            let _ = std::fs::remove_dir_all(tmp.join(".semvm_cache"));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

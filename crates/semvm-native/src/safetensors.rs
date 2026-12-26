@@ -285,6 +285,17 @@ impl SafetensorsFile {
         Ok(meta.clone())
     }
 
+    /// Return raw `(fd, file_offset, nbytes, meta)` for zero-copy direct `pread()` (e.g. Direct MoE Arena).
+    pub fn tensor_location(&self, name: &str) -> Result<(i32, usize, usize, TensorMeta), String> {
+        let meta = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("tensor '{}' not found", name))?;
+        let nbytes = meta.data_end - meta.data_start;
+        let file_off = self.data_base + meta.data_start;
+        Ok((self.mmap.file.as_raw_fd(), file_off, nbytes, meta.clone()))
+    }
+
     pub fn load_metal(&self, ctx: &MetalCtx, name: &str) -> Result<(TensorMeta, MetalBuf), String> {
         let meta = self
             .tensors
@@ -394,6 +405,14 @@ impl SafetensorsStore {
             .get(name)
             .ok_or_else(|| format!("tensor '{}' not found in checkpoint", name))?;
         self.shards[si].read_tensor_range(name, rel_offset, dst)
+    }
+
+    pub fn tensor_location(&self, name: &str) -> Result<(i32, usize, usize, TensorMeta), String> {
+        let &si = self
+            .index
+            .get(name)
+            .ok_or_else(|| format!("tensor '{}' not found in checkpoint", name))?;
+        self.shards[si].tensor_location(name)
     }
 
     pub fn load_metal(&self, ctx: &MetalCtx, name: &str) -> Result<(TensorMeta, MetalBuf), String> {
