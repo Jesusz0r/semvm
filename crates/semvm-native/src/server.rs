@@ -13,7 +13,7 @@
 //!   - Configurable context window (`--ctx-size N`, per-request `num_ctx`)
 //!   - Automatic **Prefix KV-Cache Reuse** across multi-turn chats (zero redundant prefill!)
 //!   - Full sampler (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `stop`, `seed`, `max_tokens`/`num_predict`)
-//!   - Works seamlessly with ANY loaded engine (`Qwen2Engine`, `Qwen35Engine`, `UniversalEngine` incl. `Muse-Glimmer-1.5-30B`)!
+//!   - 100% model-agnostic via `UniversalEngine` (Safetensors MLX mixed-precision, native GGUF, Dense, MoE, and Hybrid Linear-Attention)!
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -25,8 +25,6 @@ use semvm_core::trie::TokenTrie;
 
 use crate::json::Json;
 use crate::metal::process_rss_bytes;
-use crate::qwen2::{Qwen2Engine, Qwen2Options};
-use crate::qwen35::{Qwen35Engine, Qwen35Options};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::tokenizer::BpeTokenizer;
 use crate::universal::{KvCacheMode, UniversalEngine, UniversalOptions};
@@ -40,99 +38,6 @@ pub struct ServeConfig {
     pub ram_budget_gb: Option<f64>,
     pub sparse_alpha: f32,
     pub use_spectral: bool,
-    pub force_universal: bool,
-}
-
-enum LoadedBackend {
-    Qwen2(Qwen2Engine),
-    Qwen35(Qwen35Engine),
-    Universal(UniversalEngine),
-}
-
-impl LoadedBackend {
-    fn metal_mb(&self) -> f64 {
-        let b = match self {
-            LoadedBackend::Qwen2(e) => e.ctx.allocated_bytes(),
-            LoadedBackend::Qwen35(e) => e.ctx.allocated_bytes(),
-            LoadedBackend::Universal(e) => e.ctx.allocated_bytes(),
-        };
-        b as f64 / (1024.0 * 1024.0)
-    }
-
-    fn kv_len(&self) -> usize {
-        match self {
-            LoadedBackend::Qwen2(e) => e.kv_len,
-            LoadedBackend::Qwen35(e) => e.kv_len,
-            LoadedBackend::Universal(e) => e.kv_len,
-        }
-    }
-
-    fn supports_prefix_rewind(&self) -> bool {
-        // Pure KV-cache models rewind in O(1); recurrent GatedDeltaNet resets cleanly when prompt changes
-        !matches!(self, LoadedBackend::Qwen35(_))
-    }
-
-    fn rewind_or_reset(&mut self, pos: usize) {
-        match self {
-            LoadedBackend::Qwen2(e) => e.kv_rewind(pos),
-            LoadedBackend::Universal(e) => e.kv_rewind(pos),
-            LoadedBackend::Qwen35(e) => {
-                if pos == 0 {
-                    e.reset_state();
-                }
-            }
-        }
-    }
-
-    fn prefill(&mut self, tokens: &[u32]) -> Result<(), String> {
-        match self {
-            LoadedBackend::Qwen2(e) => e.prefill(tokens),
-            LoadedBackend::Qwen35(e) => e.prefill(tokens),
-            LoadedBackend::Universal(e) => e.prefill(tokens),
-        }
-    }
-
-    fn sample_first(&mut self, sampler: &mut Sampler, history: &[u32]) -> Result<u32, String> {
-        match self {
-            LoadedBackend::Qwen2(e) => {
-                if sampler.params.temperature <= 1e-4 && sampler.params.repeat_penalty <= 1.0 {
-                    e.current_greedy()
-                } else {
-                    let logits = e.current_full_logits()?;
-                    Ok(sampler.sample_dense(logits, history))
-                }
-            }
-            LoadedBackend::Qwen35(e) => {
-                if sampler.params.temperature <= 1e-4 && sampler.params.repeat_penalty <= 1.0 {
-                    e.current_greedy()
-                } else {
-                    e.sample_current(sampler, history)
-                }
-            }
-            LoadedBackend::Universal(e) => e.sample_current(sampler, history),
-        }
-    }
-
-    fn sample_next(&mut self, tok: u32, sampler: &mut Sampler, history: &[u32]) -> Result<u32, String> {
-        match self {
-            LoadedBackend::Qwen2(e) => {
-                if sampler.params.temperature <= 1e-4 && sampler.params.repeat_penalty <= 1.0 {
-                    e.step_greedy(tok)
-                } else {
-                    let logits = e.forward_full_logits(tok)?;
-                    Ok(sampler.sample_dense(logits, history))
-                }
-            }
-            LoadedBackend::Qwen35(e) => {
-                if sampler.params.temperature <= 1e-4 && sampler.params.repeat_penalty <= 1.0 {
-                    e.step_greedy(tok)
-                } else {
-                    e.step_sample(tok, sampler, history)
-                }
-            }
-            LoadedBackend::Universal(e) => e.step_sample(tok, sampler, history),
-        }
-    }
 }
 
 struct ServerState {
@@ -141,13 +46,13 @@ struct ServerState {
     ctx_size: usize,
     tok: BpeTokenizer,
     trie: Option<TokenTrie>,
-    backend: LoadedBackend,
+    engine: UniversalEngine,
     cached_tokens: Vec<u32>,
     total_requests: u64,
     total_gen_tokens: u64,
 }
 
-fn parse_tool_specs(tools_json: &[Json], force_name: Option<&str>) -> Vec<ToolSpec> {
+pub(crate) fn parse_tool_specs(tools_json: &[Json], force_name: Option<&str>) -> Vec<ToolSpec> {
     let mut specs = Vec::new();
     for item in tools_json {
         let f = item.get("function").unwrap_or(item);
@@ -210,7 +115,7 @@ fn parse_tool_specs(tools_json: &[Json], force_name: Option<&str>) -> Vec<ToolSp
     specs
 }
 
-fn extract_tool_call_json(raw: &str) -> Option<(String, String)> {
+pub(crate) fn extract_tool_call_json(raw: &str) -> Option<(String, String)> {
     let inner = if let Some(s) = raw.find("<tool_call>") {
         let rest = &raw[s + 11..];
         let end = rest.find("</tool_call>").unwrap_or(rest.len());
@@ -427,7 +332,7 @@ fn handle_generate_request(
     // Automatic Prefix KV-Cache Reuse!
     let t_req = Instant::now();
     let mut lcp = 0usize;
-    if state.backend.supports_prefix_rewind() && !state.cached_tokens.is_empty() {
+    if !state.engine.has_recurrent_layers() && !state.cached_tokens.is_empty() {
         while lcp < prompt_ids.len().saturating_sub(1)
             && lcp < state.cached_tokens.len()
             && prompt_ids[lcp] == state.cached_tokens[lcp]
@@ -435,10 +340,10 @@ fn handle_generate_request(
             lcp += 1;
         }
     }
-    state.backend.rewind_or_reset(lcp);
+    state.engine.kv_rewind(lcp);
     let to_prefill = &prompt_ids[lcp..];
     let t_pf = Instant::now();
-    if let Err(e) = state.backend.prefill(to_prefill) {
+    if let Err(e) = state.engine.prefill(to_prefill) {
         write_http_json(stream, "500 Internal Server Error", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
         return;
     }
@@ -456,47 +361,46 @@ fn handle_generate_request(
         if let Some(t_arr) = tools_arr {
             let specs = parse_tool_specs(t_arr, forced_fn_name.as_deref());
             if !specs.is_empty() {
-                if let LoadedBackend::Universal(ref mut ueng) = state.backend {
-                    if state.trie.is_none() {
-                        state.trie = Some(state.tok.build_trie(ueng.spec.vocab_size));
-                    }
-                    let trie = state.trie.as_ref().unwrap();
-                    let use_xml = state.tok.has_token("<tool_call>");
-                    let (open_tag, close_tag) = if use_xml {
-                        ("<tool_call>\n", "\n</tool_call>")
-                    } else {
-                        ("", "")
-                    };
-                    let vm = ToolCallVM::new(specs, open_tag, close_tag);
-                    let t_dec = Instant::now();
-                    match ueng.generate_tool_call(vm, trie, max_gen) {
-                        Ok((gen_ids, backtracks)) => {
-                            let dec_s = t_dec.elapsed().as_secs_f64();
-                            let raw_text = state.tok.decode(&gen_ids, false);
-                            history.extend_from_slice(&gen_ids);
-                            state.cached_tokens = history.clone();
-                            state.total_requests += 1;
-                            state.total_gen_tokens += gen_ids.len() as u64;
-                            let tps = gen_ids.len() as f64 / dec_s.max(1e-6);
-                            if let Some((fn_name, fn_args)) = extract_tool_call_json(&raw_text) {
-                                let call_id = format!("call_semvm_{}", state.total_requests);
-                                eprintln!(
-                                    "[semvm-serve tool-vm] {} | tool={} | gen={} tok ({:.2} t/s) | backtracks={} | metal={:.1}MB",
-                                    path, fn_name, gen_ids.len(), tps, backtracks, state.backend.metal_mb()
-                                );
-                                let resp_body = format!(
-                                    "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{{\"prefix_reused_tokens\":{},\"prefill_ms\":{:.2},\"tokens_per_second\":{:.2},\"semvm_backtracks\":{}}}}}",
-                                    req_id, created, json_escape(&model_name), call_id, json_escape(&fn_name), json_escape(&fn_args),
-                                    prompt_ids.len(), gen_ids.len(), prompt_ids.len() + gen_ids.len(), lcp, prefill_ms, tps, backtracks
-                                );
-                                write_http_json(stream, "200 OK", &resp_body);
-                                return;
-                            }
-                        }
-                        Err(e) => {
-                            write_http_json(stream, "500 Internal Server Error", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
+                if state.trie.is_none() {
+                    state.trie = Some(state.tok.build_trie(state.engine.spec.vocab_size));
+                }
+                let trie = state.trie.as_ref().unwrap();
+                let use_xml = state.tok.has_token("<tool_call>");
+                let (open_tag, close_tag) = if use_xml {
+                    ("<tool_call>\n", "\n</tool_call>")
+                } else {
+                    ("", "")
+                };
+                let vm = ToolCallVM::new(specs, open_tag, close_tag);
+                let t_dec = Instant::now();
+                match state.engine.generate_tool_call(vm, trie, max_gen) {
+                    Ok((gen_ids, backtracks)) => {
+                        let dec_s = t_dec.elapsed().as_secs_f64();
+                        let raw_text = state.tok.decode(&gen_ids, false);
+                        history.extend_from_slice(&gen_ids);
+                        state.cached_tokens = history.clone();
+                        state.total_requests += 1;
+                        state.total_gen_tokens += gen_ids.len() as u64;
+                        let tps = gen_ids.len() as f64 / dec_s.max(1e-6);
+                        let metal_mb = state.engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0);
+                        if let Some((fn_name, fn_args)) = extract_tool_call_json(&raw_text) {
+                            let call_id = format!("call_semvm_{}", state.total_requests);
+                            eprintln!(
+                                "[semvm-serve tool-vm] {} | tool={} | gen={} tok ({:.2} t/s) | backtracks={} | metal={:.1}MB",
+                                path, fn_name, gen_ids.len(), tps, backtracks, metal_mb
+                            );
+                            let resp_body = format!(
+                                "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{{\"prefix_reused_tokens\":{},\"prefill_ms\":{:.2},\"tokens_per_second\":{:.2},\"semvm_backtracks\":{}}}}}",
+                                req_id, created, json_escape(&model_name), call_id, json_escape(&fn_name), json_escape(&fn_args),
+                                prompt_ids.len(), gen_ids.len(), prompt_ids.len() + gen_ids.len(), lcp, prefill_ms, tps, backtracks
+                            );
+                            write_http_json(stream, "200 OK", &resp_body);
                             return;
                         }
+                    }
+                    Err(e) => {
+                        write_http_json(stream, "500 Internal Server Error", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
+                        return;
                     }
                 }
             }
@@ -521,10 +425,10 @@ fn handle_generate_request(
 
     for step in 0..max_gen {
         let next_tok = if step == 0 {
-            state.backend.sample_first(&mut sampler, &history)
+            state.engine.sample_current(&mut sampler, &history)
         } else {
             let prev = *gen_ids.last().unwrap();
-            state.backend.sample_next(prev, &mut sampler, &history)
+            state.engine.step_sample(prev, &mut sampler, &history)
         };
         let tok_id = match next_tok {
             Ok(id) => id,
@@ -592,9 +496,10 @@ fn handle_generate_request(
     }
 
     let tps = gen_ids.len() as f64 / dec_s.max(1e-6);
+    let metal_mb = state.engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0);
     eprintln!(
         "[semvm-serve] {} | prompt={} (reused={}) prefill={:.1}ms | gen={} tok ({:.2} t/s) | metal={:.1}MB",
-        path, prompt_ids.len(), lcp, prefill_ms, gen_ids.len(), tps, state.backend.metal_mb()
+        path, prompt_ids.len(), lcp, prefill_ms, gen_ids.len(), tps, metal_mb
     );
 
     if is_stream {
@@ -667,47 +572,30 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
     };
 
     let tok = BpeTokenizer::from_path(model_dir)?;
-    let backend = if !is_gguf && !cfg.force_universal && model_type == "qwen3_5_moe" {
-        LoadedBackend::Qwen35(Qwen35Engine::load(
-            model_dir,
-            Qwen35Options {
-                profile: cfg.profile.clone(),
-                ram_budget_gb: cfg.ram_budget_gb,
-                max_seq: cfg.ctx_size,
-                use_spectral_head: cfg.use_spectral,
-                io_threads: 8,
-            },
-        )?)
-    } else if !is_gguf && !cfg.force_universal && model_type == "qwen2" && matches!(cfg.kv_mode, KvCacheMode::Fp32) {
-        LoadedBackend::Qwen2(Qwen2Engine::load(
-            model_dir,
-            Qwen2Options {
-                max_seq: cfg.ctx_size,
-                sparse_alpha: cfg.sparse_alpha,
-                use_spectral_head: cfg.use_spectral,
-            },
-        )?)
-    } else {
-        LoadedBackend::Universal(UniversalEngine::load(
-            model_dir,
-            UniversalOptions {
-                max_seq: cfg.ctx_size,
-                sparse_alpha: cfg.sparse_alpha,
-                use_spectral_head: cfg.use_spectral,
-                slab_manifest: None,
-                kv_mode: cfg.kv_mode,
-            },
-        )?)
-    };
+    let engine = UniversalEngine::load(
+        model_dir,
+        UniversalOptions {
+            max_seq: cfg.ctx_size,
+            sparse_alpha: cfg.sparse_alpha,
+            use_spectral_head: cfg.use_spectral,
+            slab_manifest: None,
+            kv_mode: cfg.kv_mode,
+            profile: cfg.profile.clone(),
+            ram_budget_gb: cfg.ram_budget_gb,
+            io_threads: 8,
+        },
+    )?;
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {}: {}", addr, e))?;
+    let metal_mb = engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0);
     println!("=== semvm-native HTTP Server Ready (OpenAI + Ollama API + SemVM Tool-Calling) ===");
     println!("  Listening    : http://{}", addr);
     println!("  Model        : {} ({})", model_name, model_type);
+    println!("  Profile      : {} | KV={}", engine.active_profile, engine.active_kv_mode.name());
     println!("  Chat Template: {}", if tok.chat_template.is_some() { "Native Jinja2 AST" } else { "Family fallback" });
-    println!("  Context Win  : {} tokens (Prefix KV-Cache Reuse ON)", cfg.ctx_size);
-    println!("  Metal RAM    : {:.1} MB", backend.metal_mb());
+    println!("  Context Win  : {} tokens (Prefix KV-Cache Reuse {})", cfg.ctx_size, if engine.has_recurrent_layers() { "Reset-on-Diverge" } else { "ON" });
+    println!("  Metal RAM    : {:.1} MB", metal_mb);
     println!("  Endpoints    : /v1/chat/completions (incl. tools), /v1/completions, /v1/models, /api/chat, /api/generate, /api/tags, /health");
 
     let mut state = ServerState {
@@ -716,7 +604,7 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
         ctx_size: cfg.ctx_size,
         tok,
         trie: None,
-        backend,
+        engine,
         cached_tokens: Vec::new(),
         total_requests: 0,
         total_gen_tokens: 0,
@@ -742,8 +630,8 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
                     json_escape(&state.model_name),
                     json_escape(&state.model_type),
                     state.ctx_size,
-                    state.backend.kv_len(),
-                    state.backend.metal_mb(),
+                    state.engine.kv_len,
+                    state.engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0),
                     process_rss_bytes() as f64 / (1024.0 * 1024.0),
                     state.total_requests,
                     state.total_gen_tokens

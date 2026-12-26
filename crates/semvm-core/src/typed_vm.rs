@@ -1792,3 +1792,122 @@ impl TypedPipeVM {
 fn is_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r')
 }
+
+/// Parse a line-based `TypedPipeVM` schema spec into an `EnvSchema`.
+pub fn parse_schema_spec(spec: &str) -> Result<Arc<EnvSchema>, String> {
+    let mut builder = EnvSchema::builder();
+    let mut pending_newtypes: Vec<(String, String)> = Vec::new();
+    let mut pending_structs: Vec<(TypeId, Vec<(String, String)>)> = Vec::new();
+    let mut pending_fns: Vec<(String, Vec<String>, String)> = Vec::new();
+    let mut pending_vars: Vec<(String, String)> = Vec::new();
+    let mut goal_name: Option<String> = None;
+
+    for raw_line in spec.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        match parts[0] {
+            "NEWTYPE" => {
+                if parts.len() != 3 {
+                    return Err(format!("NEWTYPE requires Name BaseType: {}", line));
+                }
+                pending_newtypes.push((parts[1].to_string(), parts[2].to_string()));
+            }
+            "STRUCT" => {
+                if parts.len() < 2 {
+                    return Err("STRUCT requires a name".into());
+                }
+                let ty = builder.declare_struct(parts[1]);
+                let mut fields = Vec::new();
+                for &fp in &parts[2..] {
+                    let Some((fname, fty)) = fp.split_once(':') else {
+                        return Err(format!("invalid field spec '{}', expected name:Type", fp));
+                    };
+                    fields.push((fname.to_string(), fty.to_string()));
+                }
+                pending_structs.push((ty, fields));
+            }
+            "FN" => {
+                let arrow_pos = parts
+                    .iter()
+                    .position(|&p| p == "->")
+                    .ok_or_else(|| format!("FN missing '->': {}", line))?;
+                if arrow_pos < 2 || arrow_pos + 1 >= parts.len() {
+                    return Err(format!("malformed FN line: {}", line));
+                }
+                let fname = parts[1].to_string();
+                let params: Vec<String> = parts[2..arrow_pos]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                let ret = parts[arrow_pos + 1].to_string();
+                pending_fns.push((fname, params, ret));
+            }
+            "VAR" => {
+                if parts.len() != 3 {
+                    return Err(format!("VAR requires name and Type: {}", line));
+                }
+                pending_vars.push((parts[1].to_string(), parts[2].to_string()));
+            }
+            "GOAL" => {
+                if parts.len() != 2 {
+                    return Err(format!("GOAL requires a Type: {}", line));
+                }
+                goal_name = Some(parts[1].to_string());
+            }
+            other => return Err(format!("unknown directive '{}'", other)),
+        }
+    }
+
+    fn resolve_ty(builder: &mut EnvSchemaBuilder, name: &str) -> Result<TypeId, String> {
+        match name {
+            "Int" => Ok(builder.int()),
+            "Float" => Ok(builder.float()),
+            "Bool" => Ok(builder.bool()),
+            "Str" => Ok(builder.str()),
+            _ => {
+                if let Some(inner) = name.strip_prefix("List<").and_then(|s| s.strip_suffix('>')) {
+                    let inner_ty = resolve_ty(builder, inner)?;
+                    Ok(builder.list_of(inner_ty))
+                } else {
+                    Ok(builder.declare_struct(name))
+                }
+            }
+        }
+    }
+
+    for (nt_name, base_name) in pending_newtypes {
+        let base_ty = resolve_ty(&mut builder, &base_name)?;
+        builder.declare_newtype(&nt_name, base_ty);
+    }
+
+    for (sty, fields) in pending_structs {
+        let mut resolved = Vec::new();
+        for (fname, fty_name) in fields {
+            let fty = resolve_ty(&mut builder, &fty_name)?;
+            resolved.push((fname, fty));
+        }
+        let borrowed: Vec<(&str, TypeId)> = resolved.iter().map(|(n, t)| (n.as_str(), *t)).collect();
+        builder.define_struct_fields(sty, borrowed);
+    }
+
+    for (fname, params, ret_name) in pending_fns {
+        let mut p_ids = Vec::with_capacity(params.len());
+        for p in params {
+            p_ids.push(resolve_ty(&mut builder, &p)?);
+        }
+        let r_id = resolve_ty(&mut builder, &ret_name)?;
+        builder.add_function(&fname, p_ids, r_id);
+    }
+
+    for (vname, vty_name) in pending_vars {
+        let vty = resolve_ty(&mut builder, &vty_name)?;
+        builder.add_var(&vname, vty);
+    }
+
+    let goal_str = goal_name.ok_or_else(|| "missing GOAL directive".to_string())?;
+    let goal_ty = resolve_ty(&mut builder, &goal_str)?;
+    Ok(builder.build(goal_ty))
+}

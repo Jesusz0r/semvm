@@ -1,6 +1,6 @@
-//! `semvm-native` — Pure Rust + Apple Silicon Metal Universal Local AI Runtime.
+//! `semvm-native` — 100% Model-Agnostic Pure Rust + Apple Silicon Metal AI Engine.
 //! Zero Python, Zero MLX, Zero external Rust crates at runtime.
-//! Supports Dense models (`Qwen2.5-Coder-1.5B`) AND Beyond-RAM MoE models (`Qwen3.5-35B-A3B`).
+//! Runs ANY modern Dense, MoE, or Hybrid Linear-Attention checkpoint (Safetensors MLX OR GGUF).
 
 mod compiler;
 mod gguf;
@@ -9,8 +9,6 @@ mod json;
 mod memory;
 mod metal;
 mod nvme_arena;
-mod qwen2;
-mod qwen35;
 mod safetensors;
 mod sampler;
 mod server;
@@ -22,14 +20,14 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use semvm_core::sql_vm::SqlVM;
+use semvm_core::tool_vm::ToolCallVM;
 
 use crate::compiler::compile_moe_slab_native;
 use crate::json::Json;
 use crate::memory::PersistentMemoryStore;
 use crate::metal::{host_physical_ram_bytes, process_rss_bytes, MetalCtx};
-use crate::qwen2::{Qwen2Engine, Qwen2Options};
-use crate::qwen35::{plan_qwen35_profile, Qwen35Engine, Qwen35Options};
-use crate::server::{run_server, ServeConfig};
+use crate::nvme_arena::plan_slab_profile;
+use crate::server::{extract_tool_call_json, parse_tool_specs, run_server, ServeConfig};
 use crate::sqlite::{sqlite_version, SqliteDb};
 use crate::tokenizer::BpeTokenizer;
 use crate::universal::{KvCacheMode, ModelSpec, UniversalEngine, UniversalOptions};
@@ -50,22 +48,23 @@ const HELD_OUT_DIJKSTRA: &str = "def dijkstra(graph, start):
     return dist
 ";
 
-const CODE_PROMPT_35B: &str = "Write a concise, bug-free Python function `dijkstra(graph, start)` using `heapq` that returns shortest distances from `start` to all reachable nodes. Output only code:\n```python\n";
+const CODE_PROMPT: &str = "Write a concise, bug-free Python function `dijkstra(graph, start)` using `heapq` that returns shortest distances from `start` to all reachable nodes. Output only code:\n```python\n";
 
 fn print_usage() {
     eprintln!(
-        "semvm-native v1.0.0 — Pure Rust + Apple Metal AI Engine (Zero Python / Zero MLX)
+        "semvm-native v1.0.0 — Pure Rust + Apple Metal Universal AI Engine (Zero Python / Zero MLX)
 
 USAGE:
-  semvm-native inspect [model_dir]
-  semvm-native compile <model_dir> --mode rht_q2|rht_q3|q4
-  semvm-native serve   <model_dir> [--host 127.0.0.1] [--port 8080] [--ctx-size 4096] [--kv-cache auto|fp32|fp16|q8|rht4|rht2] [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--sparse-alpha F] [--no-spectral] [--universal]
-  semvm-native run     <model_dir> --prompt <text> [--max-tokens N] [--ctx-size N] [--kv-cache auto|fp32|fp16|q8|rht4|rht2] [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--sparse-alpha F] [--no-spectral] [--universal] [--chat]
-  semvm-native kv-bench <model_dir> [--ctx-size 4096] [--kv-cache fp16,q8,rht4,rht2] [--niah-len 2048]
-  semvm-native parity  <model_dir> --prompt <text> [--max-tokens N]
-  semvm-native sql     <model_dir> [--db <path.db>] --question <text> [--max-tokens N]
-  semvm-native memory  <store_base> <write key val | recall key | bench N>
-  semvm-native bench   <model_dir> [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--max-tokens N] [--ppl] [--no-spectral]
+  semvm-native inspect    [model_path]
+  semvm-native compile    <model_dir> --mode rht_q2|rht_q3|q4
+  semvm-native serve      <model_path> [--host 127.0.0.1] [--port 8080] [--ctx-size 4096] [--kv-cache auto|fp32|fp16|q8|rht4|rht2] [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--sparse-alpha F] [--no-spectral]
+  semvm-native run        <model_path> --prompt <text> [--max-tokens N] [--ctx-size N] [--kv-cache auto|fp32|fp16|q8|rht4|rht2] [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--sparse-alpha F] [--no-spectral] [--chat]
+  semvm-native kv-bench   <model_path> [--ctx-size 4096] [--kv-cache fp16,q8,rht4,rht2] [--niah-len 2048]
+  semvm-native tool-bench <model_path> [--ctx-size 2048] [--kv-cache rht4]
+  semvm-native parity     <model_path> --prompt <text> [--max-tokens N]
+  semvm-native sql        <model_path> [--db <path.db>] --question <text> [--max-tokens N]
+  semvm-native memory     <store_base> <write key val | recall key | bench N>
+  semvm-native bench      <model_path> [--profile auto|fast|quality|exact|stream_q2|stream_q4] [--ram-budget GB] [--ctx-size N] [--kv-cache auto|fp32|fp16|q8|rht4|rht2] [--sparse-alpha F] [--max-tokens N] [--ppl] [--no-spectral]
 "
     );
 }
@@ -90,7 +89,7 @@ fn detect_model_type(path: &Path) -> Result<String, String> {
     let j = Json::parse(&txt)?;
     Ok(j.get("model_type")
         .and_then(|x| x.as_str())
-        .unwrap_or("qwen2")
+        .unwrap_or("generic")
         .to_string())
 }
 
@@ -131,14 +130,11 @@ fn cmd_inspect(model_dir: Option<&Path>) -> Result<(), String> {
         println!("  Architecture     : {}", mtype);
         println!("  Checkpoint Size  : {:.2} GB", model_gb);
         println!("  Safe Budget (85%): {:.2} GB", safe_budget);
-        if mtype == "qwen3_5_moe" {
-            if let Ok((_, _, plan)) = plan_qwen35_profile(dir, info.working_set_bytes, "auto", None)
-            {
-                println!("  Auto Plan (Host) : {}", plan);
-            }
+        if let Ok((_, _, plan)) = plan_slab_profile(dir, info.working_set_bytes, "auto", None) {
+            println!("  Auto Slab Plan   : {}", plan);
             for sim_gb in [24u64, 64, 128] {
                 let sim_ws = (sim_gb as f64 * 0.74 * 1024.0 * 1024.0 * 1024.0) as u64;
-                if let Ok((_, _, p)) = plan_qwen35_profile(dir, sim_ws, "auto", None) {
+                if let Ok((_, _, p)) = plan_slab_profile(dir, sim_ws, "auto", None) {
                     println!("    Scale ({:>3} GB) : {}", sim_gb, p);
                 }
             }
@@ -146,7 +142,7 @@ fn cmd_inspect(model_dir: Option<&Path>) -> Result<(), String> {
             let mode = if model_gb <= safe_budget * 0.65 {
                 "RESIDENT_FULL (fits comfortably in Metal working set)"
             } else {
-                "BEYOND_RAM_HYBRID"
+                "RESIDENT_COMPRESSED_KV (fits in Metal working set with Centered-RHT-KV)"
             };
             println!("  Auto Plan        : {}", mode);
         }
@@ -156,195 +152,69 @@ fn cmd_inspect(model_dir: Option<&Path>) -> Result<(), String> {
 
 fn cmd_run(args: &[String]) -> Result<(), String> {
     if args.len() < 3 {
-        return Err("missing <model_dir>".into());
+        return Err("missing <model_path>".into());
     }
     let dir = PathBuf::from(&args[2]);
-    let mtype = detect_model_type(&dir)?;
-    let prompt_raw = arg_val(args, "--prompt").unwrap_or_else(|| {
-        if mtype == "qwen3_5_moe" {
-            CODE_PROMPT_35B.to_string()
-        } else {
-            "def dijkstra(graph, start):\n".to_string()
-        }
-    });
+    let prompt_raw = arg_val(args, "--prompt")
+        .unwrap_or_else(|| "def dijkstra(graph, start):\n".to_string());
     let max_tokens: usize = arg_val(args, "--max-tokens")
         .and_then(|s| s.parse().ok())
         .unwrap_or(96);
-    let use_spectral = !has_flag(args, "--no-spectral");
-    let use_chat = has_flag(args, "--chat");
-
-    let t_start = Instant::now();
-    let tok = BpeTokenizer::from_path(&dir)?;
-
-    if mtype == "qwen3_5_moe" {
-        let profile = arg_val(args, "--profile").unwrap_or_else(|| "auto".into());
-        let ram_budget_gb = arg_val(args, "--ram-budget").and_then(|s| s.parse::<f64>().ok());
-        let mut engine = Qwen35Engine::load(
-            &dir,
-            Qwen35Options {
-                profile,
-                ram_budget_gb,
-                max_seq: 1024,
-                use_spectral_head: use_spectral,
-                io_threads: 8,
-            },
-        )?;
-        let prompt = if use_chat {
-            tok.format_chat("You are a concise expert assistant.", &prompt_raw, true)
-        } else {
-            prompt_raw
-        };
-        let ids = tok.encode(&prompt);
-        let tp = Instant::now();
-        engine.prefill(&ids)?;
-        let prefill_ms = tp.elapsed().as_secs_f64() * 1000.0;
-
-        engine.arena.reset_stats();
-        let td = Instant::now();
-        let mut out_ids = Vec::with_capacity(max_tokens);
-        let mut next_tok = engine.current_greedy()?;
-        out_ids.push(next_tok);
-        for _ in 1..max_tokens {
-            if tok.is_eos(next_tok) {
-                break;
-            }
-            next_tok = engine.step_greedy(next_tok)?;
-            out_ids.push(next_tok);
-        }
-        let dec_s = td.elapsed().as_secs_f64();
-        let st = engine.arena_stats();
-        println!("{}", tok.decode(&out_ids, true));
-        let hit_pct = if st.hits + st.misses > 0 {
-            st.hits as f64 * 100.0 / (st.hits + st.misses) as f64
-        } else {
-            100.0
-        };
-        let nvme_gbs = if st.nvme_ns > 0 {
-            (st.nvme_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) / (st.nvme_ns as f64 / 1e9)
-        } else {
-            0.0
-        };
-        eprintln!(
-            "\n[semvm-native 35B] profile={} | load={:.2}s | prefill={} tok ({:.1}ms, {:.1} t/s) | decode={} tok ({:.2} t/s) | spectral={} | hit={:.1}% (pf={}) | nvme={:.2} GB/s | metal={:.2} GB | rss={:.2} GB | total={:.2}s",
-            engine.active_profile,
-            engine.load_ms / 1000.0,
-            ids.len(),
-            prefill_ms,
-            ids.len() as f64 / (prefill_ms / 1000.0).max(1e-6),
-            out_ids.len(),
-            out_ids.len() as f64 / dec_s.max(1e-6),
-            engine.has_spectral(),
-            hit_pct,
-            st.prefetch_hits,
-            nvme_gbs,
-            engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-            process_rss_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-            t_start.elapsed().as_secs_f64(),
-        );
-        return Ok(());
-    }
-
+    let ctx_size: usize = arg_val(args, "--ctx-size")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2048);
+    let sparse_alpha: f32 = arg_val(args, "--sparse-alpha")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let profile = arg_val(args, "--profile").unwrap_or_else(|| "auto".into());
+    let ram_budget_gb = arg_val(args, "--ram-budget").and_then(|s| s.parse::<f64>().ok());
+    let slab_opt = arg_val(args, "--slab-manifest").map(PathBuf::from);
     let kv_mode = if let Some(km) = arg_val(args, "--kv-cache") {
         KvCacheMode::parse(&km)?
     } else {
         KvCacheMode::Auto
     };
-    let use_universal = has_flag(args, "--universal")
-        || arg_val(args, "--kv-cache").is_some()
-        || (mtype != "qwen2" && mtype != "qwen3_5_moe");
-    if use_universal {
-        let ctx_size: usize = arg_val(args, "--ctx-size").and_then(|s| s.parse().ok()).unwrap_or(2048);
-        let sparse_alpha: f32 = arg_val(args, "--sparse-alpha").and_then(|s| s.parse().ok()).unwrap_or(0.0);
-        let slab_opt = arg_val(args, "--slab-manifest").map(PathBuf::from);
-        let mut engine = UniversalEngine::load(
-            &dir,
-            UniversalOptions {
-                max_seq: ctx_size,
-                sparse_alpha,
-                use_spectral_head: use_spectral,
-                slab_manifest: slab_opt,
-                kv_mode,
-            },
-        )?;
-        let prompt = if use_chat {
-            let msgs = vec![
-                Json::parse("{\"role\":\"system\",\"content\":\"You are a concise expert assistant.\"}")?,
-                Json::parse(&format!("{{\"role\":\"user\",\"content\":{}}}", crate::jinja::Val::Str(prompt_raw.clone()).to_json_string()))?,
-            ];
-            tok.apply_chat_template(&msgs, None, true, false)
-        } else {
-            prompt_raw
-        };
-        let ids = tok.encode(&prompt);
-        let tp = Instant::now();
-        engine.prefill(&ids)?;
-        let prefill_ms = tp.elapsed().as_secs_f64() * 1000.0;
-        let td = Instant::now();
-        let logits = engine.current_full_logits()?;
-        let mut next_tok = logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i as u32)
-            .unwrap_or(0);
-        let mut out_ids = vec![next_tok];
-        for _ in 1..max_tokens {
-            if tok.is_eos(next_tok) {
-                break;
-            }
-            next_tok = engine.step_greedy(next_tok)?;
-            out_ids.push(next_tok);
-        }
-        let dec_s = td.elapsed().as_secs_f64();
-        println!("{}", tok.decode(&out_ids, true));
-        eprintln!(
-            "\n[semvm-native universal] type={} | kv={} ({:.1}MB) | load={:.1}ms | prefill={} tok ({:.1}ms, {:.1} t/s) | decode={} tok ({:.2} t/s) | spectral={} | sparse_a={:.2} | metal={:.1}MB | rss={:.1}MB",
-            engine.spec.model_type,
-            engine.active_kv_mode.name(),
-            engine.kv_cache_bytes as f64 / (1024.0 * 1024.0),
-            engine.load_ms,
-            ids.len(),
-            prefill_ms,
-            ids.len() as f64 / (prefill_ms / 1000.0).max(1e-6),
-            out_ids.len(),
-            out_ids.len() as f64 / dec_s.max(1e-6),
-            engine.has_spectral(),
-            sparse_alpha,
-            engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0),
-            process_rss_bytes() as f64 / (1024.0 * 1024.0),
-        );
-        return Ok(());
-    }
+    let use_spectral = !has_flag(args, "--no-spectral");
+    let use_chat = has_flag(args, "--chat");
 
-    // Default fast-path: Dense Qwen2 (with Layer 1 Adaptive-RMS + SpectralLMHead)
-    let ctx_size: usize = arg_val(args, "--ctx-size").and_then(|s| s.parse().ok()).unwrap_or(2048);
-    let sparse_alpha: f32 = arg_val(args, "--sparse-alpha")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0.0);
-    let mut engine = Qwen2Engine::load(
+    let t_start = Instant::now();
+    let tok = BpeTokenizer::from_path(&dir)?;
+    let mut engine = UniversalEngine::load(
         &dir,
-        Qwen2Options {
+        UniversalOptions {
             max_seq: ctx_size,
             sparse_alpha,
             use_spectral_head: use_spectral,
+            slab_manifest: slab_opt,
+            kv_mode,
+            profile,
+            ram_budget_gb,
+            io_threads: 8,
         },
     )?;
 
     let prompt = if use_chat {
-        tok.format_chat("You are a concise expert assistant.", &prompt_raw, false)
+        let msgs = vec![
+            Json::parse("{\"role\":\"system\",\"content\":\"You are a concise expert assistant.\"}")?,
+            Json::parse(&format!(
+                "{{\"role\":\"user\",\"content\":{}}}",
+                crate::jinja::Val::Str(prompt_raw).to_json_string()
+            ))?,
+        ];
+        tok.apply_chat_template(&msgs, None, true, false)
     } else {
         prompt_raw
     };
     let ids = tok.encode(&prompt);
 
-    let t_prefill = Instant::now();
+    let tp = Instant::now();
     engine.prefill(&ids)?;
-    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+    let prefill_ms = tp.elapsed().as_secs_f64() * 1000.0;
 
-    let t_dec = Instant::now();
-    let mut out_ids = Vec::with_capacity(max_tokens);
+    engine.reset_arena_stats();
+    let td = Instant::now();
     let mut next_tok = engine.current_greedy()?;
-    out_ids.push(next_tok);
+    let mut out_ids = vec![next_tok];
     for _ in 1..max_tokens {
         if tok.is_eos(next_tok) {
             break;
@@ -352,10 +222,14 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         next_tok = engine.step_greedy(next_tok)?;
         out_ids.push(next_tok);
     }
-    let dec_s = t_dec.elapsed().as_secs_f64();
+    let dec_s = td.elapsed().as_secs_f64();
     println!("{}", tok.decode(&out_ids, true));
     eprintln!(
-        "\n[semvm-native] load={:.1}ms | prefill={} tok ({:.1}ms, {:.1} t/s) | decode={} tok ({:.2} t/s) | spectral={} | sparse_a={:.2} | metal={:.1}MB | peak_rss={:.1}MB | total={:.1}ms",
+        "\n[semvm-native] type={} | profile={} | kv={} ({:.1}MB) | load={:.1}ms | prefill={} tok ({:.1}ms, {:.1} t/s) | decode={} tok ({:.2} t/s) | spectral={} | sparse_a={:.2} | metal={:.1}MB | rss={:.1}MB | total={:.2}s",
+        engine.spec.model_type,
+        engine.active_profile,
+        engine.active_kv_mode.name(),
+        engine.kv_cache_bytes as f64 / (1024.0 * 1024.0),
         engine.load_ms,
         ids.len(),
         prefill_ms,
@@ -366,14 +240,14 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         sparse_alpha,
         engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0),
         process_rss_bytes() as f64 / (1024.0 * 1024.0),
-        t_start.elapsed().as_secs_f64() * 1000.0,
+        t_start.elapsed().as_secs_f64(),
     );
     Ok(())
 }
 
 fn cmd_parity(args: &[String]) -> Result<(), String> {
     if args.len() < 3 {
-        return Err("missing <model_dir>".into());
+        return Err("missing <model_path>".into());
     }
     let dir = PathBuf::from(&args[2]);
     let prompt = arg_val(args, "--prompt")
@@ -382,16 +256,21 @@ fn cmd_parity(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(32);
 
-    let tok = BpeTokenizer::from_dir(&dir)?;
+    let tok = BpeTokenizer::from_path(&dir)?;
     let ids = tok.encode(&prompt);
     println!("PROMPT_IDS={:?}", ids);
 
-    let mut engine = Qwen2Engine::load(
+    let mut engine = UniversalEngine::load(
         &dir,
-        Qwen2Options {
+        UniversalOptions {
             max_seq: 1024,
             sparse_alpha: 0.0,
             use_spectral_head: false,
+            slab_manifest: None,
+            kv_mode: KvCacheMode::Fp32,
+            profile: "auto".into(),
+            ram_budget_gb: None,
+            io_threads: 8,
         },
     )?;
 
@@ -416,7 +295,7 @@ fn cmd_parity(args: &[String]) -> Result<(), String> {
 
 fn cmd_sql(args: &[String]) -> Result<(), String> {
     if args.len() < 3 {
-        return Err("missing <model_dir>".into());
+        return Err("missing <model_path>".into());
     }
     let dir = PathBuf::from(&args[2]);
     let db_path = arg_val(args, "--db");
@@ -440,22 +319,30 @@ fn cmd_sql(args: &[String]) -> Result<(), String> {
     };
 
     let (spec, schema) = db.introspect_schema()?;
-    let tok = BpeTokenizer::from_dir(&dir)?;
-    let mut engine = Qwen2Engine::load(
+    let tok = BpeTokenizer::from_path(&dir)?;
+    let mut engine = UniversalEngine::load(
         &dir,
-        Qwen2Options {
+        UniversalOptions {
             max_seq: 1024,
             sparse_alpha: 0.60,
             use_spectral_head: true,
+            slab_manifest: None,
+            kv_mode: KvCacheMode::Auto,
+            profile: "auto".into(),
+            ram_budget_gb: None,
+            io_threads: 8,
         },
     )?;
-    let trie = tok.build_trie(engine.cfg.vocab_size);
+    let trie = tok.build_trie(engine.spec.vocab_size);
 
-    let prompt = tok.format_chat(
-        "Output ONLY a single valid SQLite SELECT query ending with ';'. No markdown.",
-        &format!("Schema:\n{}\nQuestion: {}", spec, question),
-        false,
-    );
+    let msgs = vec![
+        Json::parse("{\"role\":\"system\",\"content\":\"Output ONLY a single valid SQLite SELECT query ending with ';'. No markdown.\"}")?,
+        Json::parse(&format!(
+            "{{\"role\":\"user\",\"content\":{}}}",
+            crate::jinja::Val::Str(format!("Schema:\n{}\nQuestion: {}", spec, question)).to_json_string()
+        ))?,
+    ];
+    let prompt = tok.apply_chat_template(&msgs, None, true, false);
     let pids = tok.encode(&prompt);
     let vm = SqlVM::new(schema);
     let (out_ids, st) = engine.generate_sql(&pids, vm, &trie, max_tokens)?;
@@ -564,206 +451,105 @@ fn cmd_memory(args: &[String]) -> Result<(), String> {
 
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     if args.len() < 3 {
-        return Err("missing <model_dir>".into());
+        return Err("missing <model_path>".into());
     }
     let dir = PathBuf::from(&args[2]);
-    let mtype = detect_model_type(&dir)?;
     let max_tokens: usize = arg_val(args, "--max-tokens")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(if mtype == "qwen3_5_moe" { 64 } else { 128 });
+        .unwrap_or(64);
+    let ctx_size: usize = arg_val(args, "--ctx-size")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2048);
+    let profile = arg_val(args, "--profile").unwrap_or_else(|| "auto".into());
+    let ram_budget_gb = arg_val(args, "--ram-budget").and_then(|s| s.parse::<f64>().ok());
+    let sparse_alpha: f32 = arg_val(args, "--sparse-alpha")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let use_spectral = !has_flag(args, "--no-spectral");
+    let do_ppl = has_flag(args, "--ppl");
+    let slab_opt = arg_val(args, "--slab-manifest").map(PathBuf::from);
+    let kv_mode = if let Some(km) = arg_val(args, "--kv-cache") {
+        KvCacheMode::parse(&km)?
+    } else {
+        KvCacheMode::Auto
+    };
+
     let tok = BpeTokenizer::from_path(&dir)?;
+    let mut engine = UniversalEngine::load(
+        &dir,
+        UniversalOptions {
+            max_seq: ctx_size,
+            sparse_alpha,
+            use_spectral_head: use_spectral,
+            slab_manifest: slab_opt,
+            kv_mode,
+            profile,
+            ram_budget_gb,
+            io_threads: 8,
+        },
+    )?;
 
-    if mtype == "qwen3_5_moe" {
-        let profile = arg_val(args, "--profile").unwrap_or_else(|| "fast".into());
-        let ram_budget_gb = arg_val(args, "--ram-budget").and_then(|s| s.parse::<f64>().ok());
-        let use_spectral = !has_flag(args, "--no-spectral");
-        let do_ppl = has_flag(args, "--ppl");
+    let ppl_val = if do_ppl {
+        let ppl_ids = tok.encode(HELD_OUT_DIJKSTRA);
+        Some(engine.eval_ppl(&ppl_ids)?)
+    } else {
+        None
+    };
 
-        let mut engine = Qwen35Engine::load(
-            &dir,
-            Qwen35Options {
-                profile: profile.clone(),
-                ram_budget_gb,
-                max_seq: 1024,
-                use_spectral_head: use_spectral,
-                io_threads: 8,
-            },
-        )?;
+    engine.reset_state();
+    let prompt_ids = tok.encode(CODE_PROMPT);
+    engine.reset_arena_stats();
+    let tp = Instant::now();
+    engine.prefill(&prompt_ids)?;
+    let prefill_s = tp.elapsed().as_secs_f64();
 
-        let ppl_val = if do_ppl {
-            let ppl_ids = tok.encode(HELD_OUT_DIJKSTRA);
-            Some(engine.eval_ppl(&ppl_ids)?)
-        } else {
-            None
-        };
-
-        // Benchmark real Dijkstra code generation!
-        engine.reset_state();
-        let prompt_ids = tok.encode(CODE_PROMPT_35B);
-        engine.arena.reset_stats();
-        let tp = Instant::now();
-        engine.prefill(&prompt_ids)?;
-        let prefill_s = tp.elapsed().as_secs_f64();
-
-        engine.arena.reset_stats();
-        let td = Instant::now();
-        let mut gen = Vec::with_capacity(max_tokens);
-        let mut next_tok = engine.current_greedy()?;
-        gen.push(next_tok);
-        for _ in 1..max_tokens {
-            if tok.is_eos(next_tok) {
-                break;
-            }
-            next_tok = engine.step_greedy(next_tok)?;
-            gen.push(next_tok);
+    engine.reset_arena_stats();
+    let td = Instant::now();
+    let mut next_tok = engine.current_greedy()?;
+    let mut gen = vec![next_tok];
+    for _ in 1..max_tokens {
+        if tok.is_eos(next_tok) {
+            break;
         }
-        let dec_s = td.elapsed().as_secs_f64();
-        let st = engine.arena_stats();
-        let hit_pct = if st.hits + st.misses > 0 {
-            st.hits as f64 * 100.0 / (st.hits + st.misses) as f64
-        } else {
-            100.0
-        };
-        let nvme_gbs = if st.nvme_ns > 0 {
-            (st.nvme_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) / (st.nvme_ns as f64 / 1e9)
-        } else {
-            0.0
-        };
+        next_tok = engine.step_greedy(next_tok)?;
+        gen.push(next_tok);
+    }
+    let dec_s = td.elapsed().as_secs_f64();
 
-        println!("=== Qwen3.5-35B-A3B Native Benchmark ({}) ===", engine.active_profile);
-        println!("  Cold Load        : {:.2} s", engine.load_ms / 1000.0);
-        println!("  Metal Allocated  : {:.2} GB", engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0 * 1024.0));
-        println!("  Peak RSS         : {:.2} GB", process_rss_bytes() as f64 / (1024.0 * 1024.0 * 1024.0));
-        println!("  Prefill          : {} tok in {:.2} s ({:.2} t/s)", prompt_ids.len(), prefill_s, prompt_ids.len() as f64 / prefill_s.max(1e-6));
-        println!("  Decode           : {} tok in {:.2} s ({:.2} t/s)", gen.len(), dec_s, gen.len() as f64 / dec_s.max(1e-6));
-        println!("  SpectralLMHead   : {}", engine.has_spectral());
-        if !engine.arena.is_resident {
+    println!("=== Universal Native Benchmark ({} | {}) ===", engine.spec.model_type, engine.active_profile);
+    println!("  Cold Load        : {:.2} s", engine.load_ms / 1000.0);
+    println!("  KV-Cache         : {} ({:.1} MB)", engine.active_kv_mode.name(), engine.kv_cache_bytes as f64 / (1024.0 * 1024.0));
+    println!("  Metal Allocated  : {:.2} GB", engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0 * 1024.0));
+    println!("  Peak RSS         : {:.2} GB", process_rss_bytes() as f64 / (1024.0 * 1024.0 * 1024.0));
+    println!("  Prefill          : {} tok in {:.2} s ({:.2} t/s)", prompt_ids.len(), prefill_s, prompt_ids.len() as f64 / prefill_s.max(1e-6));
+    println!("  Decode           : {} tok in {:.2} s ({:.2} t/s)", gen.len(), dec_s, gen.len() as f64 / dec_s.max(1e-6));
+    println!("  SpectralLMHead   : {} | Adaptive-RMS alpha: {:.2}", engine.has_spectral(), sparse_alpha);
+    if engine.is_streaming_arena() {
+        if let Some(st) = engine.arena_stats() {
+            let hit_pct = if st.hits + st.misses > 0 {
+                st.hits as f64 * 100.0 / (st.hits + st.misses) as f64
+            } else {
+                100.0
+            };
+            let nvme_gbs = if st.nvme_ns > 0 {
+                (st.nvme_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) / (st.nvme_ns as f64 / 1e9)
+            } else {
+                0.0
+            };
             println!("  Arena Cache Hit  : {:.1}% (hits={}, misses={}, prefetch_hits={})", hit_pct, st.hits, st.misses, st.prefetch_hits);
             println!("  NVMe Bandwidth   : {:.2} GB/s ({:.1} MB read)", nvme_gbs, st.nvme_bytes as f64 / (1024.0 * 1024.0));
         }
-        if let Some(ppl) = ppl_val {
-            println!("  Held-out PPL     : {:.4}", ppl);
-        }
-        println!("--- Generated Code ---\n{}", tok.decode(&gen, true));
-        return Ok(());
     }
-
-    if mtype != "qwen2" && mtype != "qwen3_5_moe" {
-        let ctx_size: usize = arg_val(args, "--ctx-size").and_then(|s| s.parse().ok()).unwrap_or(2048);
-        let sparse_alpha: f32 = arg_val(args, "--sparse-alpha").and_then(|s| s.parse().ok()).unwrap_or(0.0);
-        let use_spectral = !has_flag(args, "--no-spectral");
-        let do_ppl = has_flag(args, "--ppl");
-        let slab_opt = arg_val(args, "--slab-manifest").map(PathBuf::from);
-        let kv_mode = if let Some(km) = arg_val(args, "--kv-cache") {
-            KvCacheMode::parse(&km)?
-        } else {
-            KvCacheMode::Auto
-        };
-        let mut engine = UniversalEngine::load(
-            &dir,
-            UniversalOptions {
-                max_seq: ctx_size,
-                sparse_alpha,
-                use_spectral_head: use_spectral,
-                slab_manifest: slab_opt,
-                kv_mode,
-            },
-        )?;
-        let ppl_val = if do_ppl {
-            let ppl_ids = tok.encode(HELD_OUT_DIJKSTRA);
-            Some(engine.eval_ppl(&ppl_ids)?)
-        } else {
-            None
-        };
-        engine.reset_kv();
-        let prompt_ids = tok.encode(CODE_PROMPT_35B);
-        let tp = Instant::now();
-        engine.prefill(&prompt_ids)?;
-        let prefill_s = tp.elapsed().as_secs_f64();
-
-        let td = Instant::now();
-        let mut next_tok = {
-            let mut s = crate::sampler::Sampler::new(crate::sampler::SamplingParams {
-                temperature: 0.0,
-                repeat_penalty: 1.0,
-                ..Default::default()
-            });
-            engine.sample_current(&mut s, &prompt_ids)?
-        };
-        let mut gen = vec![next_tok];
-        for _ in 1..max_tokens {
-            if tok.is_eos(next_tok) {
-                break;
-            }
-            next_tok = engine.step_greedy(next_tok)?;
-            gen.push(next_tok);
-        }
-        let dec_s = td.elapsed().as_secs_f64();
-        println!("=== Universal Native Benchmark ({}) ===", engine.spec.model_type);
-        println!("  Cold Load        : {:.2} s", engine.load_ms / 1000.0);
-        println!("  Metal Allocated  : {:.2} GB", engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0 * 1024.0));
-        println!("  Peak RSS         : {:.2} GB", process_rss_bytes() as f64 / (1024.0 * 1024.0 * 1024.0));
-        println!("  Prefill          : {} tok in {:.2} s ({:.2} t/s)", prompt_ids.len(), prefill_s, prompt_ids.len() as f64 / prefill_s.max(1e-6));
-        println!("  Decode           : {} tok in {:.2} s ({:.2} t/s)", gen.len(), dec_s, gen.len() as f64 / dec_s.max(1e-6));
-        println!("  SpectralLMHead   : {} | Adaptive-RMS alpha: {:.2}", engine.has_spectral(), sparse_alpha);
-        if let Some(ppl) = ppl_val {
-            println!("  Held-out PPL     : {:.4}", ppl);
-        }
-        println!("--- Generated Code ---\n{}", tok.decode(&gen, true));
-        return Ok(());
+    if let Some(ppl) = ppl_val {
+        println!("  Held-out PPL     : {:.4}", ppl);
     }
-
-    let prompt = "def dijkstra(graph, start):\n    import heapq\n";
-    let ids = tok.encode(prompt);
-
-    for (label, alpha, spectral) in [
-        ("Native Dense Exact", 0.0f32, false),
-        ("Native + SpectralLMHead", 0.0f32, true),
-        ("Native + Full L1 (Adaptive-RMS 0.60 + Spectral)", 0.60f32, true),
-    ] {
-        let mut engine = Qwen2Engine::load(
-            &dir,
-            Qwen2Options {
-                max_seq: 1024,
-                sparse_alpha: alpha,
-                use_spectral_head: spectral,
-            },
-        )?;
-        engine.prefill(&ids)?;
-        let _ = engine.current_greedy()?;
-
-        engine.reset_kv();
-        let tp = Instant::now();
-        engine.prefill(&ids)?;
-        let prefill_ms = tp.elapsed().as_secs_f64() * 1000.0;
-
-        let td = Instant::now();
-        let mut tok_id = engine.current_greedy()?;
-        let mut count = 1usize;
-        for _ in 1..max_tokens {
-            tok_id = engine.step_greedy(tok_id)?;
-            count += 1;
-            if tok.is_eos(tok_id) {
-                break;
-            }
-        }
-        let dec_s = td.elapsed().as_secs_f64();
-        println!(
-            "{:<50} | load {:5.1}ms | prefill {:5.1}ms | decode {:6.2} t/s ({} tok) | metal {:6.1} MB",
-            label,
-            engine.load_ms,
-            prefill_ms,
-            count as f64 / dec_s,
-            count,
-            engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0),
-        );
-    }
+    println!("--- Generated Code ---\n{}", tok.decode(&gen, true));
     Ok(())
 }
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     if args.len() < 3 {
-        return Err("missing <model_dir> for serve".into());
+        return Err("missing <model_path> for serve".into());
     }
     let dir = PathBuf::from(&args[2]);
     let host = arg_val(args, "--host").unwrap_or_else(|| "127.0.0.1".into());
@@ -781,7 +567,6 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let ram_budget_gb = arg_val(args, "--ram-budget").and_then(|s| s.parse::<f64>().ok());
     let sparse_alpha: f32 = arg_val(args, "--sparse-alpha").and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let use_spectral = !has_flag(args, "--no-spectral");
-    let force_universal = has_flag(args, "--universal");
     run_server(
         &dir,
         ServeConfig {
@@ -793,9 +578,162 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             ram_budget_gb,
             sparse_alpha,
             use_spectral,
-            force_universal,
         },
     )
+}
+
+/// Pure-Rust End-to-End OpenAI Tool-Calling & Multi-Turn Prefix KV-Reuse Verification Suite.
+fn cmd_tool_bench(args: &[String]) -> Result<(), String> {
+    if args.len() < 3 {
+        return Err("usage: semvm-native tool-bench <model_path> [--ctx-size 2048] [--kv-cache rht4]".into());
+    }
+    let dir = PathBuf::from(&args[2]);
+    let ctx_size: usize = arg_val(args, "--ctx-size").and_then(|s| s.parse().ok()).unwrap_or(2048);
+    let kv_mode = if let Some(km) = arg_val(args, "--kv-cache") {
+        KvCacheMode::parse(&km)?
+    } else {
+        KvCacheMode::Rht4
+    };
+
+    let tools_json = Json::parse(
+        r#"[
+            {"type":"function","function":{"name":"get_weather","description":"Get weather forecast for a city","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"unit":{"type":"string","enum":["celsius","fahrenheit"]}},"required":["city","days"]}}},
+            {"type":"function","function":{"name":"transfer_funds","description":"Transfer money between accounts","parameters":{"type":"object","properties":{"from_account":{"type":"string"},"to_account":{"type":"string"},"amount":{"type":"number"},"urgent":{"type":"boolean"}},"required":["from_account","to_account","amount"]}}},
+            {"type":"function","function":{"name":"schedule_job","description":"Schedule a compute job","parameters":{"type":"object","properties":{"job_name":{"type":"string"},"priority":{"type":"string","enum":["low","medium","high"]},"retries":{"type":"integer"}},"required":["job_name","priority","retries"]}}}
+        ]"#,
+    )?;
+    let tools_arr = tools_json.as_arr().ok_or("tools must be array")?;
+    let specs = parse_tool_specs(tools_arr, None);
+
+    let cases: &[(&str, &str, &[(&str, &str)])] = &[
+        ("Check the 5-day weather in Tokyo in celsius.", "get_weather", &[("city", "str"), ("days", "int")]),
+        ("What's the 3-day forecast for Madrid in fahrenheit?", "get_weather", &[("city", "str"), ("days", "int")]),
+        ("Transfer 250.50 from checking to savings urgently.", "transfer_funds", &[("from_account", "str"), ("to_account", "str"), ("amount", "num")]),
+        ("Send 100 from ops to payroll, not urgent.", "transfer_funds", &[("from_account", "str"), ("to_account", "str"), ("amount", "num")]),
+        ("Schedule job nightly_backup with high priority and 3 retries.", "schedule_job", &[("job_name", "str"), ("priority", "str"), ("retries", "int")]),
+        ("Schedule job index_rebuild with low priority and 1 retry.", "schedule_job", &[("job_name", "str"), ("priority", "str"), ("retries", "int")]),
+    ];
+
+    let validate = |raw: &str, exp_name: &str, req: &[(&str, &str)]| -> (bool, String) {
+        let Some((name, args_str)) = extract_tool_call_json(raw) else {
+            return (false, "invalid JSON".into());
+        };
+        if name != exp_name {
+            return (false, format!("wrong tool {} != {}", name, exp_name));
+        }
+        let Ok(args_j) = Json::parse(&args_str) else {
+            return (false, "malformed arguments JSON".into());
+        };
+        for &(k, ty) in req {
+            let Some(v) = args_j.get(k) else {
+                return (false, format!("missing '{}'", k));
+            };
+            let ok = match ty {
+                "str" => matches!(v, Json::Str(_)),
+                "int" => matches!(v, Json::Num(x) if (*x - x.trunc()).abs() < 1e-9),
+                "num" => matches!(v, Json::Num(_)),
+                _ => true,
+            };
+            if !ok {
+                return (false, format!("bad type for '{}'", k));
+            }
+        }
+        if name == "get_weather" {
+            if let Some(u) = args_j.get("unit").and_then(|x| x.as_str()) {
+                if u != "celsius" && u != "fahrenheit" {
+                    return (false, format!("bad enum unit={}", u));
+                }
+            }
+        }
+        if name == "schedule_job" {
+            let p = args_j.get("priority").and_then(|x| x.as_str()).unwrap_or("");
+            if !matches!(p, "low" | "medium" | "high") {
+                return (false, format!("bad enum priority={}", p));
+            }
+        }
+        (true, format!("{}({})", name, args_str))
+    };
+
+    let tok = BpeTokenizer::from_path(&dir)?;
+    let mut engine = UniversalEngine::load(
+        &dir,
+        UniversalOptions {
+            max_seq: ctx_size,
+            sparse_alpha: 0.0,
+            use_spectral_head: false,
+            slab_manifest: None,
+            kv_mode,
+            profile: "auto".into(),
+            ram_budget_gb: None,
+            io_threads: 8,
+        },
+    )?;
+    let trie = tok.build_trie(engine.spec.vocab_size);
+    let (open_tag, close_tag) = if tok.has_token("<tool_call>") {
+        ("<tool_call>\n", "\n</tool_call>")
+    } else {
+        ("", "")
+    };
+
+    println!(
+        "=== Pure-Rust SemVM Tool-Calling Verification ({} | kv={}) ===",
+        engine.spec.model_type,
+        engine.active_kv_mode.name()
+    );
+    let mut free_ok = 0usize;
+    let mut vm_ok = 0usize;
+    for (idx, &(user_q, exp_name, req)) in cases.iter().enumerate() {
+        let msgs = vec![
+            Json::parse("{\"role\":\"system\",\"content\":\"You are a helpful assistant that calls tools accurately.\"}")?,
+            Json::parse(&format!(
+                "{{\"role\":\"user\",\"content\":{}}}",
+                crate::jinja::Val::Str(user_q.to_string()).to_json_string()
+            ))?,
+        ];
+        let prompt = tok.apply_chat_template(&msgs, Some(tools_arr), true, false);
+        let pids = tok.encode(&prompt);
+
+        // 1. Unconstrained greedy baseline
+        engine.reset_state();
+        engine.prefill(&pids)?;
+        let mut cur = engine.current_greedy()?;
+        let mut free_ids = vec![cur];
+        for _ in 1..96 {
+            if tok.is_eos(cur) { break; }
+            cur = engine.step_greedy(cur)?;
+            free_ids.push(cur);
+        }
+        let free_raw = tok.decode(&free_ids, false);
+        let (ok_f, _) = validate(&free_raw, exp_name, req);
+        if ok_f { free_ok += 1; }
+
+        // 2. Layer 3 SemVM ToolCallVM with O(1) kv_rewind!
+        engine.reset_state();
+        engine.prefill(&pids)?;
+        let vm = ToolCallVM::new(specs.clone(), open_tag, close_tag);
+        let (vm_ids, bt) = engine.generate_tool_call(vm, &trie, 96)?;
+        let vm_raw = tok.decode(&vm_ids, false);
+        let (ok_v, detail) = validate(&vm_raw, exp_name, req);
+        if ok_v { vm_ok += 1; }
+        println!(
+            "  Task {}: free={} | SemVM-ToolVM={} (bt={}) -> {}",
+            idx + 1,
+            if ok_f { "PASS" } else { "FAIL" },
+            if ok_v { "PASS" } else { "FAIL" },
+            bt,
+            detail
+        );
+    }
+    println!(
+        "  SCORE: Unconstrained={}/{} ({:.1}%) vs SemVM ToolCallVM={}/{} ({:.1}%)",
+        free_ok,
+        cases.len(),
+        free_ok as f64 * 100.0 / cases.len() as f64,
+        vm_ok,
+        cases.len(),
+        vm_ok as f64 * 100.0 / cases.len() as f64,
+    );
+    Ok(())
 }
 
 fn cmd_kv_bench(args: &[String]) -> Result<(), String> {
@@ -843,6 +781,9 @@ fn cmd_kv_bench(args: &[String]) -> Result<(), String> {
                 use_spectral_head: false,
                 slab_manifest: None,
                 kv_mode: mode,
+                profile: "auto".into(),
+                ram_budget_gb: None,
+                io_threads: 8,
             },
         )?;
 
@@ -958,6 +899,7 @@ fn main() {
         "memory" => cmd_memory(&args),
         "bench" => cmd_bench(&args),
         "kv-bench" => cmd_kv_bench(&args),
+        "tool-bench" => cmd_tool_bench(&args),
         _ => {
             print_usage();
             Err(format!("unknown subcommand '{}'", args[1]))
@@ -1021,8 +963,8 @@ mod tests {
     }
 
     #[test]
-    fn tokenizer_qwen2_and_qwen35_roundtrip_if_present() {
-        for rel in ["models/qwen2.5-coder-1.5b-4bit", "models/qwen3.5-35b-a3b-4bit"] {
+    fn tokenizer_roundtrip_if_models_present() {
+        for rel in ["models/qwen2.5-coder-1.5b-4bit", "models/muse-glimmer-1.5-30b-4bit"] {
             let p = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .unwrap()
@@ -1041,25 +983,35 @@ mod tests {
 
     #[test]
     fn hardware_relative_planner_scales_across_ram_tiers() {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("models/qwen3.5-35b-a3b-4bit");
-        if p.join(".semvm_cache/manifest_rht_q2.json").exists() {
-            let ws_24 = (17.76 * 1024.0 * 1024.0 * 1024.0) as u64;
-            let ws_64 = (48.0 * 1024.0 * 1024.0 * 1024.0) as u64;
-            let (_, slots_24, plan_24) = plan_qwen35_profile(&p, ws_24, "auto", None).unwrap();
-            let (_, slots_64, plan_64) = plan_qwen35_profile(&p, ws_64, "auto", None).unwrap();
-            assert_eq!(slots_24, 256);
-            assert!(plan_24.contains("RHT-Q2"));
-            assert_eq!(slots_64, 256);
-            assert!(plan_64.contains("Q4 Resident"));
-            // Explicit tight 6 GB RAM budget MUST cap slots below 256 (streaming!)
-            let (_, slots_6gb, _) = plan_qwen35_profile(&p, ws_24, "exact", Some(6.0)).unwrap();
-            assert!(slots_6gb < 128 && slots_6gb >= 32, "got {} slots", slots_6gb);
-        }
+        // Synthetic 40-layer, 256-expert MoE manifests mirroring ~35B slab footprints (Q4=18.8 GB, Q3=14.1 GB, Q2=10.1 GB)
+        let tmp = std::env::temp_dir().join("semvm_test_planner_tiers");
+        let cache = tmp.join(".semvm_cache");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let write_m = |fname: &str, mode: &str, bits: u32, rec_bytes: usize| {
+            let txt = format!(
+                "{{\"mode\":\"{}\",\"num_layers\":40,\"num_experts\":256,\"hidden_size\":2048,\"moe_intermediate_size\":512,\"bits\":{},\"rht_block_size\":64,\"record_bytes\":{},\"record_stride\":{},\"slab_filename\":\"dummy.slab\",\"slices\":[]}}",
+                mode, bits, rec_bytes, rec_bytes
+            );
+            std::fs::write(cache.join(fname), txt).unwrap();
+        };
+        write_m("manifest_rht_q2.json", "rht_q2", 2, 1_056_768);
+        write_m("manifest_rht_q3.json", "rht_q3", 3, 1_474_560);
+        write_m("manifest_q4.json", "q4", 4, 1_966_080);
+
+        let ws_24 = (17.76 * 1024.0 * 1024.0 * 1024.0) as u64;
+        let ws_64 = (48.0 * 1024.0 * 1024.0 * 1024.0) as u64;
+        let (_, slots_24, plan_24) = plan_slab_profile(&tmp, ws_24, "auto", None).unwrap();
+        let (_, slots_64, plan_64) = plan_slab_profile(&tmp, ws_64, "auto", None).unwrap();
+        assert_eq!(slots_24, 256);
+        assert!(plan_24.contains("RHT-Q2"), "got {}", plan_24);
+        assert_eq!(slots_64, 256);
+        assert!(plan_64.contains("Q4 Resident"), "got {}", plan_64);
+        let (_, slots_6gb, _) = plan_slab_profile(&tmp, ws_24, "exact", Some(6.0)).unwrap();
+        assert!(slots_6gb < 128 && slots_6gb >= 32, "got {} slots", slots_6gb);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

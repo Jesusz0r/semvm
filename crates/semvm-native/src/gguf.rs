@@ -501,6 +501,10 @@ impl GgufFile {
             norm_topk_prob: true,
             use_sigmoid_router: false,
             routed_scaling_factor: 1.0,
+            linear_num_key_heads: 0,
+            linear_num_value_heads: 0,
+            linear_key_head_dim: 0,
+            linear_value_head_dim: 0,
         })
     }
 

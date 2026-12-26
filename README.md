@@ -1,6 +1,6 @@
 # `semvm` — Pure Rust + Apple Silicon Metal Local AI Engine
 
-**A `1.6 MB` standalone native binary (`semvm-native`) — zero Python, zero `.venv`, zero MLX, zero `llama.cpp`, zero external Rust crates — built from first principles to break the physical ceilings of local LLM inference on Apple Silicon.**
+**A `1.5 MB` standalone native binary (`semvm-native`) — 100% model-agnostic, zero Python, zero `.venv`, zero MLX, zero `llama.cpp`, zero external Rust crates — built from first principles to break the physical ceilings of local LLM inference on Apple Silicon.**
 
 Validated on an **Apple M4 (24 GB unified RAM, `17.76 GB` Metal recommended working set, ~120 GB/s memory bandwidth, ~3.5 GB/s NVMe SSD)** — and designed with a **hardware-relative memory planner** so the exact same architecture scales from 30B–35B on a 24 GB Mac to 200B–670B+ on a 128 GB+ Mac.
 
@@ -16,7 +16,7 @@ Local AI on consumer unified-memory hardware hits three hard walls:
 2. **The Memory-Bandwidth Wall (Autoregressive Decode = DRAM-Bound):** Single-token decoding reads billions of weights per token (`lm_head` alone reads `122 MB–672 MB` per token on 150k–248k vocabularies; dense SwiGLU FFNs waste ~55% of memory traffic on near-zero activations).
 3. **The Reliability & Memory Wall:** Long contexts blow up KV-cache linearly in RAM, and small/quantized local models hallucinate schemas, swap units/arguments, and produce invalid SQL/code even when they "know" the logic.
 
-`semvm` attacks all three walls natively in a **single `1.2 MB` Rust + Objective-C++/Metal binary** with a built-in **OpenAI + Ollama compatible HTTP server**.
+`semvm` attacks all three walls natively in a **single `1.5 MB` model-agnostic Rust + Objective-C++/Metal binary** with a built-in **OpenAI + Ollama compatible HTTP server**.
 
 ```mermaid
 flowchart LR
@@ -171,7 +171,7 @@ Real-world validation of `semvm-native`'s **Universal Composable Engine** on Met
 
 ### 5. End-to-End OpenAI HTTP `/v1/chat/completions` SemVM Tool-Calling (`ToolCallVM`)
 
-6 real multi-tool JSON-Schema tasks (`get_weather`, `transfer_funds`, `schedule_job` with strict `string`, `integer`, `number`, `boolean`, `enum`, and `required` key constraints) executed over live HTTP (`benchmarks/test_tool_calling_http.py`):
+6 real multi-tool JSON-Schema tasks (`get_weather`, `transfer_funds`, `schedule_job` with strict `string`, `integer`, `number`, `boolean`, `enum`, and `required` key constraints) executed via `semvm-native tool-bench` and over live HTTP `/v1/chat/completions`:
 
 | Model & Format | Unconstrained (`tool_choice: "auto"`) | Layer 3 SemVM `ToolCallVM` (`tool_choice: "required"`) | Multi-Turn Prefix KV Reuse |
 |---|---:|---:|---|
@@ -186,7 +186,7 @@ Real-world validation of `semvm-native`'s **Universal Composable Engine** on Met
 
 | Capability | `semvm-native` | `mlx-lm` | `Ollama` (`llama.cpp`) |
 |---|---|---|---|
-| **Runtime Footprint** | **`1.6 MB` single binary** (0 Python, 0 `.venv`, 0 crates) | Python 3.12 + `.venv` + MLX (~400+ MB) | Go daemon + C++ runtime (~80+ MB) |
+| **Runtime Footprint** | **`1.5 MB` single binary** (0 Python, 0 `.venv`, 0 crates) | Python 3.12 + `.venv` + MLX (~400+ MB) | Go daemon + C++ runtime (~80+ MB) |
 | **Cold Start (1.5B)** | **`128–167 ms`** (`764 ms` GGUF) | `~2,500 ms` | `~600–1,200 ms` (daemon) |
 | **Weight Format** | **BOTH** HuggingFace/MLX `.safetensors` (mixed `FP16`/`BF16` + `Q2`–`Q8`) **AND** native `.gguf` (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q3_K`, `IQ4_XS`, `Q8_0`, `Q4_0`) | Native MLX `.safetensors` | Requires GGUF conversion |
 | **Prefill Engine** | **`simdgroup_half8x8` MMA GEMM + Online FlashAttention-Metal** (`861 t/s` @ 1K, `2–3×` less RAM than MLX) | Batched GEMM (`900 t/s` @ 1K) | Batched GEMM + FlashAttention |
@@ -276,9 +276,13 @@ curl http://127.0.0.1:8080/api/chat \
 ./target/release/semvm-native memory ./session_mem recall "db_port"
 ./target/release/semvm-native memory ./session_mem bench 500
 
+# Pure-Rust SemVM Tool-Calling benchmark (unconstrained vs ToolCallVM on Safetensors or GGUF)
+./target/release/semvm-native tool-bench models/qwen2.5-coder-1.5b-4bit
+./target/release/semvm-native tool-bench models/gguf/Qwen3-1.7B-Q4_K_M.gguf
+
 # Reproducible benchmarks + numerical parity check against mlx-lm
 ./target/release/semvm-native parity models/qwen2.5-coder-1.5b-4bit --max-tokens 32
-./target/release/semvm-native bench models/qwen2.5-coder-1.5b-4bit --max-tokens 128
+./target/release/semvm-native bench models/qwen2.5-coder-1.5b-4bit --sparse-alpha 0.60 --max-tokens 128
 ```
 
 ---
@@ -286,22 +290,19 @@ curl http://127.0.0.1:8080/api/chat \
 ## Verification Suite
 
 ```bash
-# Rust core + native binary (19/19 tests passing, 0 warnings)
+# 100% pure-Rust unit & integration test suite (19/19 tests passing, 0 warnings)
 CARGO_HOME=.cargo_home cargo test --offline
 
-# Live HTTP OpenAI Tool-Calling (SemVM ToolCallVM) + GGUF + Prefix KV-Cache suite
-python3 benchmarks/test_tool_calling_http.py
-
-# Optional Python reference SDK & benchmark suite (11/11 tests passing)
-pytest -v tests/
+# End-to-end SemVM Tool-Calling verification (Safetensors + Native GGUF, 0 Python)
+./target/release/semvm-native tool-bench models/qwen2.5-coder-1.5b-4bit
+./target/release/semvm-native tool-bench models/gguf/Qwen3-1.7B-Q4_K_M.gguf
 ```
 
 ---
 
 ## Repository Layout
 
-- [`crates/semvm-native/`](crates/semvm-native/) — Standalone `1.6 MB` Rust + Metal binary (`metal_bridge.mm`, `kernels.metal`, `universal.rs`, `gguf.rs`, `jinja.rs`, `qwen2.rs`, `qwen35.rs`, `nvme_arena.rs`, `compiler.rs`, `server.rs`, `sampler.rs`, `tokenizer.rs`, `safetensors.rs`, `memory.rs`, `sqlite.rs`).
-- [`crates/semvm-core/`](crates/semvm-core/) — Zero-dependency Rust CSR `TokenTrie`, `TypedPipeVM`, `SqlVM`, `ToolCallVM`, `SearchController` (EGTS + `SemVM-Burst`), `SlabReader`, and `ZeroCopyArena`.
-- [`src/semvm/`](src/semvm/) & [`layer1_sparsity/`](layer1_sparsity/) & [`layer2_memory/`](layer2_memory/) — Reference Python+MLX research prototypes, calibration compilers, and verification oracles.
-- [`benchmarks/`](benchmarks/) — Reproducible benchmark scripts and raw verified outputs.
+- [`crates/semvm-native/`](crates/semvm-native/) — Standalone `1.5 MB` model-agnostic Rust + Metal binary (`metal_bridge.mm`, `kernels.metal`, `universal.rs`, `gguf.rs`, `jinja.rs`, `nvme_arena.rs`, `compiler.rs`, `server.rs`, `sampler.rs`, `tokenizer.rs`, `safetensors.rs`, `memory.rs`, `sqlite.rs`).
+- [`crates/semvm-core/`](crates/semvm-core/) — Zero-dependency pure-Rust CSR `TokenTrie`, `TypedPipeVM`, `SqlVM`, `ToolCallVM`, `SearchController` (EGTS + `SemVM-Burst`), `SlabReader`, and `ZeroCopyArena`.
+- [`benchmarks/`](benchmarks/) — Raw verified hardware benchmark logs and JSON result tables.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — Deep architectural specification.

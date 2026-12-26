@@ -1,6 +1,5 @@
 pub mod arena;
 pub mod eval;
-pub mod ffi;
 pub mod search;
 pub mod slab;
 pub mod sql_vm;
@@ -14,10 +13,9 @@ mod tests {
     use std::collections::HashMap;
 
     use crate::eval::{eval_program, EvalEnv, Value};
-    use crate::ffi::parse_schema_spec;
     use crate::search::{BacktrackReason, SearchConfig, SearchController, StepDecision};
     use crate::trie::{TokenMask, TokenTrie};
-    use crate::typed_vm::TypedPipeVM;
+    use crate::typed_vm::{parse_schema_spec, TypedPipeVM};
     use crate::vm::{MaskConfig, MaskEngine, SemanticVM};
 
     fn sample_schema_spec() -> &'static str {

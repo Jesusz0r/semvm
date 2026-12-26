@@ -13,7 +13,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -648,4 +648,97 @@ impl Drop for MetalSlabArena {
             let _ = w.join();
         }
     }
+}
+
+/// Hardware-relative automatic Beyond-RAM MoE slab planner scaling across any host RAM tier
+/// (24 GB, 64 GB, 128 GB, 512 GB) without hardcoding model sizes or names.
+pub fn plan_slab_profile(
+    model_dir: &Path,
+    working_set_bytes: u64,
+    profile: &str,
+    ram_budget_gb: Option<f64>,
+) -> Result<(PathBuf, usize, String), String> {
+    let cache_dir = model_dir.join(".semvm_cache");
+    let ws_gb = working_set_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let budget_gb = ram_budget_gb.unwrap_or(ws_gb * 0.85);
+    let base_overhead_gb = 2.0;
+    let expert_budget_bytes =
+        ((budget_gb - base_overhead_gb).max(1.5) * 1024.0 * 1024.0 * 1024.0) as usize;
+
+    let find_slab = |candidates: &[&str]| -> Option<PathBuf> {
+        candidates
+            .iter()
+            .map(|n| cache_dir.join(n))
+            .find(|p| p.exists())
+    };
+
+    let q4_path = find_slab(&["manifest_q4.json", "manifest_hyperslab_q4.json"]);
+    let q3_path = find_slab(&["manifest_rht_q3.json"]);
+    let q2_path = find_slab(&["manifest_rht_q2.json"]);
+
+    let (mpath, label, force_slots): (PathBuf, &str, Option<usize>) = match profile {
+        "fast" | "rht_q2" => (
+            q2_path.ok_or_else(|| format!("Missing compiled slab manifest in {:?}", cache_dir))?,
+            "fast (RHT-Q2 Resident)",
+            None,
+        ),
+        "quality" | "rht_q3" => (
+            q3_path.ok_or_else(|| format!("Missing compiled slab manifest in {:?}", cache_dir))?,
+            "quality (RHT-Q3 Resident)",
+            None,
+        ),
+        "exact" | "q4" => (
+            q4_path.ok_or_else(|| format!("Missing compiled slab manifest in {:?}", cache_dir))?,
+            "exact (HyperSlab Q4)",
+            None,
+        ),
+        "stream_q2" => (
+            q2_path.ok_or_else(|| format!("Missing compiled slab manifest in {:?}", cache_dir))?,
+            "stream_q2 (RHT-Q2 Zero-Copy NVMe)",
+            Some(112),
+        ),
+        "stream_q4" => (
+            q4_path.ok_or_else(|| format!("Missing compiled slab manifest in {:?}", cache_dir))?,
+            "stream_q4 (Q4 Zero-Copy NVMe)",
+            Some(64),
+        ),
+        _ => {
+            // Auto: pick highest-precision compiled slab whose resident footprint fits in expert_budget_bytes!
+            let fits = |p: &Path| -> bool {
+                SlabManifest::load(p)
+                    .map(|m| m.num_layers * m.num_experts * m.record_bytes <= expert_budget_bytes)
+                    .unwrap_or(false)
+            };
+            if let Some(p) = q4_path.as_ref().filter(|p| fits(p)) {
+                (p.clone(), "auto -> Q4 Resident", None)
+            } else if let Some(p) = q3_path.as_ref().filter(|p| fits(p)) {
+                (p.clone(), "auto -> RHT-Q3 Resident", None)
+            } else if let Some(p) = q2_path.as_ref().filter(|p| fits(p)) {
+                (p.clone(), "auto -> RHT-Q2 Resident", None)
+            } else if let Some(p) = q2_path {
+                (p, "auto -> RHT-Q2 Streaming", None)
+            } else if let Some(p) = q3_path {
+                (p, "auto -> RHT-Q3 Streaming", None)
+            } else if let Some(p) = q4_path {
+                (p, "auto -> Q4 Streaming", None)
+            } else {
+                return Err(format!("Missing compiled slab manifest in {:?}", cache_dir));
+            }
+        }
+    };
+
+    let m = SlabManifest::load(&mpath)?;
+    let cap_slots = if let Some(forced) = force_slots {
+        forced.min(m.num_experts)
+    } else if ram_budget_gb.is_some() || profile == "exact" || profile == "q4" || profile == "auto" {
+        let per_layer_bytes = expert_budget_bytes / m.num_layers.max(1);
+        (per_layer_bytes / m.record_bytes.max(1)).clamp(16, m.num_experts)
+    } else {
+        m.num_experts
+    };
+    Ok((
+        mpath,
+        cap_slots,
+        format!("{} [{}/{} slots]", label, cap_slots, m.num_experts),
+    ))
 }

@@ -8,10 +8,9 @@
 
 use std::time::Instant;
 
-use semvm_core::ffi::parse_schema_spec;
 use semvm_core::search::{SearchConfig, SearchController};
 use semvm_core::trie::{TokenMask, TokenTrie};
-use semvm_core::typed_vm::TypedPipeVM;
+use semvm_core::typed_vm::{parse_schema_spec, TypedPipeVM};
 use semvm_core::vm::{MaskConfig, MaskEngine, SemanticVM};
 
 const VOCAB_SIZE: usize = 151_936;

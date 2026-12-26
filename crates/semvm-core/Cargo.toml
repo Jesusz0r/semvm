@@ -6,7 +6,7 @@ description = "Sub-millisecond semantic VM, TokenTrie projection, and Rejection-
 
 [lib]
 name = "semvm_core"
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib"]
 
 [dependencies]
-# Zero external dependencies: compiles offline in <1s and exposes a clean C-ABI for MLX/Python/Metal.
+# Zero external dependencies: compiles offline in <1s for pure Rust + Metal execution.

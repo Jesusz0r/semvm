@@ -604,7 +604,7 @@ impl BpeTokenizer {
             let normal = &text[pos..chunk_end];
             match self.mode {
                 TokenizerMode::ByteLevelBpe => {
-                    for piece in qwen_pretokenize(normal) {
+                    for piece in byte_bpe_pretokenize(normal) {
                         self.bpe_encode_byte_piece(piece, &mut out);
                     }
                 }
@@ -872,8 +872,8 @@ impl BpeTokenizer {
     }
 }
 
-/// Exact zero-dependency GPT-4 / Qwen2 / Qwen3 / Llama3+ pre-tokenizer scanner.
-fn qwen_pretokenize(s: &str) -> Vec<&str> {
+/// Exact zero-dependency byte-level BPE pre-tokenizer scanner (GPT-4 / Tiktoken / Llama-3+ / Qwen).
+fn byte_bpe_pretokenize(s: &str) -> Vec<&str> {
     let chars: Vec<(usize, char)> = s.char_indices().collect();
     let n = chars.len();
     let mut out = Vec::new();
