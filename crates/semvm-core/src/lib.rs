@@ -1,5 +1,6 @@
 pub mod arena;
 pub mod effects;
+pub mod gdn;
 pub mod eval;
 pub mod search;
 pub mod slab;
