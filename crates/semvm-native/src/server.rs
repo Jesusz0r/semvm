@@ -29,7 +29,7 @@ use crate::json::Json;
 use crate::metal::process_rss_bytes;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::tokenizer::BpeTokenizer;
-use crate::universal::{KvCacheMode, ToolGenStatus, UniversalEngine, UniversalOptions};
+use crate::universal::{EngineStateSnapshot, KvCacheMode, ToolGenStatus, UniversalEngine, UniversalOptions};
 
 pub struct ServeConfig {
     pub host: String,
@@ -53,6 +53,8 @@ struct ServerState {
     trie: Option<TokenTrie>,
     engine: UniversalEngine,
     cached_tokens: Vec<u32>,
+    sys_snapshot: Option<EngineStateSnapshot>,
+    last_snapshot: Option<EngineStateSnapshot>,
     total_requests: u64,
     total_gen_tokens: u64,
 }
@@ -1137,36 +1139,133 @@ fn handle_generate_request(
         prompt_ids = prompt_ids[prompt_ids.len() - avail_ctx..].to_vec();
     }
 
-    // Automatic Prefix KV-Cache Reuse with strict causality & ring-residency verification (KV-02, KV-03, RHT-01)!
+    // Automatic Prefix KV-Cache Reuse (for pure Attention AND Hybrid GatedDeltaNet via EngineStateSnapshot!)
     let t_req = Instant::now();
     let mut lcp = 0usize;
-    if !state.engine.has_recurrent_layers() && !state.cached_tokens.is_empty() {
-        while lcp < prompt_ids.len().saturating_sub(1)
-            && lcp < state.cached_tokens.len()
-            && prompt_ids[lcp] == state.cached_tokens[lcp]
-        {
-            lcp += 1;
+    let is_recurrent = state.engine.has_recurrent_layers();
+    if is_recurrent {
+        let matched_snap = state
+            .last_snapshot
+            .as_ref()
+            .filter(|s| !s.tokens.is_empty() && prompt_ids.len() > s.tokens.len() && prompt_ids.starts_with(&s.tokens))
+            .or_else(|| {
+                state
+                    .sys_snapshot
+                    .as_ref()
+                    .filter(|s| !s.tokens.is_empty() && prompt_ids.len() > s.tokens.len() && prompt_ids.starts_with(&s.tokens))
+            })
+            .cloned();
+        if let Some(snap) = matched_snap {
+            if state.engine.restore_snapshot(&snap).is_ok() {
+                lcp = snap.tokens.len();
+            } else {
+                state.engine.reset_state();
+                state.sys_snapshot = None;
+                state.last_snapshot = None;
+                lcp = 0;
+            }
+        } else {
+            state.engine.reset_state();
+            lcp = 0;
+        }
+    } else {
+        if !state.cached_tokens.is_empty() {
+            while lcp < prompt_ids.len().saturating_sub(1)
+                && lcp < state.cached_tokens.len()
+                && prompt_ids[lcp] == state.cached_tokens[lcp]
+            {
+                lcp += 1;
+            }
+        }
+        if !state.engine.can_rewind_to(lcp) {
+            lcp = 0;
+        }
+        if let Err(e) = state.engine.kv_rewind(lcp) {
+            state.engine.reset_state();
+            state.cached_tokens.clear();
+            write_http_json(
+                stream,
+                "500 Internal Server Error",
+                &format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+            );
+            return;
         }
     }
-    if !state.engine.can_rewind_to(lcp) {
-        lcp = 0;
+
+    // For streaming OpenAI chat/completions, send SSE headers BEFORE prefill so Pi / OpenCode / curl
+    // never hit HTTP header/read timeouts during long system-prompt prefills, and abort immediately if client closes!
+    let sse_early_sent = is_stream && !is_ollama && validated_tool_specs.is_none();
+    if sse_early_sent {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        if stream.write_all(hdr.as_bytes()).is_err() || stream.flush().is_err() {
+            state.engine.reset_state();
+            state.cached_tokens.clear();
+            return;
+        }
     }
-    if let Err(e) = state.engine.kv_rewind(lcp) {
-        state.engine.reset_state();
-        state.cached_tokens.clear();
-        write_http_json(
-            stream,
-            "500 Internal Server Error",
-            &format!("{{\"error\":\"{}\"}}", json_escape(&e)),
-        );
-        return;
-    }
-    let to_prefill = &prompt_ids[lcp..];
+
     let t_pf = Instant::now();
-    if let Err(e) = state.engine.prefill(to_prefill) {
+    // On hybrid recurrent models, capture a reusable `sys_snapshot` right after the first `<|im_end|>`
+    // (system prompt + tools) when starting fresh so subsequent turns/retries restore in <1 ms!
+    let sys_cut = if is_recurrent && lcp == 0 && prompt_ids.len() >= 96 {
+        let im_end_id = state.tok.encode("<|im_end|>").first().copied();
+        im_end_id
+            .and_then(|eid| {
+                prompt_ids
+                    .iter()
+                    .enumerate()
+                    .skip(32)
+                    .find(|&(i, &t)| t == eid && i + 4 < prompt_ids.len())
+                    .map(|(i, _)| i + 1)
+            })
+            .filter(|&cut| cut >= 48 && cut + 4 < prompt_ids.len())
+    } else {
+        None
+    };
+
+    let pf_res = if let Some(cut) = sys_cut {
+        let r1 = state.engine.prefill_with_progress(&prompt_ids[..cut], |done, _| {
+            if sse_early_sent {
+                let ka = format!(": prefill {}/{}\n\n", done, prompt_ids.len());
+                stream.write_all(ka.as_bytes()).is_ok() && stream.flush().is_ok()
+            } else {
+                true
+            }
+        });
+        match r1 {
+            Ok(()) => {
+                state.sys_snapshot = Some(state.engine.capture_snapshot(&prompt_ids[..cut]));
+                state.engine.prefill_with_progress(&prompt_ids[cut..], |done, _| {
+                    if sse_early_sent {
+                        let ka = format!(": prefill {}/{}\n\n", cut + done, prompt_ids.len());
+                        stream.write_all(ka.as_bytes()).is_ok() && stream.flush().is_ok()
+                    } else {
+                        true
+                    }
+                })
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        let to_prefill = &prompt_ids[lcp..];
+        let tot_rem = to_prefill.len();
+        state.engine.prefill_with_progress(to_prefill, |done, _| {
+            if sse_early_sent {
+                let ka = format!(": prefill {}/{}\n\n", done, tot_rem);
+                stream.write_all(ka.as_bytes()).is_ok() && stream.flush().is_ok()
+            } else {
+                true
+            }
+        })
+    };
+
+    if let Err(e) = pf_res {
+        eprintln!("[semvm-serve] prefill aborted/failed: {}", e);
         state.engine.reset_state();
         state.cached_tokens.clear();
-        write_http_json(stream, "500 Internal Server Error", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
+        if !sse_early_sent {
+            write_http_json(stream, "500 Internal Server Error", &format!("{{\"error\":\"{}\"}}", json_escape(&e)));
+        }
         return;
     }
     let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
@@ -1298,7 +1397,7 @@ fn handle_generate_request(
         }
     }
 
-    if is_stream {
+    if is_stream && !sse_early_sent {
         let ct = if is_ollama { "application/x-ndjson" } else { "text/event-stream" };
         let hdr = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
@@ -1495,6 +1594,9 @@ fn handle_generate_request(
     let dec_s = t_dec.elapsed().as_secs_f64();
     let total_ns = t_req.elapsed().as_nanos() as u64;
     // Store ONLY tokens actually committed to the KV cache (`committed_tokens.len() == engine.kv_len`)!
+    if is_recurrent {
+        state.last_snapshot = Some(state.engine.capture_snapshot(&committed_tokens));
+    }
     state.cached_tokens = committed_tokens;
     state.total_requests += 1;
     state.total_gen_tokens += gen_ids.len() as u64;
@@ -1632,7 +1734,7 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
     println!("  Model        : {} ({})", model_name, model_type);
     println!("  Profile      : {} | KV={}", engine.active_profile, engine.active_kv_mode.name());
     println!("  Chat Template: {}", if tok.chat_template.is_some() { "Native Jinja2 AST" } else { "Family fallback" });
-    println!("  Context Win  : {} tokens (Prefix KV-Cache Reuse {})", cfg.ctx_size, if engine.has_recurrent_layers() { "Reset-on-Diverge" } else { "ON" });
+    println!("  Context Win  : {} tokens (Prefix Reuse: {})", cfg.ctx_size, if engine.has_recurrent_layers() { "Recurrent Snapshot ON" } else { "KV Rewind ON" });
     println!("  Metal RAM    : {:.1} MB", metal_mb);
     println!("  Capabilities : [{}]", cfg.capabilities.to_names().join(", "));
     println!("  Endpoints    : /v1/chat/completions (incl. tools), /v1/completions, /v1/models, /api/chat, /api/generate, /api/tags, /health");
@@ -1647,6 +1749,8 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
         trie: None,
         engine,
         cached_tokens: Vec::new(),
+        sys_snapshot: None,
+        last_snapshot: None,
         total_requests: 0,
         total_gen_tokens: 0,
     };
