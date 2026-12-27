@@ -320,6 +320,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut next_tok = engine.current_greedy()?;
     let mut out_ids = vec![next_tok];
     history.push(next_tok);
+    let mut spec_gate = crate::sampler::SpecLookupGate::new(use_spec, engine.spec.num_experts > 0);
     let mut spec_proposed = 0usize;
     let mut spec_accepted = 0usize;
     while out_ids.len() < max_tokens {
@@ -327,18 +328,15 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             break;
         }
         let rem = max_tokens.saturating_sub(out_ids.len());
-        let draft = if use_spec && rem >= 4 {
-            crate::sampler::propose_prompt_lookup_min(&history, 3, (rem - 1).min(7), |id| {
-                tok.is_eos(id) || tok.is_special(id)
-            })
-        } else {
-            Vec::new()
-        };
-        if draft.len() >= 3 && engine.can_speculative_verify(1 + draft.len()) {
+        let draft = spec_gate.propose(&history, rem, |id| {
+            tok.is_eos(id) || tok.is_special(id)
+        });
+        if draft.len() >= spec_gate.min_draft() && engine.can_speculative_verify(1 + draft.len()) {
             spec_proposed += draft.len();
             let (emitted, acc) =
                 engine.verify_draft_batch(next_tok, &draft, &mut greedy_sampler, &history)?;
             spec_accepted += acc;
+            spec_gate.observe(acc);
             committed_ids.push(next_tok);
             committed_ids.extend_from_slice(&draft[..acc]);
             for &t in &emitted {

@@ -27,7 +27,7 @@ use semvm_core::trie::TokenTrie;
 
 use crate::json::Json;
 use crate::metal::process_rss_bytes;
-use crate::sampler::{propose_prompt_lookup_min, Sampler, SamplingParams};
+use crate::sampler::{Sampler, SamplingParams, SpecLookupGate};
 use crate::tokenizer::BpeTokenizer;
 use crate::universal::{EngineStateSnapshot, KvCacheMode, ToolGenStatus, UniversalEngine, UniversalOptions};
 
@@ -1489,6 +1489,7 @@ fn handle_generate_request(
     };
 
     let spec_enabled = std::env::var_os("SEMVM_NO_SPEC").is_none();
+    let mut spec_gate = SpecLookupGate::new(spec_enabled, state.engine.spec.num_experts > 0);
     let mut spec_proposed = 0usize;
     let mut spec_accepted = 0usize;
     let mut stop_loop = false;
@@ -1504,20 +1505,17 @@ fn handle_generate_request(
         } else {
             let prev = *gen_ids.last().unwrap();
             let rem_budget = max_gen.saturating_sub(gen_ids.len());
-            // Fill the hardware BM=8 simdgroup_half8x8 tile (1 prev + up to 7 draft tokens);
-            // require >= 3 draft tokens so expected accepted tokens comfortably beat the ~2.5x batch cost.
-            let draft = if spec_enabled && rem_budget >= 4 {
-                propose_prompt_lookup_min(&history, 3, (rem_budget - 1).min(7), |id| {
-                    state.tok.is_eos(id) || state.tok.is_special(id)
-                })
-            } else {
-                Vec::new()
-            };
-            if draft.len() >= 3 && state.engine.can_speculative_verify(1 + draft.len()) {
+            // Fill the hardware BM=8 simdgroup_half8x8 tile (1 prev + up to 7 draft tokens)
+            // gated by adaptive acceptance cooldown (`SpecLookupGate`).
+            let draft = spec_gate.propose(&history, rem_budget, |id| {
+                state.tok.is_eos(id) || state.tok.is_special(id)
+            });
+            if draft.len() >= spec_gate.min_draft() && state.engine.can_speculative_verify(1 + draft.len()) {
                 spec_proposed += draft.len();
                 match state.engine.verify_draft_batch(prev, &draft, &mut sampler, &history) {
                     Ok((emitted, accepted)) => {
                         spec_accepted += accepted;
+                        spec_gate.observe(accepted);
                         committed_tokens.push(prev);
                         committed_tokens.extend_from_slice(&draft[..accepted]);
                         emitted

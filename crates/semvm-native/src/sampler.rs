@@ -508,10 +508,11 @@ impl Sampler {
 }
 
 /// Zero-Weight Prompt-Lookup / Suffix-Match draft proposer (`O(W)` backwards scan, `< 15 us` in Rust).
-/// Scans longer high-confidence n-grams first (`[8, 6, 5, 4, 3]`) and skips matches shorter than
+/// Scans longer high-confidence n-grams first down to `min_ngram` and skips matches shorter than
 /// `min_draft` so short trailing stubs never shadow a longer earlier continuation.
-pub fn propose_prompt_lookup_min<F>(
+pub fn propose_prompt_lookup_ext<F>(
     history: &[u32],
+    min_ngram: usize,
     min_draft: usize,
     max_draft: usize,
     is_stop: F,
@@ -521,12 +522,13 @@ where
 {
     let n = history.len();
     let req = min_draft.max(1);
+    let floor_ng = min_ngram.max(3);
     if n < 12 || max_draft < req {
         return Vec::new();
     }
     let window_start = n.saturating_sub(32_768);
     for ngram in [8usize, 6usize, 5usize, 4usize, 3usize] {
-        if n <= ngram + req {
+        if ngram < floor_ng || n <= ngram + req {
             continue;
         }
         let needle = &history[n - ngram..n];
@@ -561,13 +563,90 @@ where
     Vec::new()
 }
 
+/// Zero-Weight Prompt-Lookup / Suffix-Match draft proposer (`min_ngram = 3`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn propose_prompt_lookup_min<F>(
+    history: &[u32],
+    min_draft: usize,
+    max_draft: usize,
+    is_stop: F,
+) -> Vec<u32>
+where
+    F: Fn(u32) -> bool,
+{
+    propose_prompt_lookup_ext(history, 3, min_draft, max_draft, is_stop)
+}
+
 /// Zero-Weight Prompt-Lookup / Suffix-Match draft proposer (default `min_draft = 2`).
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn propose_prompt_lookup<F>(history: &[u32], max_draft: usize, is_stop: F) -> Vec<u32>
 where
     F: Fn(u32) -> bool,
 {
-    propose_prompt_lookup_min(history, 2, max_draft, is_stop)
+    propose_prompt_lookup_ext(history, 3, 2, max_draft, is_stop)
+}
+
+/// Adaptive online gate for Prompt-Lookup Speculative Decoding.
+/// Eliminates latency regressions on non-repetitive prose and high-cost MoE layers by:
+/// - requiring stronger matches on MoE (`min_ngram=4`, `min_draft=4`) vs dense (`min_ngram=3`, `min_draft=3`),
+/// - tightening `min_ngram` to `5` after a single low-acceptance probe, and
+/// - applying exponential token cooldown (`8/16/32` dense, `12/24/48` MoE) after consecutive misses,
+///   resetting immediately on the first productive verification.
+pub struct SpecLookupGate {
+    enabled: bool,
+    is_moe: bool,
+    cooldown: usize,
+    miss_streak: u32,
+}
+
+impl SpecLookupGate {
+    pub fn new(enabled: bool, is_moe: bool) -> Self {
+        Self {
+            enabled,
+            is_moe,
+            cooldown: 0,
+            miss_streak: 0,
+        }
+    }
+
+    pub fn min_draft(&self) -> usize {
+        if self.is_moe { 4 } else { 3 }
+    }
+
+    /// Propose up to `(rem_budget - 1).min(7)` draft tokens, or empty if disabled / cooling down.
+    pub fn propose<F>(&mut self, history: &[u32], rem_budget: usize, is_stop: F) -> Vec<u32>
+    where
+        F: Fn(u32) -> bool,
+    {
+        let min_d = self.min_draft();
+        if !self.enabled || rem_budget < min_d + 1 {
+            return Vec::new();
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return Vec::new();
+        }
+        let base_ng = if self.is_moe { 4 } else { 3 };
+        let min_ng = if self.miss_streak > 0 { 5 } else { base_ng };
+        propose_prompt_lookup_ext(history, min_ng, min_d, (rem_budget - 1).min(7), is_stop)
+    }
+
+    /// Record verification outcome to adaptively pause on unproductive text or recover instantly.
+    pub fn observe(&mut self, accepted: usize) {
+        let break_even = if self.is_moe { 3 } else { 1 };
+        let strong_hit = if self.is_moe { 3 } else { 2 };
+        if accepted >= strong_hit {
+            self.miss_streak = 0;
+            self.cooldown = 0;
+        } else if accepted < break_even {
+            self.miss_streak = self.miss_streak.saturating_add(1);
+            if self.miss_streak >= 2 {
+                let shift = (self.miss_streak - 2).min(2);
+                let base_cd = if self.is_moe { 12usize } else { 8usize };
+                self.cooldown = base_cd << shift;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -657,5 +736,36 @@ mod tests {
         let p = freq_s.collect_additive_penalties(&[7, 7, 7, 9]);
         assert!((p[&7] - 1.75).abs() < 1e-6);
         assert!((p[&9] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn spec_lookup_gate_adapts_for_dense_and_moe() {
+        let hist_3g = vec![1, 2, 3, 20, 21, 22, 23, 90, 91, 92, 93, 1, 2, 3];
+        let hist_5g = vec![1, 2, 3, 4, 5, 30, 31, 32, 33, 34, 90, 91, 1, 2, 3, 4, 5];
+
+        // Dense gate: starts at min_ngram=3, tightens to 5 after 1 miss, cools down 8 tokens after 2 misses.
+        let mut dg = SpecLookupGate::new(true, false);
+        assert!(dg.propose(&hist_3g, 16, |_| false).starts_with(&[20, 21, 22, 23]));
+        dg.observe(0);
+        assert!(dg.propose(&hist_3g, 16, |_| false).is_empty(), "tightened to 5-gram after 1 miss");
+        assert!(dg.propose(&hist_5g, 16, |_| false).starts_with(&[30, 31, 32, 33, 34]));
+        dg.observe(0);
+        for _ in 0..8 {
+            assert!(dg.propose(&hist_5g, 16, |_| false).is_empty(), "8-token cooldown active");
+        }
+        assert!(dg.propose(&hist_5g, 16, |_| false).starts_with(&[30, 31, 32, 33, 34]));
+        dg.observe(3);
+        assert!(dg.propose(&hist_3g, 16, |_| false).starts_with(&[20, 21, 22, 23]), "recovered immediately on hit");
+
+        // MoE gate: rejects 3-gram matches and requires >=4-draft, cools down 12 tokens on low accept.
+        let mut mg = SpecLookupGate::new(true, true);
+        assert!(mg.propose(&hist_3g, 16, |_| false).is_empty());
+        assert!(mg.propose(&hist_5g, 16, |_| false).starts_with(&[30, 31, 32, 33, 34]));
+        mg.observe(1);
+        mg.observe(2);
+        for _ in 0..12 {
+            assert!(mg.propose(&hist_5g, 16, |_| false).is_empty(), "12-token MoE cooldown active");
+        }
+        assert!(mg.propose(&hist_5g, 16, |_| false).starts_with(&[30, 31, 32, 33, 34]));
     }
 }
