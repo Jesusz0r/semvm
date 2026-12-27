@@ -20,7 +20,10 @@ use crate::compiler::{f16_to_f32, f32_to_f16};
 use crate::gguf::{dequant_ggml_row_cpu, ggml_to_kernel_code, GgufFile};
 use crate::json::Json;
 use crate::metal::{MetalBuf, MetalCmd, MetalCtx, MetalEvent, MetalPipeline};
-use crate::nvme_arena::{plan_direct_moe_profile_ext, plan_slab_profile, ArenaStats, DirectMoePlan, MetalSlabArena};
+use crate::nvme_arena::{
+    plan_direct_moe_profile_ext, plan_slab_profile, ArenaStats, DirectMoePlan, GgufExpertLoc,
+    GgufMoeLayerSource, MetalSlabArena,
+};
 use crate::safetensors::{DType, SafetensorsFile, SafetensorsStore};
 use crate::sampler::Sampler;
 use semvm_core::search::{SearchConfig, SearchController, SearchStats, StepDecision};
@@ -734,6 +737,26 @@ struct MlaAttnArgs {
     use_sparse: u32,
     max_topk: u32,
     cache_fp16: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SwitchGgufArgs {
+    gate_stride: u64,
+    up_stride: u64,
+    down_stride: u64,
+    gate_off: u32,
+    up_off: u32,
+    down_off: u32,
+    hidden_size: u32,
+    moe_inter: u32,
+    top_k: u32,
+    batch: u32,
+    gate_type: u32,
+    up_type: u32,
+    down_type: u32,
+    flags: u32,
+    _p0: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1766,6 +1789,26 @@ enum LayerFfn {
         router_gate: UniversalLinear,
         corr_bias: Option<MetalBuf>,
         shared: Option<(Option<UniversalLinear>, UniversalLinear, UniversalLinear, Option<UniversalLinear>)>,
+    },
+    /// Native zero-conversion GGUF MoE supporting ALL 20 GGML/OCP quant formats (mixed per-projection
+    /// & per-layer!), 3-proj SwiGLU/GeGLU & 2-proj ReLU^2, Resident 3D GPU buffers OR Zero-Copy NVMe LRU!
+    GgufMoe {
+        router_gate: UniversalLinear,
+        corr_bias: Option<MetalBuf>,
+        shared: Option<(Option<UniversalLinear>, UniversalLinear, UniversalLinear, Option<UniversalLinear>)>,
+        resident_gate: Option<MetalBuf>,
+        resident_up: Option<MetalBuf>,
+        resident_down: Option<MetalBuf>,
+        gate_type: u32, // 0 = 2-proj ReLU^2 (no gate projection)
+        up_type: u32,
+        down_type: u32,
+        gate_expert_bytes: usize,
+        up_expert_bytes: usize,
+        down_expert_bytes: usize,
+        slot_record_bytes: usize,
+        slot_gate_off: u32,
+        slot_up_off: u32,
+        slot_down_off: u32,
     },
 }
 
@@ -2854,6 +2897,8 @@ struct UniversalPipes {
     mla_store_k_idx_batch: LazyPipe,
     mla_csa2_indexer_topk: LazyPipe,
     mla_csa2_attn: LazyPipe,
+    switch_gguf_gate_up_act: LazyPipe,
+    switch_gguf_down_accum: LazyPipe,
 }
 
 impl UniversalPipes {
@@ -2995,6 +3040,8 @@ impl UniversalPipes {
             mla_store_k_idx_batch: LazyPipe::new("mla_store_k_idx_batch"),
             mla_csa2_indexer_topk: LazyPipe::new("mla_csa2_indexer_topk"),
             mla_csa2_attn: LazyPipe::new("mla_csa2_attn"),
+            switch_gguf_gate_up_act: LazyPipe::new("switch_gguf_gate_up_act"),
+            switch_gguf_down_accum: LazyPipe::new("switch_gguf_down_accum"),
         }
     }
 }
@@ -3261,6 +3308,72 @@ impl UniversalEngine {
         let mut max_mla_r_kv = 0usize;
         let mut max_mla_v_out = 0usize;
         let mut max_csa2_idx_dim = 0usize;
+        let mut max_shared_inter = 0usize;
+        let mut num_moe_layers = 0usize;
+
+        // Pre-scan GGUF MoE geometry to decide Resident GPU vs Beyond-RAM Zero-Copy NVMe Streaming!
+        let align32 = |n: usize| -> usize { (n + 31) & !31 };
+        let mut moe_total_bytes = 0usize;
+        let mut moe_record_sum = 0usize;
+        for l in 0..spec.num_hidden_layers {
+            let p = format!("blk.{}", l);
+            let is_moe = spec.num_experts > 0
+                && gf.tensors.contains_key(&format!("{}.ffn_gate_inp.weight", p))
+                && (gf.tensors.contains_key(&format!("{}.ffn_up_exps.weight", p))
+                    || gf.tensors.contains_key(&format!("{}.ffn_up.0.weight", p)));
+            if is_moe {
+                num_moe_layers += 1;
+                let g_per = if let Some(ti) = gf.tensors.get(&format!("{}.ffn_gate_exps.weight", p)) {
+                    ti.nbytes / spec.num_experts
+                } else if let Some(ti) = gf.tensors.get(&format!("{}.ffn_gate.0.weight", p)) {
+                    ti.nbytes
+                } else {
+                    0
+                };
+                let u_per = if let Some(ti) = gf.tensors.get(&format!("{}.ffn_up_exps.weight", p)) {
+                    ti.nbytes / spec.num_experts
+                } else if let Some(ti) = gf.tensors.get(&format!("{}.ffn_up.0.weight", p)) {
+                    ti.nbytes
+                } else {
+                    0
+                };
+                let d_per = if let Some(ti) = gf.tensors.get(&format!("{}.ffn_down_exps.weight", p)) {
+                    ti.nbytes / spec.num_experts
+                } else if let Some(ti) = gf.tensors.get(&format!("{}.ffn_down.0.weight", p)) {
+                    ti.nbytes
+                } else {
+                    0
+                };
+                let rec = align32(g_per) + align32(u_per) + align32(d_per);
+                moe_record_sum += rec;
+                moe_total_bytes += (g_per + u_per + d_per) * spec.num_experts;
+            }
+        }
+        let ws = ctx.info().working_set_bytes as f64;
+        let safe_budget = opts
+            .ram_budget_gb
+            .map(|gb| gb * 1024.0 * 1024.0 * 1024.0)
+            .unwrap_or(ws * 0.85);
+        let non_moe_bytes = file_bytes.saturating_sub(moe_total_bytes) + kv_cache_bytes;
+        let force_stream = opts.profile.to_ascii_lowercase().starts_with("stream");
+        let gguf_stream_slots = if num_moe_layers > 0 && moe_record_sum > 0 && (force_stream || (file_bytes + kv_cache_bytes) as f64 > safe_budget) {
+            let avail = (safe_budget - non_moe_bytes as f64).max(0.0) as usize;
+            let slots = avail / moe_record_sum;
+            let min_s = spec.top_k.max(2).min(spec.num_experts);
+            let cap = if force_stream && slots >= spec.num_experts {
+                (spec.num_experts / 2).max(min_s)
+            } else {
+                slots.clamp(min_s, spec.num_experts)
+            };
+            if cap < spec.num_experts {
+                Some(cap)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut gguf_stream_sources: Vec<Option<GgufMoeLayerSource>> = vec![None; spec.num_hidden_layers];
 
         for l in 0..spec.num_hidden_layers {
             let sw = spec.layer_sliding_window[l] as usize;
@@ -3451,13 +3564,158 @@ impl UniversalEngine {
                 }
             };
 
-            let gate = if gf.tensors.contains_key(&format!("{}.ffn_gate.weight", p)) {
-                Some(UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_gate.weight", p), None)?)
+            let is_moe_layer = spec.num_experts > 0
+                && gf.tensors.contains_key(&format!("{}.ffn_gate_inp.weight", p))
+                && (gf.tensors.contains_key(&format!("{}.ffn_up_exps.weight", p))
+                    || gf.tensors.contains_key(&format!("{}.ffn_up.0.weight", p)));
+            let ffn = if is_moe_layer {
+                let router_gate = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_gate_inp.weight", p), None)?;
+                let corr_bias = if gf.tensors.contains_key(&format!("{}.ffn_exp_probs_b.bias", p)) {
+                    Some(gf.load_metal_f32(&ctx, &format!("{}.ffn_exp_probs_b.bias", p))?.1)
+                } else {
+                    None
+                };
+                let shared = if gf.tensors.contains_key(&format!("{}.ffn_up_shexp.weight", p)) {
+                    let sg = if gf.tensors.contains_key(&format!("{}.ffn_gate_shexp.weight", p)) {
+                        Some(UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_gate_shexp.weight", p), None)?)
+                    } else {
+                        None
+                    };
+                    let su = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_up_shexp.weight", p), None)?;
+                    let sd = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_down_shexp.weight", p), None)?;
+                    let sgate = if gf.tensors.contains_key(&format!("{}.ffn_gate_inp_shexp.weight", p)) {
+                        Some(UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_gate_inp_shexp.weight", p), None)?)
+                    } else {
+                        None
+                    };
+                    max_shared_inter = max_shared_inter.max(su.out_dim);
+                    Some((sg, su, sd, sgate))
+                } else {
+                    None
+                };
+
+                let n_exp = spec.num_experts;
+                let has_stacked = gf.tensors.contains_key(&format!("{}.ffn_up_exps.weight", p));
+                let has_gate = if has_stacked {
+                    gf.tensors.contains_key(&format!("{}.ffn_gate_exps.weight", p))
+                } else {
+                    gf.tensors.contains_key(&format!("{}.ffn_gate.0.weight", p))
+                };
+
+                let inspect_loc = |kind: &str| -> Result<(GgufExpertLoc, u32, usize), String> {
+                    if has_stacked {
+                        let tname = format!("{}.ffn_{}_exps.weight", p, kind);
+                        let (fd, off, nbytes, info) = gf.tensor_file_location(&tname)?;
+                        if info.dims.len() < 3 || info.dims[2] != n_exp {
+                            return Err(format!(
+                                "GGUF MoE tensor '{}' dims {:?} expected [in, out, {}]",
+                                tname, info.dims, n_exp
+                            ));
+                        }
+                        let per_e = nbytes / n_exp;
+                        Ok((
+                            GgufExpertLoc::Stacked { fd, base_off: off, per_e_bytes: per_e },
+                            ggml_to_kernel_code(info.ggml_type)?,
+                            per_e,
+                        ))
+                    } else {
+                        let mut exps = Vec::with_capacity(n_exp);
+                        let mut gtype_opt = None;
+                        let mut per_e = 0usize;
+                        for e in 0..n_exp {
+                            let tname = format!("{}.ffn_{}.{}.weight", p, kind, e);
+                            let (fd, off, nbytes, info) = gf.tensor_file_location(&tname)?;
+                            if let Some(gt) = gtype_opt {
+                                if gt != info.ggml_type || per_e != nbytes {
+                                    return Err(format!("GGUF per-expert '{}' type/size mismatch", tname));
+                                }
+                            } else {
+                                gtype_opt = Some(info.ggml_type);
+                                per_e = nbytes;
+                            }
+                            exps.push((fd, off, nbytes));
+                        }
+                        Ok((
+                            GgufExpertLoc::PerExpert { experts: exps },
+                            ggml_to_kernel_code(gtype_opt.unwrap())?,
+                            per_e,
+                        ))
+                    }
+                };
+
+                let (g_loc_opt, gate_type, gate_expert_bytes) = if has_gate {
+                    let (loc, gt, eb) = inspect_loc("gate")?;
+                    (Some(loc), gt, eb)
+                } else {
+                    (None, 0u32, 0usize)
+                };
+                let (u_loc, up_type, up_expert_bytes) = inspect_loc("up")?;
+                let (d_loc, down_type, down_expert_bytes) = inspect_loc("down")?;
+
+                let slot_gate_off = 0u32;
+                let slot_up_off = align32(gate_expert_bytes) as u32;
+                let slot_down_off = (slot_up_off as usize + align32(up_expert_bytes)) as u32;
+                let slot_record_bytes = slot_down_off as usize + align32(down_expert_bytes);
+
+                let (resident_gate, resident_up, resident_down) = if gguf_stream_slots.is_some() {
+                    gguf_stream_sources[l] = Some(GgufMoeLayerSource {
+                        gate: g_loc_opt,
+                        up: u_loc,
+                        down: d_loc,
+                        gate_off: slot_gate_off,
+                        up_off: slot_up_off,
+                        down_off: slot_down_off,
+                        record_bytes: slot_record_bytes,
+                    });
+                    (None, None, None)
+                } else if has_stacked {
+                    let rg = if has_gate {
+                        Some(gf.load_metal_raw(&ctx, &format!("{}.ffn_gate_exps.weight", p))?.1)
+                    } else {
+                        None
+                    };
+                    let ru = gf.load_metal_raw(&ctx, &format!("{}.ffn_up_exps.weight", p))?.1;
+                    let rd = gf.load_metal_raw(&ctx, &format!("{}.ffn_down_exps.weight", p))?.1;
+                    (rg, Some(ru), Some(rd))
+                } else {
+                    let rg = if has_gate {
+                        Some(gf.load_per_expert_metal_raw(&ctx, &format!("{}.ffn_gate", p), "weight", n_exp)?.0)
+                    } else {
+                        None
+                    };
+                    let ru = gf.load_per_expert_metal_raw(&ctx, &format!("{}.ffn_up", p), "weight", n_exp)?.0;
+                    let rd = gf.load_per_expert_metal_raw(&ctx, &format!("{}.ffn_down", p), "weight", n_exp)?.0;
+                    (rg, Some(ru), Some(rd))
+                };
+
+                LayerFfn::GgufMoe {
+                    router_gate,
+                    corr_bias,
+                    shared,
+                    resident_gate,
+                    resident_up,
+                    resident_down,
+                    gate_type,
+                    up_type,
+                    down_type,
+                    gate_expert_bytes,
+                    up_expert_bytes,
+                    down_expert_bytes,
+                    slot_record_bytes,
+                    slot_gate_off,
+                    slot_up_off,
+                    slot_down_off,
+                }
             } else {
-                None
+                let gate = if gf.tensors.contains_key(&format!("{}.ffn_gate.weight", p)) {
+                    Some(UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_gate.weight", p), None)?)
+                } else {
+                    None
+                };
+                let up = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_up.weight", p), None)?;
+                let down = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_down.weight", p), None)?;
+                LayerFfn::Dense { gate, up, down: Some(down), down_t: None, rht_compressed: false }
             };
-            let up = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_up.weight", p), None)?;
-            let down = UniversalLinear::load_gguf(&gf, &ctx, &format!("{}.ffn_down.weight", p), None)?;
             let ple = if gf.tensors.contains_key(&format!("{}.engram_k.weight", p))
                 || gf.tensors.contains_key(&format!("{}.ple_k.weight", p))
             {
@@ -3480,9 +3738,31 @@ impl UniversalEngine {
                 post_ffn_norm,
                 ple,
                 mixer,
-                ffn: LayerFfn::Dense { gate, up, down: Some(down), down_t: None, rht_compressed: false },
+                ffn,
             });
         }
+
+        let gf_arc = Arc::new(gf);
+        let (arena, active_profile) = if let Some(cap) = gguf_stream_slots {
+            let min_s = spec.top_k.max(2).min(spec.num_experts);
+            let ar = MetalSlabArena::open_direct_gguf_streaming(
+                &ctx,
+                Arc::clone(&gf_arc),
+                gguf_stream_sources,
+                spec.num_experts,
+                spec.hidden_size,
+                spec.moe_intermediate_size,
+                cap,
+                min_s,
+                opts.io_threads,
+            )?;
+            let label = format!("gguf-nvme-stream [{}/{} slots]", ar.cap_slots, spec.num_experts);
+            (Some(ar), label)
+        } else if num_moe_layers > 0 {
+            (None, format!("gguf-moe-resident [{}/{} experts]", spec.num_experts, spec.num_experts))
+        } else {
+            (None, "gguf-resident".into())
+        };
 
         let h_dim = spec.hidden_size;
         let hc_dim = spec.hc_count.max(1) * h_dim;
@@ -3492,13 +3772,15 @@ impl UniversalEngine {
             ple_embs.push(ctx.alloc(spec.ple_embed_dim.max(16) * 4)?);
         }
         let ple_store = if has_ple {
-            Some(PleBackingStore::Gguf(Arc::new(gf)))
+            Some(PleBackingStore::Gguf(gf_arc))
         } else {
             None
         };
         let q_dim = spec.num_attention_heads * spec.head_dim;
         let kv_dim = spec.num_key_value_heads * spec.head_dim;
-        let d_ff = spec.intermediate_size;
+        let d_ff = spec.intermediate_size.max(spec.moe_intermediate_size).max(max_shared_inter);
+        let top_k = spec.top_k.max(1);
+        let per_layer_ids_bytes = (spec.num_hidden_layers * top_k * 4).max(16);
         let max_topk = spec.csa2_topk.max(1);
         let (mla_inv_f, mla_rope_mscale, mla_attn_scale_mult) =
             build_mla_rope_inv_freq(&spec, spec.qk_rope_head_dim.max(2));
@@ -3563,20 +3845,20 @@ impl UniversalEngine {
             active_g: ctx.alloc(16)?,
             active_count: ctx.alloc(16)?,
             sparse_partial: ctx.alloc(16)?,
-            sh_g: ctx.alloc(16)?,
-            sh_u: ctx.alloc(16)?,
-            sh_mid: ctx.alloc(16)?,
+            sh_g: ctx.alloc((max_shared_inter * 4).max(16))?,
+            sh_u: ctx.alloc((max_shared_inter * 4).max(16))?,
+            sh_mid: ctx.alloc((max_shared_inter * 4).max(16))?,
             sh_out: ctx.alloc(h_dim * 4)?,
             sh_gate_val: ctx.alloc(16)?,
-            router_logits: ctx.alloc(16)?,
-            la_logits: ctx.alloc(16)?,
-            top_ids_all: ctx.alloc(16)?,
-            top_w: ctx.alloc(16)?,
-            la_ids_all: ctx.alloc(16)?,
-            la_w: ctx.alloc(16)?,
-            slot_ids_all: ctx.alloc(16)?,
+            router_logits: ctx.alloc((spec.num_experts.max(4) * 4).max(16))?,
+            la_logits: ctx.alloc((spec.num_experts.max(4) * 4).max(16))?,
+            top_ids_all: ctx.alloc(per_layer_ids_bytes)?,
+            top_w: ctx.alloc((top_k * 4).max(16))?,
+            la_ids_all: ctx.alloc(per_layer_ids_bytes)?,
+            la_w: ctx.alloc((top_k * 4).max(16))?,
+            slot_ids_all: ctx.alloc(per_layer_ids_bytes)?,
             x_rot: ctx.alloc(16)?,
-            moe_mid: ctx.alloc(16)?,
+            moe_mid: ctx.alloc(if num_moe_layers > 0 { top_k * spec.moe_intermediate_size * 4 } else { 16 })?,
             moe_mid_rot: ctx.alloc(16)?,
             z_rank: ctx.alloc(16)?,
             approx_logits: ctx.alloc(16)?,
@@ -3593,7 +3875,7 @@ impl UniversalEngine {
             ctx,
             spec,
             opts,
-            active_profile: "gguf-resident".into(),
+            active_profile,
             pipes,
             embed,
             lm_head,
@@ -3602,7 +3884,7 @@ impl UniversalEngine {
             ced,
             layers,
             ple_store,
-            arena: None,
+            arena,
             spectral: None,
             active_kv_mode,
             kv_cache_bytes,
@@ -6860,8 +7142,10 @@ impl UniversalEngine {
 
     fn encode_layer_moe_router_and_shared(&self, cmd: &mut MetalCmd, l: usize, is_streaming: bool) -> u32 {
         let layer = &self.layers[l];
-        let LayerFfn::SlabMoe { router_gate, corr_bias, shared } = &layer.ffn else {
-            return 0;
+        let (router_gate, corr_bias, shared) = match &layer.ffn {
+            LayerFfn::SlabMoe { router_gate, corr_bias, shared }
+            | LayerFfn::GgufMoe { router_gate, corr_bias, shared, .. } => (router_gate, corr_bias, shared),
+            _ => return 0,
         };
         let mut shared_flags = 0u32;
         if let Some((sg_opt, su, sd, sgate)) = shared {
@@ -6952,7 +7236,8 @@ impl UniversalEngine {
 
         // Streaming Lookahead Router: predict layer `l+1` experts on GPU before signalling CPU!
         if is_streaming && l + 1 < self.spec.num_hidden_layers {
-            if let LayerFfn::SlabMoe { router_gate: next_rg, corr_bias: next_cb, .. } = &self.layers[l + 1].ffn {
+            if let LayerFfn::SlabMoe { router_gate: next_rg, corr_bias: next_cb, .. }
+            | LayerFfn::GgufMoe { router_gate: next_rg, corr_bias: next_cb, .. } = &self.layers[l + 1].ffn {
                 self.encode_linear(cmd, next_rg, &self.norm_out, &self.la_logits, false);
                 let next_r_args = GenericRouterArgs {
                     has_corr_bias: if next_cb.is_some() { 1 } else { 0 },
@@ -7076,6 +7361,97 @@ impl UniversalEngine {
                 (dst_buf, 0),
             ],
             &sw_down_args,
+        );
+        if is_hc_ffn {
+            self.encode_hc_inject(cmd);
+        }
+    }
+
+    fn encode_layer_gguf_moe_switch(&self, cmd: &mut MetalCmd, l: usize, slot_buf: &MetalBuf, slot_off: u64, shared_flags: u32) {
+        let LayerFfn::GgufMoe {
+            resident_gate,
+            resident_up,
+            resident_down,
+            gate_type,
+            up_type,
+            down_type,
+            gate_expert_bytes,
+            up_expert_bytes,
+            down_expert_bytes,
+            slot_record_bytes,
+            slot_gate_off,
+            slot_up_off,
+            slot_down_off,
+            ..
+        } = &self.layers[l].ffn else {
+            return;
+        };
+        let (g_buf, u_buf, d_buf, g_stride, u_stride, d_stride, g_off, u_off, d_off) =
+            if let (Some(ru), Some(rd)) = (resident_up.as_ref(), resident_down.as_ref()) {
+                (
+                    resident_gate.as_ref().unwrap_or(&self.dummy),
+                    ru,
+                    rd,
+                    *gate_expert_bytes as u64,
+                    *up_expert_bytes as u64,
+                    *down_expert_bytes as u64,
+                    0u32,
+                    0u32,
+                    0u32,
+                )
+            } else {
+                let ar = self.arena.as_ref().expect("GGUF streaming arena missing");
+                let lb = &ar.layer_bufs[l];
+                let rs = *slot_record_bytes as u64;
+                (lb, lb, lb, rs, rs, rs, *slot_gate_off, *slot_up_off, *slot_down_off)
+            };
+        let is_hc_ffn = matches!(self.layers[l].post_norm, LayerNormKind::Hyper(_));
+        let mut flags = shared_flags;
+        if is_hc_ffn {
+            flags |= 4u32;
+        }
+        if self.spec.use_geglu {
+            flags |= 8u32;
+        }
+        let args = SwitchGgufArgs {
+            gate_stride: g_stride,
+            up_stride: u_stride,
+            down_stride: d_stride,
+            gate_off: g_off,
+            up_off: u_off,
+            down_off: d_off,
+            hidden_size: self.spec.hidden_size as u32,
+            moe_inter: self.spec.moe_intermediate_size as u32,
+            top_k: self.spec.top_k as u32,
+            batch: 1,
+            gate_type: *gate_type,
+            up_type: *up_type,
+            down_type: *down_type,
+            flags,
+            _p0: 0,
+        };
+        cmd.dispatch_with_offsets(
+            self.pipes.switch_gguf_gate_up_act.get(&self.ctx),
+            (((self.spec.moe_intermediate_size + 7) / 8) as u32, self.spec.top_k as u32, 1),
+            (128, 1, 1),
+            &[(g_buf, 0), (u_buf, 0), (&self.norm_out, 0), (slot_buf, slot_off), (&self.moe_mid, 0)],
+            &args,
+        );
+        let dst_buf = if is_hc_ffn { &self.sub_out } else { &self.h };
+        cmd.dispatch_with_offsets(
+            self.pipes.switch_gguf_down_accum.get(&self.ctx),
+            (((self.spec.hidden_size + 7) / 8) as u32, 1, 1),
+            (128, 1, 1),
+            &[
+                (d_buf, 0),
+                (&self.moe_mid, 0),
+                (slot_buf, slot_off),
+                (&self.top_w, 0),
+                (&self.sh_out, 0),
+                (&self.sh_gate_val, 0),
+                (dst_buf, 0),
+            ],
+            &args,
         );
         if is_hc_ffn {
             self.encode_hc_inject(cmd);
@@ -7304,6 +7680,10 @@ impl UniversalEngine {
                     let sflags = self.encode_layer_moe_router_and_shared(cmd, l, false);
                     self.encode_layer_moe_switch(cmd, l, &self.top_ids_all, (l * k * 4) as u64, sflags);
                 }
+                LayerFfn::GgufMoe { .. } => {
+                    let sflags = self.encode_layer_moe_router_and_shared(cmd, l, false);
+                    self.encode_layer_gguf_moe_switch(cmd, l, &self.top_ids_all, (l * k * 4) as u64, sflags);
+                }
             }
             if let Some(ref ced) = self.ced {
                 if l + 1 == ced.encoder_layers {
@@ -7372,7 +7752,7 @@ impl UniversalEngine {
         let n_layers = self.spec.num_hidden_layers;
         let k = self.spec.top_k.max(1);
         let moe_layers: Vec<usize> = (0..n_layers)
-            .filter(|&l| matches!(self.layers[l].ffn, LayerFfn::SlabMoe { .. }))
+            .filter(|&l| matches!(self.layers[l].ffn, LayerFfn::SlabMoe { .. } | LayerFfn::GgufMoe { .. }))
             .collect();
         let base_seq = self.event_seq;
         let final_seq = base_seq + moe_layers.len() as u64;
@@ -7393,6 +7773,14 @@ impl UniversalEngine {
                     cmd.signal_event(&self.gpu_ready_ev, seq);
                     cmd.wait_event(&self.cpu_ready_ev, seq);
                     self.encode_layer_moe_switch(&mut cmd, l, &self.slot_ids_all, (l * k * 4) as u64, sflags);
+                }
+                LayerFfn::GgufMoe { .. } => {
+                    seq_idx += 1;
+                    let seq = base_seq + seq_idx;
+                    let sflags = self.encode_layer_moe_router_and_shared(&mut cmd, l, true);
+                    cmd.signal_event(&self.gpu_ready_ev, seq);
+                    cmd.wait_event(&self.cpu_ready_ev, seq);
+                    self.encode_layer_gguf_moe_switch(&mut cmd, l, &self.slot_ids_all, (l * k * 4) as u64, sflags);
                 }
             }
             if let Some(ref ced) = self.ced {
@@ -7452,7 +7840,7 @@ impl UniversalEngine {
             }
             let base_i = l * k;
             let eids: Vec<u32> = self.top_ids_all.as_slice::<u32>(n_layers * k)[base_i..base_i + k].to_vec();
-            if l + 1 < n_layers && matches!(self.layers[l + 1].ffn, LayerFfn::SlabMoe { .. }) {
+            if l + 1 < n_layers && matches!(self.layers[l + 1].ffn, LayerFfn::SlabMoe { .. } | LayerFfn::GgufMoe { .. }) {
                 let la: Vec<u32> = self.la_ids_all.as_slice::<u32>(n_layers * k)[base_i..base_i + k].to_vec();
                 arena.prefetch_async(l + 1, &la);
             }
@@ -7560,6 +7948,7 @@ impl UniversalEngine {
             LayerFfn::Dense { down: Some(_), .. } => true,
             LayerFfn::Dense { down: None, .. } => false,
             LayerFfn::SlabMoe { .. } => moe_ok,
+            LayerFfn::GgufMoe { .. } => self.spec.num_experts <= 512 && self.spec.top_k <= 16,
         })
     }
 
@@ -7642,7 +8031,7 @@ impl UniversalEngine {
             match &l.ffn {
                 LayerFfn::None => {}
                 LayerFfn::Dense { .. } => has_dense = true,
-                LayerFfn::SlabMoe { shared, .. } => {
+                LayerFfn::SlabMoe { shared, .. } | LayerFfn::GgufMoe { shared, .. } => {
                     has_moe = true;
                     if let Some((_, su, ..)) = shared {
                         max_sh_inter = max_sh_inter.max(su.out_dim);
@@ -9504,6 +9893,129 @@ impl UniversalEngine {
                             dst_buf,
                         ],
                         &red_args,
+                    );
+                    if is_hc_ffn {
+                        self.encode_hc_inject_batch(&mut cmd, sc, batch);
+                    }
+                }
+                LayerFfn::GgufMoe {
+                    router_gate,
+                    corr_bias,
+                    shared,
+                    resident_gate,
+                    resident_up,
+                    resident_down,
+                    gate_type,
+                    up_type,
+                    down_type,
+                    gate_expert_bytes,
+                    up_expert_bytes,
+                    down_expert_bytes,
+                    ..
+                } => {
+                    let mut shared_flags = 0u32;
+                    if let Some((sg_opt, su, sd, sgate)) = shared {
+                        shared_flags |= 1u32;
+                        if let Some(sg) = sg_opt {
+                            self.encode_linear_batch(&mut cmd, sg, &sc.norm_b, &sc.sh_gate_b, batch, false);
+                            self.encode_linear_batch(&mut cmd, su, &sc.norm_b, &sc.sh_up_b, batch, false);
+                            let se_args = ElemArgs { n: (sg.out_dim * batch) as u32, _p0: 0, _p1: 0, _p2: 0 };
+                            let act_pipe = if self.spec.use_geglu {
+                                self.pipes.geglu_mul.get(&self.ctx)
+                            } else {
+                                self.pipes.silu_mul.get(&self.ctx)
+                            };
+                            cmd.dispatch(
+                                act_pipe,
+                                ((se_args.n + 255) / 256, 1, 1),
+                                (256, 1, 1),
+                                &[&sc.sh_gate_b, &sc.sh_up_b, &sc.sh_mid_b],
+                                &se_args,
+                            );
+                        } else {
+                            self.encode_linear_batch(&mut cmd, su, &sc.norm_b, &sc.sh_mid_b, batch, false);
+                            let se_args = ElemArgs { n: (su.out_dim * batch) as u32, _p0: 0, _p1: 0, _p2: 0 };
+                            cmd.dispatch(
+                                self.pipes.relu2_inplace.get(&self.ctx),
+                                ((se_args.n + 255) / 256, 1, 1),
+                                (256, 1, 1),
+                                &[&sc.sh_mid_b],
+                                &se_args,
+                            );
+                        }
+                        self.encode_linear_batch(&mut cmd, sd, &sc.sh_mid_b, &sc.sh_out_b, batch, false);
+                        if let Some(gate_lin) = sgate {
+                            shared_flags |= 2u32;
+                            self.encode_linear_batch(&mut cmd, gate_lin, &sc.norm_b, &sc.sh_gate_val_b, batch, false);
+                        }
+                    }
+
+                    self.encode_linear_batch(&mut cmd, router_gate, &sc.norm_b, &sc.router_logits_b, batch, false);
+                    let r_args = GenericRouterArgs {
+                        num_experts: self.spec.num_experts as u32,
+                        top_k: self.spec.top_k as u32,
+                        norm_topk: if self.spec.norm_topk_prob { 1 } else { 0 },
+                        use_sigmoid: if self.spec.use_sigmoid_router { 1 } else { 0 },
+                        routed_scale: self.spec.routed_scaling_factor,
+                        has_corr_bias: if corr_bias.is_some() { 1 } else { 0 },
+                        _p0: 0,
+                        _p1: 0,
+                    };
+                    cmd.dispatch(
+                        self.pipes.moe_topk_generic_batch.get(&self.ctx),
+                        (batch as u32, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            &sc.router_logits_b,
+                            corr_bias.as_ref().unwrap_or(&self.dummy),
+                            &sc.top_ids_b,
+                            &sc.top_w_b,
+                        ],
+                        &r_args,
+                    );
+
+                    let g_buf = resident_gate.as_ref().unwrap_or(&self.dummy);
+                    let u_buf = resident_up.as_ref().expect("resident GGUF up_exps missing in batch prefill");
+                    let d_buf = resident_down.as_ref().expect("resident GGUF down_exps missing in batch prefill");
+                    let is_hc_ffn = matches!(layer.post_norm, LayerNormKind::Hyper(_));
+                    let mut flags = shared_flags;
+                    if is_hc_ffn {
+                        flags |= 4u32;
+                    }
+                    if self.spec.use_geglu {
+                        flags |= 8u32;
+                    }
+                    let sw_args = SwitchGgufArgs {
+                        gate_stride: *gate_expert_bytes as u64,
+                        up_stride: *up_expert_bytes as u64,
+                        down_stride: *down_expert_bytes as u64,
+                        gate_off: 0,
+                        up_off: 0,
+                        down_off: 0,
+                        hidden_size: h_dim,
+                        moe_inter: self.spec.moe_intermediate_size as u32,
+                        top_k: self.spec.top_k as u32,
+                        batch: batch as u32,
+                        gate_type: *gate_type,
+                        up_type: *up_type,
+                        down_type: *down_type,
+                        flags,
+                        _p0: 0,
+                    };
+                    cmd.dispatch(
+                        self.pipes.switch_gguf_gate_up_act.get(&self.ctx),
+                        (((self.spec.moe_intermediate_size + 7) / 8) as u32, (batch * self.spec.top_k) as u32, 1),
+                        (128, 1, 1),
+                        &[g_buf, u_buf, &sc.norm_b, &sc.top_ids_b, &sc.moe_mid_b],
+                        &sw_args,
+                    );
+                    let dst_buf = if is_hc_ffn { &sc.sub_out_b } else { &sc.h_b };
+                    cmd.dispatch(
+                        self.pipes.switch_gguf_down_accum.get(&self.ctx),
+                        (((self.spec.hidden_size + 7) / 8) as u32, batch as u32, 1),
+                        (128, 1, 1),
+                        &[d_buf, &sc.moe_mid_b, &sc.top_ids_b, &sc.top_w_b, &sc.sh_out_b, &sc.sh_gate_val_b, dst_buf],
+                        &sw_args,
                     );
                     if is_hc_ffn {
                         self.encode_hc_inject_batch(&mut cmd, sc, batch);
@@ -11506,8 +12018,8 @@ mod speculative_and_splitk_tests {
     fn metal_gguf_new_quants_bit_exact_parity() {
         use crate::gguf::{
             ggml_block_info, ggml_to_kernel_code, ggml_type_name, GGML_F8_E4M3, GGML_IQ2_S,
-            GGML_IQ2_XXS, GGML_IQ3_S, GGML_IQ3_XXS, GGML_IQ4_NL, GGML_MXFP4, GGML_MXFP8,
-            GGML_NVFP4, GGML_Q2_K, GGML_Q5_K,
+            GGML_IQ2_XS, GGML_IQ2_XXS, GGML_IQ3_S, GGML_IQ3_XXS, GGML_IQ4_NL, GGML_IQ4_XS,
+            GGML_MXFP4, GGML_MXFP8, GGML_NVFP4, GGML_Q2_K, GGML_Q5_0, GGML_Q5_K,
         };
         let ctx = MetalCtx::new().expect("MetalCtx");
         let pipe_emb = ctx.pipeline("embed_gguf").unwrap();
@@ -11527,13 +12039,16 @@ mod speculative_and_splitk_tests {
         let x_buf = ctx.alloc_from_slice(&x_batch).unwrap();
 
         let types = [
+            GGML_Q5_0,
             GGML_Q2_K,
             GGML_Q5_K,
             GGML_IQ2_XXS,
+            GGML_IQ2_XS,
             GGML_IQ2_S,
             GGML_IQ3_XXS,
             GGML_IQ3_S,
             GGML_IQ4_NL,
+            GGML_IQ4_XS,
             GGML_MXFP4,
             GGML_NVFP4,
             GGML_F8_E4M3,
@@ -11572,7 +12087,7 @@ mod speculative_and_splitk_tests {
                             raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
                             raw[off + 2..off + 4].copy_from_slice(&dm.to_le_bytes());
                         }
-                        GGML_IQ2_XXS | GGML_IQ2_S | GGML_IQ3_XXS | GGML_IQ3_S | GGML_IQ4_NL => {
+                        GGML_Q5_0 | GGML_IQ2_XXS | GGML_IQ2_XS | GGML_IQ2_S | GGML_IQ3_XXS | GGML_IQ3_S | GGML_IQ4_NL | GGML_IQ4_XS => {
                             let d = f32_to_f16(0.015 + ((r + b) % 5) as f32 * 0.005);
                             raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
                         }
@@ -12481,6 +12996,345 @@ mod speculative_and_splitk_tests {
         let rolled_next = step_logits_vec(&mut eng_d, 11).unwrap();
         let max_rb: f32 = expected_next.iter().zip(&rolled_next).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(max_rb < 1e-6, "Engram snapshot rollback drift {}", max_rb);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metal_gguf_moe_multishard_resident_and_streaming_parity() {
+        use crate::gguf::test_writer::{write_gguf_v3, KvSpec, TensorSpec};
+        use crate::gguf::{GGML_F16, GGML_F32, GGML_IQ4_NL, GGML_MXFP4, GGML_MXFP8};
+        let pack_f32_le = |vals: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+        let cpu_rope = |v: &mut [f64], pos: usize, base: f64| {
+            let half = v.len() / 2;
+            for k in 0..half {
+                let ang = (pos as f64) / base.powf((2.0 * k as f64) / (v.len() as f64));
+                let (s, c) = ang.sin_cos();
+                let x0 = v[k];
+                let x1 = v[k + half];
+                v[k] = x0 * c - x1 * s;
+                v[k + half] = x1 * c + x0 * s;
+            }
+        };
+
+        let dir = std::env::temp_dir().join("semvm_gguf_moe_multishard_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vocab = 32usize;
+        let h_dim = 64usize;
+        let d_ff = 64usize;
+        let moe_inter = 64usize;
+        let n_heads = 2usize;
+        let head_dim = 32usize;
+        let n_layers = 3usize;
+        let n_exp = 6usize;
+        let top_k = 2usize;
+        let eps = 1e-5f32;
+        let theta = 10000.0f32;
+        let routed_scale = 1.25f32;
+
+        let mut s1 = Vec::new();
+        let mut s2 = Vec::new();
+        let emb_f = det_vec(vocab * h_dim, 17, 0.25);
+        s1.push(TensorSpec { name: "token_embd.weight".into(), dims: vec![h_dim, vocab], ggml_type: GGML_F16, data: pack_f16_le(&emb_f) });
+        s2.push(TensorSpec { name: "output_norm.weight".into(), dims: vec![h_dim], ggml_type: GGML_F32, data: pack_f32_le(&vec![1.0; h_dim]) });
+
+        for l in 0..n_layers {
+            let p = format!("blk.{}", l);
+            let dst = if l < 2 { &mut s1 } else { &mut s2 };
+            dst.push(TensorSpec { name: format!("{}.attn_norm.weight", p), dims: vec![h_dim], ggml_type: GGML_F32, data: pack_f32_le(&vec![1.0; h_dim]) });
+            dst.push(TensorSpec { name: format!("{}.ffn_norm.weight", p), dims: vec![h_dim], ggml_type: GGML_F32, data: pack_f32_le(&vec![1.0; h_dim]) });
+            dst.push(TensorSpec { name: format!("{}.attn_q.weight", p), dims: vec![h_dim, h_dim], ggml_type: GGML_F16, data: pack_f16_le(&det_vec(h_dim * h_dim, 10 + l * 31, 0.14)) });
+            dst.push(TensorSpec { name: format!("{}.attn_k.weight", p), dims: vec![h_dim, h_dim], ggml_type: GGML_F16, data: pack_f16_le(&det_vec(h_dim * h_dim, 20 + l * 31, 0.14)) });
+            dst.push(TensorSpec { name: format!("{}.attn_v.weight", p), dims: vec![h_dim, h_dim], ggml_type: GGML_F16, data: pack_f16_le(&det_vec(h_dim * h_dim, 30 + l * 31, 0.14)) });
+            dst.push(TensorSpec { name: format!("{}.attn_output.weight", p), dims: vec![h_dim, h_dim], ggml_type: GGML_F16, data: pack_f16_le(&det_vec(h_dim * h_dim, 40 + l * 31, 0.14)) });
+
+            if l == 0 {
+                // Layer 0: Dense SwiGLU (`first_k_dense_replace = 1`)
+                dst.push(TensorSpec { name: format!("{}.ffn_gate.weight", p), dims: vec![h_dim, d_ff], ggml_type: GGML_IQ4_NL, data: encode_iq4_nl(&det_vec(d_ff * h_dim, 50, 0.15), d_ff, h_dim) });
+                dst.push(TensorSpec { name: format!("{}.ffn_up.weight", p), dims: vec![h_dim, d_ff], ggml_type: GGML_MXFP4, data: encode_mxfp4(&det_vec(d_ff * h_dim, 60, 0.15), d_ff, h_dim) });
+                dst.push(TensorSpec { name: format!("{}.ffn_down.weight", p), dims: vec![d_ff, h_dim], ggml_type: GGML_MXFP8, data: encode_mxfp8(&det_vec(h_dim * d_ff, 70, 0.15), h_dim, d_ff) });
+            } else if l == 1 {
+                // Layer 1: Stacked 3D 3-proj SwiGLU MoE mixing IQ4_NL + MXFP4 + MXFP8 + shared expert + corr_bias!
+                dst.push(TensorSpec { name: format!("{}.ffn_gate_inp.weight", p), dims: vec![h_dim, n_exp], ggml_type: GGML_F16, data: pack_f16_le(&det_vec(n_exp * h_dim, 111, 0.35)) });
+                dst.push(TensorSpec { name: format!("{}.ffn_exp_probs_b.bias", p), dims: vec![n_exp], ggml_type: GGML_F32, data: pack_f32_le(&[0.05, -0.02, 0.08, -0.04, 0.01, -0.03]) });
+                let mut g_all = Vec::new();
+                let mut u_all = Vec::new();
+                let mut d_all = Vec::new();
+                for e in 0..n_exp {
+                    g_all.extend_from_slice(&encode_iq4_nl(&det_vec(moe_inter * h_dim, 200 + e * 7, 0.16), moe_inter, h_dim));
+                    u_all.extend_from_slice(&encode_mxfp4(&det_vec(moe_inter * h_dim, 300 + e * 7, 0.16), moe_inter, h_dim));
+                    d_all.extend_from_slice(&encode_mxfp8(&det_vec(h_dim * moe_inter, 400 + e * 7, 0.16), h_dim, moe_inter));
+                }
+                s1.push(TensorSpec { name: format!("{}.ffn_gate_exps.weight", p), dims: vec![h_dim, moe_inter, n_exp], ggml_type: GGML_IQ4_NL, data: g_all });
+                s2.push(TensorSpec { name: format!("{}.ffn_up_exps.weight", p), dims: vec![h_dim, moe_inter, n_exp], ggml_type: GGML_MXFP4, data: u_all });
+                s2.push(TensorSpec { name: format!("{}.ffn_down_exps.weight", p), dims: vec![moe_inter, h_dim, n_exp], ggml_type: GGML_MXFP8, data: d_all });
+                // Shared expert with sigmoid gate
+                s1.push(TensorSpec { name: format!("{}.ffn_gate_shexp.weight", p), dims: vec![h_dim, d_ff], ggml_type: GGML_IQ4_NL, data: encode_iq4_nl(&det_vec(d_ff * h_dim, 501, 0.14), d_ff, h_dim) });
+                s1.push(TensorSpec { name: format!("{}.ffn_up_shexp.weight", p), dims: vec![h_dim, d_ff], ggml_type: GGML_MXFP8, data: encode_mxfp8(&det_vec(d_ff * h_dim, 502, 0.14), d_ff, h_dim) });
+                s1.push(TensorSpec { name: format!("{}.ffn_down_shexp.weight", p), dims: vec![d_ff, h_dim], ggml_type: GGML_MXFP4, data: encode_mxfp4(&det_vec(h_dim * d_ff, 503, 0.14), h_dim, d_ff) });
+                s1.push(TensorSpec { name: format!("{}.ffn_gate_inp_shexp.weight", p), dims: vec![h_dim, 1], ggml_type: GGML_F16, data: pack_f16_le(&det_vec(h_dim, 504, 0.2)) });
+            } else {
+                // Layer 2: Per-expert split 2-proj ReLU^2 MoE (NO gate_exps!) across shard 2!
+                s2.push(TensorSpec { name: format!("{}.ffn_gate_inp.weight", p), dims: vec![h_dim, n_exp], ggml_type: GGML_F16, data: pack_f16_le(&det_vec(n_exp * h_dim, 611, 0.35)) });
+                for e in 0..n_exp {
+                    s2.push(TensorSpec {
+                        name: format!("{}.ffn_up.{}.weight", p, e),
+                        dims: vec![h_dim, moe_inter],
+                        ggml_type: GGML_MXFP4,
+                        data: encode_mxfp4(&det_vec(moe_inter * h_dim, 700 + e * 11, 0.18), moe_inter, h_dim),
+                    });
+                    s2.push(TensorSpec {
+                        name: format!("{}.ffn_down.{}.weight", p, e),
+                        dims: vec![moe_inter, h_dim],
+                        ggml_type: GGML_IQ4_NL,
+                        data: encode_iq4_nl(&det_vec(h_dim * moe_inter, 800 + e * 11, 0.18), h_dim, moe_inter),
+                    });
+                }
+            }
+        }
+
+        let kvs = vec![
+            ("general.architecture", KvSpec::Str("moe_generic".into())),
+            ("split.no", KvSpec::U32(0)),
+            ("split.count", KvSpec::U32(2)),
+            ("moe_generic.embedding_length", KvSpec::U32(h_dim as u32)),
+            ("moe_generic.block_count", KvSpec::U32(n_layers as u32)),
+            ("moe_generic.attention.head_count", KvSpec::U32(n_heads as u32)),
+            ("moe_generic.attention.head_count_kv", KvSpec::U32(n_heads as u32)),
+            ("moe_generic.attention.key_length", KvSpec::U32(head_dim as u32)),
+            ("moe_generic.attention.value_length", KvSpec::U32(head_dim as u32)),
+            ("moe_generic.feed_forward_length", KvSpec::U32(d_ff as u32)),
+            ("moe_generic.expert_count", KvSpec::U32(n_exp as u32)),
+            ("moe_generic.expert_used_count", KvSpec::U32(top_k as u32)),
+            ("moe_generic.expert_feed_forward_length", KvSpec::U32(moe_inter as u32)),
+            ("moe_generic.expert_weights_scale", KvSpec::F32(routed_scale)),
+            ("moe_generic.expert_weights_norm", KvSpec::U32(1)),
+            ("moe_generic.expert_gating_func", KvSpec::U32(2)), // sigmoid!
+            ("moe_generic.attention.layer_norm_rms_epsilon", KvSpec::F32(eps)),
+            ("moe_generic.rope.freq_base", KvSpec::F32(theta)),
+            ("moe_generic.rope.dimension_count", KvSpec::U32(head_dim as u32)),
+        ];
+        let p1 = dir.join("moe-00001-of-00002.gguf");
+        let p2 = dir.join("moe-00002-of-00002.gguf");
+        write_gguf_v3(&p1, &kvs, &s1);
+        write_gguf_v3(&p2, &[("split.no", KvSpec::U32(1)), ("split.count", KvSpec::U32(2))], &s2);
+
+        let prompt = [2u32, 7, 13, 19, 25, 1, 9, 17, 29, 4, 15, 22];
+
+        // 1. Resident single-token decode
+        let mut eng_res = UniversalEngine::load(
+            &p1,
+            UniversalOptions {
+                max_seq: 32,
+                sparse_alpha: 0.0,
+                use_spectral_head: false,
+                slab_manifest: None,
+                kv_mode: KvCacheMode::Fp32,
+                profile: "auto".into(),
+                ram_budget_gb: None,
+                io_threads: 2,
+            },
+        ).expect("load resident GGUF MoE");
+        assert!(!eng_res.is_streaming_arena());
+        let mut logits_res_dec = Vec::new();
+        for &tok in &prompt {
+            logits_res_dec = step_logits_vec(&mut eng_res, tok).unwrap();
+        }
+
+        // 2. Resident batched prefill
+        let mut eng_batch = UniversalEngine::load(
+            &p1,
+            UniversalOptions {
+                max_seq: 32,
+                sparse_alpha: 0.0,
+                use_spectral_head: false,
+                slab_manifest: None,
+                kv_mode: KvCacheMode::Fp32,
+                profile: "auto".into(),
+                ram_budget_gb: None,
+                io_threads: 2,
+            },
+        ).expect("load resident batch GGUF MoE");
+        assert!(eng_batch.can_batch_prefill());
+        eng_batch.prefill(&prompt).unwrap();
+        let logits_res_batch = eng_batch.current_full_logits().unwrap().to_vec();
+
+        // 3. Beyond-RAM Zero-Copy NVMe Streaming LRU (`profile = "stream_q4"` -> cap_slots = 3 < 6!)
+        let mut eng_stream = UniversalEngine::load(
+            &p1,
+            UniversalOptions {
+                max_seq: 32,
+                sparse_alpha: 0.0,
+                use_spectral_head: false,
+                slab_manifest: None,
+                kv_mode: KvCacheMode::Fp32,
+                profile: "stream_q4".into(),
+                ram_budget_gb: None,
+                io_threads: 2,
+            },
+        ).expect("load streaming GGUF MoE");
+        assert!(eng_stream.is_streaming_arena(), "expected streaming arena");
+        eng_stream.reset_arena_stats();
+        let mut logits_stream = Vec::new();
+        for &tok in &prompt {
+            logits_stream = step_logits_vec(&mut eng_stream, tok).unwrap();
+        }
+        let st = eng_stream.arena_stats().expect("streaming arena stats");
+        assert!(st.nvme_bytes > 0 && st.misses > 0, "expected real pread misses in GGUF streaming arena: {:?}", st);
+
+        // Resident decode vs Zero-Copy NVMe Streaming MUST be bit-exact (< 1e-5)!
+        let max_stream_diff: f32 = logits_res_dec
+            .iter()
+            .zip(&logits_stream)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            max_stream_diff < 1e-5,
+            "GGUF MoE Resident vs NVMe Streaming mismatch: {:.4e}",
+            max_stream_diff
+        );
+
+        // Resident decode vs Batched prefill parity!
+        let max_batch_diff: f32 = logits_res_dec
+            .iter()
+            .zip(&logits_res_batch)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            max_batch_diff < 5e-3,
+            "GGUF MoE Resident decode vs batched prefill mismatch: {:.4e}",
+            max_batch_diff
+        );
+
+        // 4. Independent FP64 CPU Reference across all 3 layers (Dense + Stacked SwiGLU MoE + Per-Expert ReLU^2 MoE)!
+        let gf = GgufFile::open(&p1).unwrap();
+        let deq = |name: &str| -> Vec<f64> {
+            let (info, raw) = gf.read_tensor_bytes(name).unwrap();
+            let cols = info.dims[0];
+            let rows: usize = info.dims[1..].iter().product();
+            let mut out = vec![0.0f64; rows * cols];
+            let mut tmp = vec![0.0f32; cols];
+            for r in 0..rows {
+                dequant_ggml_row_cpu(&raw[r * info.row_bytes..(r + 1) * info.row_bytes], info.ggml_type, cols, &mut tmp).unwrap();
+                for c in 0..cols { out[r * cols + c] = tmp[c] as f64; }
+            }
+            out
+        };
+        let emb_w = deq("token_embd.weight");
+        let out_nw = deq("output_norm.weight");
+        let mut k_caches = vec![Vec::<Vec<f64>>::new(); n_layers];
+        let mut v_caches = vec![Vec::<Vec<f64>>::new(); n_layers];
+        let mut cpu_logits = vec![0.0f64; vocab];
+
+        for (pos, &tok) in prompt.iter().enumerate() {
+            let mut h = emb_w[tok as usize * h_dim..(tok as usize + 1) * h_dim].to_vec();
+            for l in 0..n_layers {
+                let p = format!("blk.{}", l);
+                let xn = cpu_rms_norm(&h, &deq(&format!("{}.attn_norm.weight", p)), eps as f64);
+                let mut q = cpu_matvec(&deq(&format!("{}.attn_q.weight", p)), h_dim, h_dim, &xn);
+                let mut k = cpu_matvec(&deq(&format!("{}.attn_k.weight", p)), h_dim, h_dim, &xn);
+                let v = cpu_matvec(&deq(&format!("{}.attn_v.weight", p)), h_dim, h_dim, &xn);
+                for hd in 0..n_heads {
+                    cpu_rope(&mut q[hd * head_dim..(hd + 1) * head_dim], pos, theta as f64);
+                    cpu_rope(&mut k[hd * head_dim..(hd + 1) * head_dim], pos, theta as f64);
+                }
+                k_caches[l].push(k);
+                v_caches[l].push(v);
+                let mut ao_in = vec![0.0f64; h_dim];
+                let scale = 1.0 / (head_dim as f64).sqrt();
+                for hd in 0..n_heads {
+                    let qh = &q[hd * head_dim..(hd + 1) * head_dim];
+                    let mut scores = Vec::with_capacity(pos + 1);
+                    let mut m = f64::NEG_INFINITY;
+                    for t in 0..=pos {
+                        let kh = &k_caches[l][t][hd * head_dim..(hd + 1) * head_dim];
+                        let sc: f64 = qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f64>() * scale;
+                        m = m.max(sc);
+                        scores.push(sc);
+                    }
+                    let exps: Vec<f64> = scores.iter().map(|&s| (s - m).exp()).collect();
+                    let denom: f64 = exps.iter().sum();
+                    for t in 0..=pos {
+                        let prob = exps[t] / denom;
+                        let vh = &v_caches[l][t][hd * head_dim..(hd + 1) * head_dim];
+                        for d in 0..head_dim { ao_in[hd * head_dim + d] += prob * vh[d]; }
+                    }
+                }
+                let ao = cpu_matvec(&deq(&format!("{}.attn_output.weight", p)), h_dim, h_dim, &ao_in);
+                for i in 0..h_dim { h[i] += ao[i]; }
+
+                let fn_x = cpu_rms_norm(&h, &deq(&format!("{}.ffn_norm.weight", p)), eps as f64);
+                if l == 0 {
+                    let g = cpu_matvec(&deq(&format!("{}.ffn_gate.weight", p)), d_ff, h_dim, &fn_x);
+                    let u = cpu_matvec(&deq(&format!("{}.ffn_up.weight", p)), d_ff, h_dim, &fn_x);
+                    let mid: Vec<f64> = g.iter().zip(&u).map(|(&gv, &uv)| (gv / (1.0 + (-gv).exp())) * uv).collect();
+                    let fo = cpu_matvec(&deq(&format!("{}.ffn_down.weight", p)), h_dim, d_ff, &mid);
+                    for i in 0..h_dim { h[i] += fo[i]; }
+                } else {
+                    let rl = cpu_matvec(&deq(&format!("{}.ffn_gate_inp.weight", p)), n_exp, h_dim, &fn_x);
+                    let probs: Vec<f64> = rl.iter().map(|&x| 1.0 / (1.0 + (-x).exp())).collect();
+                    let cb = if l == 1 { Some(deq(&format!("{}.ffn_exp_probs_b.bias", p))) } else { None };
+                    let mut sel: Vec<(usize, f64)> = (0..n_exp)
+                        .map(|e| (e, probs[e] + cb.as_ref().map(|b| b[e]).unwrap_or(0.0)))
+                        .collect();
+                    sel.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    sel.truncate(top_k);
+                    let wsum: f64 = sel.iter().map(|&(e, _)| probs[e]).sum::<f64>().max(1e-20);
+                    let mut moe_out = vec![0.0f64; h_dim];
+                    if l == 1 {
+                        let gw_all = deq(&format!("{}.ffn_gate_exps.weight", p));
+                        let uw_all = deq(&format!("{}.ffn_up_exps.weight", p));
+                        let dw_all = deq(&format!("{}.ffn_down_exps.weight", p));
+                        for &(e, _) in &sel {
+                            let wt = (probs[e] / wsum) * (routed_scale as f64);
+                            let g = cpu_matvec(&gw_all[e * moe_inter * h_dim..(e + 1) * moe_inter * h_dim], moe_inter, h_dim, &fn_x);
+                            let u = cpu_matvec(&uw_all[e * moe_inter * h_dim..(e + 1) * moe_inter * h_dim], moe_inter, h_dim, &fn_x);
+                            let mid: Vec<f64> = g.iter().zip(&u).map(|(&gv, &uv)| (gv / (1.0 + (-gv).exp())) * uv).collect();
+                            let d = cpu_matvec(&dw_all[e * h_dim * moe_inter..(e + 1) * h_dim * moe_inter], h_dim, moe_inter, &mid);
+                            for i in 0..h_dim { moe_out[i] += wt * d[i]; }
+                        }
+                        // Shared expert + sigmoid gate
+                        let sg = cpu_matvec(&deq(&format!("{}.ffn_gate_shexp.weight", p)), d_ff, h_dim, &fn_x);
+                        let su = cpu_matvec(&deq(&format!("{}.ffn_up_shexp.weight", p)), d_ff, h_dim, &fn_x);
+                        let sm: Vec<f64> = sg.iter().zip(&su).map(|(&gv, &uv)| (gv / (1.0 + (-gv).exp())) * uv).collect();
+                        let sd = cpu_matvec(&deq(&format!("{}.ffn_down_shexp.weight", p)), h_dim, d_ff, &sm);
+                        let sgate_v = cpu_matvec(&deq(&format!("{}.ffn_gate_inp_shexp.weight", p)), 1, h_dim, &fn_x)[0];
+                        let sgate_s = 1.0 / (1.0 + (-sgate_v).exp());
+                        for i in 0..h_dim { moe_out[i] += sgate_s * sd[i]; }
+                    } else {
+                        for &(e, _) in &sel {
+                            let wt = (probs[e] / wsum) * (routed_scale as f64);
+                            let u = cpu_matvec(&deq(&format!("{}.ffn_up.{}.weight", p, e)), moe_inter, h_dim, &fn_x);
+                            let mid: Vec<f64> = u.iter().map(|&uv| { let r = uv.max(0.0); r * r }).collect();
+                            let d = cpu_matvec(&deq(&format!("{}.ffn_down.{}.weight", p, e)), h_dim, moe_inter, &mid);
+                            for i in 0..h_dim { moe_out[i] += wt * d[i]; }
+                        }
+                    }
+                    for i in 0..h_dim { h[i] += moe_out[i]; }
+                }
+            }
+            let hn = cpu_rms_norm(&h, &out_nw, eps as f64);
+            cpu_logits = cpu_matvec(&emb_w, vocab, h_dim, &hn);
+        }
+
+        let max_cpu_err: f64 = logits_res_dec
+            .iter()
+            .zip(&cpu_logits)
+            .map(|(&a, &b)| (a as f64 - b).abs())
+            .fold(0.0, f64::max);
+        assert!(
+            max_cpu_err < 2e-4,
+            "GGUF MoE Metal decode vs FP64 CPU reference max_err={:.4e}",
+            max_cpu_err
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

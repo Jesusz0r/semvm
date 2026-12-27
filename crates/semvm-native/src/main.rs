@@ -134,7 +134,42 @@ fn cmd_inspect(model_dir: Option<&Path>) -> Result<(), String> {
         println!("  Architecture     : {}", mtype);
         println!("  Checkpoint Size  : {:.2} GB", model_gb);
         println!("  Safe Budget (85%): {:.2} GB", safe_budget);
-        if let Ok(spec) = ModelSpec::detect(dir) {
+        if crate::gguf::GgufFile::is_gguf_path(dir) {
+            if let Ok(gf) = crate::gguf::GgufFile::open(dir) {
+                if let Ok(spec) = gf.build_model_spec() {
+                    if spec.num_experts > 0 {
+                        let moe_l = (0..spec.num_hidden_layers)
+                            .filter(|l| {
+                                gf.tensors.contains_key(&format!("blk.{}.ffn_gate_inp.weight", l))
+                                    && (gf.tensors.contains_key(&format!("blk.{}.ffn_up_exps.weight", l))
+                                        || gf.tensors.contains_key(&format!("blk.{}.ffn_up.0.weight", l)))
+                            })
+                            .count();
+                        let has_gate = (0..spec.num_hidden_layers).any(|l| {
+                            gf.tensors.contains_key(&format!("blk.{}.ffn_gate_exps.weight", l))
+                                || gf.tensors.contains_key(&format!("blk.{}.ffn_gate.0.weight", l))
+                        });
+                        println!(
+                            "  MoE Layout       : {} / {} layers ({}-proj, {} experts, top-{})",
+                            moe_l,
+                            spec.num_hidden_layers,
+                            if has_gate { 3 } else { 2 },
+                            spec.num_experts,
+                            spec.top_k
+                        );
+                        if model_gb <= safe_budget {
+                            println!("  Zero-Disk Plan   : RESIDENT_FULL (native GGUF MoE, zero conversion)");
+                        } else {
+                            println!("  Zero-Disk Plan   : GGUF_NVME_STREAMING (zero-copy LRU from .gguf shards)");
+                        }
+                    } else if model_gb <= safe_budget {
+                        println!("  Auto Plan        : RESIDENT_FULL (fits comfortably in Metal working set)");
+                    } else {
+                        println!("  Auto Plan        : EXCEEDS SAFE BUDGET ({:.2} GB > {:.2} GB)", model_gb, safe_budget);
+                    }
+                }
+            }
+        } else if let Ok(spec) = ModelSpec::detect(dir) {
             if spec.num_experts > 0 {
                 let fmt_plan = |p: DirectMoePlan| match p {
                     DirectMoePlan::ResidentGpu { label, .. } => label,

@@ -4285,6 +4285,137 @@ constant ulong IQ2XXS_GRID[256] = {
     0x2b2b082b08080808ul, 0x2b2b190808192b08ul, 0x2b2b2b0819190808ul, 0x2b2b2b1908081908ul
 };
 
+constant ulong IQ2XS_GRID[512] = {
+    0x0808080808080808ul, 0x080808080808082bul, 0x0808080808081919ul, 0x0808080808082b08ul,
+    0x0808080808082b2bul, 0x0808080808190819ul, 0x0808080808191908ul, 0x080808080819192bul,
+    0x0808080808192b19ul, 0x08080808082b0808ul, 0x08080808082b082bul, 0x08080808082b1919ul,
+    0x08080808082b2b08ul, 0x0808080819080819ul, 0x0808080819081908ul, 0x080808081908192bul,
+    0x0808080819082b19ul, 0x0808080819190808ul, 0x080808081919082bul, 0x0808080819191919ul,
+    0x0808080819192b08ul, 0x08080808192b0819ul, 0x08080808192b1908ul, 0x080808082b080808ul,
+    0x080808082b08082bul, 0x080808082b081919ul, 0x080808082b082b08ul, 0x080808082b190819ul,
+    0x080808082b191908ul, 0x080808082b192b19ul, 0x080808082b2b0808ul, 0x0808081908080819ul,
+    0x0808081908081908ul, 0x080808190808192bul, 0x0808081908082b19ul, 0x0808081908190808ul,
+    0x080808190819082bul, 0x0808081908191919ul, 0x0808081908192b08ul, 0x0808081908192b2bul,
+    0x08080819082b0819ul, 0x08080819082b1908ul, 0x0808081919080808ul, 0x080808191908082bul,
+    0x0808081919081919ul, 0x0808081919082b08ul, 0x0808081919190819ul, 0x0808081919191908ul,
+    0x08080819192b0808ul, 0x08080819192b2b08ul, 0x080808192b080819ul, 0x080808192b081908ul,
+    0x080808192b190808ul, 0x0808082b08080808ul, 0x0808082b0808082bul, 0x0808082b08081919ul,
+    0x0808082b08082b08ul, 0x0808082b08190819ul, 0x0808082b08191908ul, 0x0808082b082b0808ul,
+    0x0808082b19080819ul, 0x0808082b19081908ul, 0x0808082b19190808ul, 0x0808082b19191919ul,
+    0x0808082b2b080808ul, 0x0808082b2b082b2bul, 0x0808190808080819ul, 0x0808190808081908ul,
+    0x080819080808192bul, 0x0808190808082b19ul, 0x0808190808190808ul, 0x080819080819082bul,
+    0x0808190808191919ul, 0x0808190808192b08ul, 0x08081908082b0819ul, 0x08081908082b1908ul,
+    0x0808190819080808ul, 0x080819081908082bul, 0x0808190819081919ul, 0x0808190819082b08ul,
+    0x0808190819190819ul, 0x0808190819191908ul, 0x080819081919192bul, 0x08081908192b0808ul,
+    0x080819082b080819ul, 0x080819082b081908ul, 0x080819082b190808ul, 0x0808191908080808ul,
+    0x080819190808082bul, 0x0808191908081919ul, 0x0808191908082b08ul, 0x0808191908190819ul,
+    0x0808191908191908ul, 0x08081919082b0808ul, 0x0808191919080819ul, 0x0808191919081908ul,
+    0x0808191919190808ul, 0x08081919192b0819ul, 0x080819192b080808ul, 0x0808192b08080819ul,
+    0x0808192b08081908ul, 0x0808192b08190808ul, 0x0808192b082b192bul, 0x0808192b19080808ul,
+    0x0808192b1908082bul, 0x0808192b2b081908ul, 0x08082b0808080808ul, 0x08082b080808082bul,
+    0x08082b0808081919ul, 0x08082b0808082b08ul, 0x08082b0808082b2bul, 0x08082b0808190819ul,
+    0x08082b0808191908ul, 0x08082b08082b0808ul, 0x08082b08082b1919ul, 0x08082b0819080819ul,
+    0x08082b0819081908ul, 0x08082b0819190808ul, 0x08082b0819192b08ul, 0x08082b082b080808ul,
+    0x08082b082b2b0808ul, 0x08082b082b2b2b2bul, 0x08082b1908080819ul, 0x08082b1908081908ul,
+    0x08082b1908190808ul, 0x08082b1919080808ul, 0x08082b192b080819ul, 0x08082b192b082b19ul,
+    0x08082b2b08080808ul, 0x08082b2b082b0808ul, 0x08082b2b082b2b08ul, 0x08082b2b2b19192bul,
+    0x08082b2b2b2b0808ul, 0x0819080808080819ul, 0x0819080808081908ul, 0x081908080808192bul,
+    0x0819080808082b19ul, 0x0819080808190808ul, 0x081908080819082bul, 0x0819080808191919ul,
+    0x0819080808192b08ul, 0x08190808082b0819ul, 0x08190808082b1908ul, 0x0819080819080808ul,
+    0x081908081908082bul, 0x0819080819081919ul, 0x0819080819082b08ul, 0x0819080819190819ul,
+    0x0819080819191908ul, 0x08190808192b0808ul, 0x08190808192b2b2bul, 0x081908082b080819ul,
+    0x081908082b081908ul, 0x081908082b190808ul, 0x0819081908080808ul, 0x081908190808082bul,
+    0x0819081908081919ul, 0x0819081908082b08ul, 0x0819081908190819ul, 0x0819081908191908ul,
+    0x08190819082b0808ul, 0x0819081919080819ul, 0x0819081919081908ul, 0x0819081919190808ul,
+    0x081908192b080808ul, 0x081908192b191908ul, 0x081908192b19192bul, 0x0819082b08080819ul,
+    0x0819082b08081908ul, 0x0819082b0808192bul, 0x0819082b08190808ul, 0x0819082b19080808ul,
+    0x0819082b192b0808ul, 0x0819190808080808ul, 0x081919080808082bul, 0x0819190808081919ul,
+    0x0819190808082b08ul, 0x0819190808190819ul, 0x0819190808191908ul, 0x08191908082b0808ul,
+    0x0819190819080819ul, 0x0819190819081908ul, 0x0819190819082b19ul, 0x0819190819190808ul,
+    0x08191908192b1908ul, 0x081919082b080808ul, 0x0819191908080819ul, 0x0819191908081908ul,
+    0x0819191908190808ul, 0x0819191919080808ul, 0x0819192b08080808ul, 0x0819192b08191908ul,
+    0x0819192b19082b19ul, 0x08192b0808080819ul, 0x08192b0808081908ul, 0x08192b0808190808ul,
+    0x08192b080819082bul, 0x08192b0819080808ul, 0x08192b0819191908ul, 0x08192b082b08192bul,
+    0x08192b1908080808ul, 0x08192b1908081919ul, 0x08192b19192b192bul, 0x08192b2b19190819ul,
+    0x08192b2b2b2b2b19ul, 0x082b080808080808ul, 0x082b08080808082bul, 0x082b080808081919ul,
+    0x082b080808082b08ul, 0x082b080808082b2bul, 0x082b080808190819ul, 0x082b080808191908ul,
+    0x082b0808082b0808ul, 0x082b080819080819ul, 0x082b080819081908ul, 0x082b080819190808ul,
+    0x082b08082b080808ul, 0x082b08082b2b0808ul, 0x082b081908080819ul, 0x082b081908081908ul,
+    0x082b081908190808ul, 0x082b081919080808ul, 0x082b081919082b08ul, 0x082b0819192b1919ul,
+    0x082b082b08080808ul, 0x082b082b082b082bul, 0x082b082b2b080808ul, 0x082b082b2b2b2b08ul,
+    0x082b190808080819ul, 0x082b190808081908ul, 0x082b190808190808ul, 0x082b1908082b2b19ul,
+    0x082b190819080808ul, 0x082b191908080808ul, 0x082b191919080819ul, 0x082b19191919082bul,
+    0x082b19192b192b19ul, 0x082b192b08080819ul, 0x082b192b08192b2bul, 0x082b192b2b2b192bul,
+    0x082b2b0808080808ul, 0x082b2b0808082b08ul, 0x082b2b0808082b2bul, 0x082b2b08082b0808ul,
+    0x082b2b0819191919ul, 0x082b2b082b082b08ul, 0x082b2b082b2b082bul, 0x082b2b19192b2b08ul,
+    0x082b2b192b190808ul, 0x082b2b2b08082b08ul, 0x082b2b2b082b0808ul, 0x082b2b2b2b08082bul,
+    0x082b2b2b2b082b08ul, 0x082b2b2b2b082b2bul, 0x1908080808080819ul, 0x1908080808081908ul,
+    0x190808080808192bul, 0x1908080808082b19ul, 0x1908080808190808ul, 0x190808080819082bul,
+    0x1908080808191919ul, 0x1908080808192b08ul, 0x19080808082b0819ul, 0x19080808082b1908ul,
+    0x1908080819080808ul, 0x190808081908082bul, 0x1908080819081919ul, 0x1908080819082b08ul,
+    0x1908080819082b2bul, 0x1908080819190819ul, 0x1908080819191908ul, 0x19080808192b0808ul,
+    0x19080808192b1919ul, 0x190808082b080819ul, 0x190808082b081908ul, 0x190808082b190808ul,
+    0x1908081908080808ul, 0x190808190808082bul, 0x1908081908081919ul, 0x1908081908082b08ul,
+    0x1908081908190819ul, 0x1908081908191908ul, 0x19080819082b0808ul, 0x1908081919080819ul,
+    0x1908081919081908ul, 0x1908081919190808ul, 0x190808192b080808ul, 0x190808192b081919ul,
+    0x190808192b2b082bul, 0x1908082b08080819ul, 0x1908082b08081908ul, 0x1908082b08190808ul,
+    0x1908082b0819082bul, 0x1908082b082b2b19ul, 0x1908082b19080808ul, 0x1908190808080808ul,
+    0x190819080808082bul, 0x1908190808081919ul, 0x1908190808082b08ul, 0x1908190808190819ul,
+    0x1908190808191908ul, 0x1908190808192b19ul, 0x19081908082b0808ul, 0x1908190819080819ul,
+    0x1908190819081908ul, 0x1908190819190808ul, 0x190819082b080808ul, 0x190819082b191908ul,
+    0x1908191908080819ul, 0x1908191908081908ul, 0x1908191908190808ul, 0x19081919082b1908ul,
+    0x1908191919080808ul, 0x190819192b192b2bul, 0x1908192b08080808ul, 0x1908192b08082b2bul,
+    0x1908192b19081908ul, 0x1908192b19190808ul, 0x19082b0808080819ul, 0x19082b0808081908ul,
+    0x19082b0808190808ul, 0x19082b0819080808ul, 0x19082b0819081919ul, 0x19082b0819191908ul,
+    0x19082b08192b082bul, 0x19082b1908080808ul, 0x19082b1908190819ul, 0x19082b1919081908ul,
+    0x19082b1919190808ul, 0x19082b19192b2b19ul, 0x19082b2b08081908ul, 0x1919080808080808ul,
+    0x191908080808082bul, 0x1919080808081919ul, 0x1919080808082b08ul, 0x1919080808190819ul,
+    0x1919080808191908ul, 0x19190808082b0808ul, 0x19190808082b2b08ul, 0x1919080819080819ul,
+    0x1919080819081908ul, 0x1919080819190808ul, 0x191908082b080808ul, 0x1919081908080819ul,
+    0x1919081908081908ul, 0x1919081908190808ul, 0x1919081908191919ul, 0x1919081919080808ul,
+    0x191908191908082bul, 0x1919082b08080808ul, 0x1919082b19081908ul, 0x1919082b2b2b2b2bul,
+    0x1919190808080819ul, 0x1919190808081908ul, 0x1919190808190808ul, 0x19191908082b0819ul,
+    0x1919190819080808ul, 0x19191908192b0808ul, 0x191919082b080819ul, 0x191919082b2b0819ul,
+    0x1919191908080808ul, 0x1919191908082b08ul, 0x191919192b080808ul, 0x191919192b082b08ul,
+    0x1919192b082b0819ul, 0x1919192b192b2b08ul, 0x1919192b2b2b0819ul, 0x19192b0808080808ul,
+    0x19192b0808191908ul, 0x19192b0819080819ul, 0x19192b0819190808ul, 0x19192b082b192b19ul,
+    0x19192b1908192b2bul, 0x19192b1919080808ul, 0x19192b191908082bul, 0x19192b2b2b081919ul,
+    0x192b080808080819ul, 0x192b080808081908ul, 0x192b080808190808ul, 0x192b080819080808ul,
+    0x192b080819191908ul, 0x192b0808192b082bul, 0x192b08082b08192bul, 0x192b08082b2b2b19ul,
+    0x192b081908080808ul, 0x192b082b082b1908ul, 0x192b082b19082b2bul, 0x192b082b2b19082bul,
+    0x192b190808080808ul, 0x192b19080819192bul, 0x192b191908190808ul, 0x192b191919080808ul,
+    0x192b191919081919ul, 0x192b19192b2b1908ul, 0x192b2b0808080819ul, 0x192b2b08192b2b2bul,
+    0x192b2b19082b1919ul, 0x192b2b2b0808192bul, 0x192b2b2b19191908ul, 0x192b2b2b192b082bul,
+    0x2b08080808080808ul, 0x2b0808080808082bul, 0x2b08080808081919ul, 0x2b08080808082b08ul,
+    0x2b08080808190819ul, 0x2b08080808191908ul, 0x2b080808082b0808ul, 0x2b080808082b2b2bul,
+    0x2b08080819080819ul, 0x2b08080819081908ul, 0x2b08080819190808ul, 0x2b0808082b080808ul,
+    0x2b0808082b08082bul, 0x2b0808082b2b2b08ul, 0x2b0808082b2b2b2bul, 0x2b08081908080819ul,
+    0x2b08081908081908ul, 0x2b0808190808192bul, 0x2b08081908190808ul, 0x2b08081919080808ul,
+    0x2b08081919190819ul, 0x2b08081919192b19ul, 0x2b08082b08080808ul, 0x2b08082b082b0808ul,
+    0x2b08082b2b080808ul, 0x2b08082b2b08082bul, 0x2b08082b2b2b0808ul, 0x2b08082b2b2b2b08ul,
+    0x2b08190808080819ul, 0x2b08190808081908ul, 0x2b08190808190808ul, 0x2b0819080819082bul,
+    0x2b08190808191919ul, 0x2b08190819080808ul, 0x2b081908192b0808ul, 0x2b0819082b082b19ul,
+    0x2b08191908080808ul, 0x2b08191919081908ul, 0x2b0819192b2b1919ul, 0x2b08192b08192b08ul,
+    0x2b08192b192b2b2bul, 0x2b082b0808080808ul, 0x2b082b0808082b08ul, 0x2b082b08082b1919ul,
+    0x2b082b0819192b2bul, 0x2b082b082b080808ul, 0x2b082b082b08082bul, 0x2b082b082b2b2b08ul,
+    0x2b082b190808192bul, 0x2b082b2b082b082bul, 0x2b082b2b2b080808ul, 0x2b082b2b2b082b08ul,
+    0x2b082b2b2b19192bul, 0x2b082b2b2b2b2b08ul, 0x2b19080808080819ul, 0x2b19080808081908ul,
+    0x2b19080808190808ul, 0x2b19080819080808ul, 0x2b1908081919192bul, 0x2b1908082b081908ul,
+    0x2b19081908080808ul, 0x2b190819082b082bul, 0x2b190819192b1908ul, 0x2b19082b1919192bul,
+    0x2b19082b2b082b19ul, 0x2b19190808080808ul, 0x2b19190808081919ul, 0x2b19190819081908ul,
+    0x2b19190819190808ul, 0x2b19190819192b08ul, 0x2b191919082b2b19ul, 0x2b1919192b190808ul,
+    0x2b1919192b19082bul, 0x2b19192b19080819ul, 0x2b192b0819190819ul, 0x2b192b082b2b192bul,
+    0x2b192b1919082b19ul, 0x2b192b2b08191919ul, 0x2b192b2b192b0808ul, 0x2b2b080808080808ul,
+    0x2b2b08080808082bul, 0x2b2b080808082b08ul, 0x2b2b080808082b2bul, 0x2b2b0808082b0808ul,
+    0x2b2b0808082b2b2bul, 0x2b2b08082b2b0808ul, 0x2b2b081919190819ul, 0x2b2b081919192b19ul,
+    0x2b2b08192b2b192bul, 0x2b2b082b08080808ul, 0x2b2b082b0808082bul, 0x2b2b082b08082b08ul,
+    0x2b2b082b082b2b2bul, 0x2b2b082b2b080808ul, 0x2b2b082b2b2b0808ul, 0x2b2b190819080808ul,
+    0x2b2b19082b191919ul, 0x2b2b192b192b1919ul, 0x2b2b192b2b192b08ul, 0x2b2b2b0808082b2bul,
+    0x2b2b2b08082b0808ul, 0x2b2b2b08082b082bul, 0x2b2b2b08082b2b08ul, 0x2b2b2b082b2b0808ul,
+    0x2b2b2b082b2b2b08ul, 0x2b2b2b1908081908ul, 0x2b2b2b192b081908ul, 0x2b2b2b192b08192bul,
+    0x2b2b2b2b082b2b08ul, 0x2b2b2b2b082b2b2bul, 0x2b2b2b2b2b190819ul, 0x2b2b2b2b2b2b2b2bul,
+};
+
 constant uint IQ3XXS_GRID[256] = {
     0x04040404u, 0x04040414u, 0x04040424u, 0x04040c0cu, 0x04040c1cu, 0x04040c3eu, 0x04041404u, 0x04041414u,
     0x04041c0cu, 0x04042414u, 0x04043e1cu, 0x04043e2cu, 0x040c040cu, 0x040c041cu, 0x040c0c04u, 0x040c0c14u,
@@ -4689,6 +4820,7 @@ inline uint gguf_row_bytes(uint in_dim, uint gtype) {
     if (gtype == 100u) return in_dim * 4u;               // F32
     if (gtype == 1u || gtype == 30u) return in_dim * 2u; // F16 / BF16
     if (gtype == 2u)  return (in_dim >> 5) * 18u;        // Q4_0
+    if (gtype == 6u)  return (in_dim >> 5) * 22u;        // Q5_0
     if (gtype == 8u)  return (in_dim >> 5) * 34u;        // Q8_0
     if (gtype == 10u) return (in_dim >> 8) * 84u;        // Q2_K
     if (gtype == 11u) return (in_dim >> 8) * 110u;       // Q3_K
@@ -4696,6 +4828,7 @@ inline uint gguf_row_bytes(uint in_dim, uint gtype) {
     if (gtype == 13u) return (in_dim >> 8) * 176u;       // Q5_K
     if (gtype == 14u) return (in_dim >> 8) * 210u;       // Q6_K
     if (gtype == 16u) return (in_dim >> 8) * 66u;        // IQ2_XXS
+    if (gtype == 17u) return (in_dim >> 8) * 74u;        // IQ2_XS
     if (gtype == 18u) return (in_dim >> 8) * 98u;        // IQ3_XXS
     if (gtype == 20u) return (in_dim >> 5) * 18u;        // IQ4_NL
     if (gtype == 21u) return (in_dim >> 8) * 110u;       // IQ3_S
@@ -4735,6 +4868,17 @@ inline float gguf_dequant_elem(const device uchar* row, uint k, uint gtype) {
         uchar b = blk[2u + (r & 15u)];
         int q = (r < 16u) ? int(b & 0xFu) : int(b >> 4u);
         return float(q - 8) * d;
+    } else if (gtype == 6u) {
+        // Q5_0: 32 weights = 2B f16 d + 4B u32 qh + 16B qs
+        const device uchar* blk = row + (k >> 5) * 22u;
+        float d = gguf_load_f16_unaligned(blk);
+        uint qh = uint(blk[2]) | (uint(blk[3]) << 8u) | (uint(blk[4]) << 16u) | (uint(blk[5]) << 24u);
+        uint r  = k & 31u;
+        uint j  = r & 15u;
+        uchar b = blk[6u + j];
+        uint lo = (r < 16u) ? uint(b & 0xFu) : uint(b >> 4u);
+        uint hi = (r < 16u) ? (((qh >> j) << 4u) & 0x10u) : ((qh >> (j + 12u)) & 0x10u);
+        return float(int(lo | hi) - 16) * d;
     } else if (gtype == 8u) {
         // Q8_0: 32 weights = 2B f16 d + 32B int8 qs
         const device uchar* blk = row + (k >> 5) * 34u;
@@ -4805,6 +4949,24 @@ inline float gguf_dequant_elem(const device uchar* row, uint k, uint gtype) {
         ulong grid = IQ2XXS_GRID[p[l]];
         uchar signs = KSIGNS_IQ2XS[(aux1 >> (7u * l)) & 127u];
         float gv = float((grid >> (8u * j)) & 0xFFul);
+        return ((signs & (1u << j)) != 0u) ? (-db * gv) : (db * gv);
+    } else if (gtype == 17u) {
+        // IQ2_XS: 256 weights = 2B f16 d + 64B qs (32xu16) + 8B scales
+        const device uchar* blk = row + (k >> 8) * 74u;
+        float d = gguf_load_f16_unaligned(blk);
+        uint r    = k & 255u;
+        uint ib32 = r >> 5;
+        uint in32 = r & 31u;
+        uint l    = in32 >> 3;
+        uint j    = in32 & 7u;
+        uchar sc  = blk[66u + ib32];
+        uint sc4  = (l < 2u) ? uint(sc & 0xFu) : uint(sc >> 4u);
+        float db  = d * (0.5f + float(sc4)) * 0.25f;
+        uint qoff = 2u + 2u * (4u * ib32 + l);
+        uint q16  = uint(blk[qoff]) | (uint(blk[qoff + 1u]) << 8u);
+        ulong grid = IQ2XS_GRID[q16 & 511u];
+        uchar signs = KSIGNS_IQ2XS[q16 >> 9u];
+        float gv   = float((grid >> (8u * j)) & 0xFFul);
         return ((signs & (1u << j)) != 0u) ? (-db * gv) : (db * gv);
     } else if (gtype == 18u) {
         // IQ3_XXS: 256 weights = 2B f16 d + 64B qs + 32B scales_and_signs
@@ -5493,6 +5655,144 @@ inline void gguf_dot_2rows(
                 acc1 += db1 * (dot(w1a, x0) + dot(w1b, x1));
             }
         }
+    } else if (gtype == 6u) {
+        // High-bandwidth Q5_0: 4 lanes/block (8 blocks in parallel!), 8 weights/lane sharing float4 x!
+        uint n_b = in_dim >> 5;
+        uint ib  = lane >> 2;
+        uint j0  = (lane & 3u) << 2;
+        for (uint b = ib; b < n_b; b += 8u) {
+            float4 xl = *(const device float4*)(x + (b << 5) + j0);
+            float4 xh = *(const device float4*)(x + (b << 5) + 16u + j0);
+
+            const device uchar* b0 = wr0 + b * 22u;
+            float d0 = gguf_load_f16_unaligned(b0);
+            uint qh0 = uint(b0[2]) | (uint(b0[3]) << 8u) | (uint(b0[4]) << 16u) | (uint(b0[5]) << 24u);
+            uchar q00 = b0[6u + j0], q01 = b0[7u + j0], q02 = b0[8u + j0], q03 = b0[9u + j0];
+            float4 w0l = float4(
+                float(int((q00 & 0xFu) | (((qh0 >> (j0 + 0u)) << 4u) & 0x10u)) - 16),
+                float(int((q01 & 0xFu) | (((qh0 >> (j0 + 1u)) << 4u) & 0x10u)) - 16),
+                float(int((q02 & 0xFu) | (((qh0 >> (j0 + 2u)) << 4u) & 0x10u)) - 16),
+                float(int((q03 & 0xFu) | (((qh0 >> (j0 + 3u)) << 4u) & 0x10u)) - 16)
+            );
+            float4 w0h = float4(
+                float(int((q00 >> 4u) | ((qh0 >> (j0 + 12u)) & 0x10u)) - 16),
+                float(int((q01 >> 4u) | ((qh0 >> (j0 + 13u)) & 0x10u)) - 16),
+                float(int((q02 >> 4u) | ((qh0 >> (j0 + 14u)) & 0x10u)) - 16),
+                float(int((q03 >> 4u) | ((qh0 >> (j0 + 15u)) & 0x10u)) - 16)
+            );
+            acc0 += d0 * (dot(w0l, xl) + dot(w0h, xh));
+
+            if (has_r1) {
+                const device uchar* b1 = wr1 + b * 22u;
+                float d1 = gguf_load_f16_unaligned(b1);
+                uint qh1 = uint(b1[2]) | (uint(b1[3]) << 8u) | (uint(b1[4]) << 16u) | (uint(b1[5]) << 24u);
+                uchar q10 = b1[6u + j0], q11 = b1[7u + j0], q12 = b1[8u + j0], q13 = b1[9u + j0];
+                float4 w1l = float4(
+                    float(int((q10 & 0xFu) | (((qh1 >> (j0 + 0u)) << 4u) & 0x10u)) - 16),
+                    float(int((q11 & 0xFu) | (((qh1 >> (j0 + 1u)) << 4u) & 0x10u)) - 16),
+                    float(int((q12 & 0xFu) | (((qh1 >> (j0 + 2u)) << 4u) & 0x10u)) - 16),
+                    float(int((q13 & 0xFu) | (((qh1 >> (j0 + 3u)) << 4u) & 0x10u)) - 16)
+                );
+                float4 w1h = float4(
+                    float(int((q10 >> 4u) | ((qh1 >> (j0 + 12u)) & 0x10u)) - 16),
+                    float(int((q11 >> 4u) | ((qh1 >> (j0 + 13u)) & 0x10u)) - 16),
+                    float(int((q12 >> 4u) | ((qh1 >> (j0 + 14u)) & 0x10u)) - 16),
+                    float(int((q13 >> 4u) | ((qh1 >> (j0 + 15u)) & 0x10u)) - 16)
+                );
+                acc1 += d1 * (dot(w1l, xl) + dot(w1h, xh));
+            }
+        }
+    } else if (gtype == 17u) {
+        // High-bandwidth IQ2_XS: 32 lanes/superblock (1 lane = 8-weight sub-vector!), sharing float4 x0/x1!
+        uint n_sb = in_dim >> 8;
+        uint ib32 = lane >> 2;
+        uint l    = lane & 3u;
+        uint qoff = 2u + 2u * (4u * ib32 + l);
+        for (uint b = 0u; b < n_sb; ++b) {
+            uint kb = (b << 8) + (ib32 << 5) + (l << 3);
+            float4 x0 = *(const device float4*)(x + kb);
+            float4 x1 = *(const device float4*)(x + kb + 4u);
+
+            const device uchar* blk0 = wr0 + b * 74u;
+            float d0  = gguf_load_f16_unaligned(blk0);
+            uchar sc0 = blk0[66u + ib32];
+            float db0 = d0 * (0.5f + float((l < 2u) ? (sc0 & 0xFu) : (sc0 >> 4u))) * 0.25f;
+            uint q160 = uint(blk0[qoff]) | (uint(blk0[qoff + 1u]) << 8u);
+            ulong g0  = IQ2XS_GRID[q160 & 511u];
+            uchar sg0 = KSIGNS_IQ2XS[q160 >> 9u];
+            float4 w0a = float4(
+                ((sg0 &  1u) != 0u) ? -float((g0 >>  0u) & 0xFFul) : float((g0 >>  0u) & 0xFFul),
+                ((sg0 &  2u) != 0u) ? -float((g0 >>  8u) & 0xFFul) : float((g0 >>  8u) & 0xFFul),
+                ((sg0 &  4u) != 0u) ? -float((g0 >> 16u) & 0xFFul) : float((g0 >> 16u) & 0xFFul),
+                ((sg0 &  8u) != 0u) ? -float((g0 >> 24u) & 0xFFul) : float((g0 >> 24u) & 0xFFul)
+            );
+            float4 w0b = float4(
+                ((sg0 &  16u) != 0u) ? -float((g0 >> 32u) & 0xFFul) : float((g0 >> 32u) & 0xFFul),
+                ((sg0 &  32u) != 0u) ? -float((g0 >> 40u) & 0xFFul) : float((g0 >> 40u) & 0xFFul),
+                ((sg0 &  64u) != 0u) ? -float((g0 >> 48u) & 0xFFul) : float((g0 >> 48u) & 0xFFul),
+                ((sg0 & 128u) != 0u) ? -float((g0 >> 56u) & 0xFFul) : float((g0 >> 56u) & 0xFFul)
+            );
+            acc0 += db0 * (dot(w0a, x0) + dot(w0b, x1));
+
+            if (has_r1) {
+                const device uchar* blk1 = wr1 + b * 74u;
+                float d1  = gguf_load_f16_unaligned(blk1);
+                uchar sc1 = blk1[66u + ib32];
+                float db1 = d1 * (0.5f + float((l < 2u) ? (sc1 & 0xFu) : (sc1 >> 4u))) * 0.25f;
+                uint q161 = uint(blk1[qoff]) | (uint(blk1[qoff + 1u]) << 8u);
+                ulong g1  = IQ2XS_GRID[q161 & 511u];
+                uchar sg1 = KSIGNS_IQ2XS[q161 >> 9u];
+                float4 w1a = float4(
+                    ((sg1 &  1u) != 0u) ? -float((g1 >>  0u) & 0xFFul) : float((g1 >>  0u) & 0xFFul),
+                    ((sg1 &  2u) != 0u) ? -float((g1 >>  8u) & 0xFFul) : float((g1 >>  8u) & 0xFFul),
+                    ((sg1 &  4u) != 0u) ? -float((g1 >> 16u) & 0xFFul) : float((g1 >> 16u) & 0xFFul),
+                    ((sg1 &  8u) != 0u) ? -float((g1 >> 24u) & 0xFFul) : float((g1 >> 24u) & 0xFFul)
+                );
+                float4 w1b = float4(
+                    ((sg1 &  16u) != 0u) ? -float((g1 >> 32u) & 0xFFul) : float((g1 >> 32u) & 0xFFul),
+                    ((sg1 &  32u) != 0u) ? -float((g1 >> 40u) & 0xFFul) : float((g1 >> 40u) & 0xFFul),
+                    ((sg1 &  64u) != 0u) ? -float((g1 >> 48u) & 0xFFul) : float((g1 >> 48u) & 0xFFul),
+                    ((sg1 & 128u) != 0u) ? -float((g1 >> 56u) & 0xFFul) : float((g1 >> 56u) & 0xFFul)
+                );
+                acc1 += db1 * (dot(w1a, x0) + dot(w1b, x1));
+            }
+        }
+    } else if (gtype == 23u) {
+        // High-bandwidth IQ4_XS: 32 lanes/superblock (4 lanes per 32-weight sub-block!), sharing float4 xl/xh!
+        uint n_sb = in_dim >> 8;
+        uint ib   = lane >> 2;
+        uint j0   = (lane & 3u) << 2;
+        for (uint b = 0u; b < n_sb; ++b) {
+            uint kb = (b << 8) + (ib << 5) + j0;
+            float4 xl = *(const device float4*)(x + kb);
+            float4 xh = *(const device float4*)(x + kb + 16u);
+
+            const device uchar* blk0 = wr0 + b * 136u;
+            float d0  = gguf_load_f16_unaligned(blk0);
+            uint sh0  = uint(blk0[2]) | (uint(blk0[3]) << 8u);
+            uint sl0  = (blk0[4u + (ib >> 1)] >> (4u * (ib & 1u))) & 0xFu;
+            float dl0 = d0 * float(int(sl0 | (((sh0 >> (2u * ib)) & 3u) << 4u)) - 32);
+            const device uchar* qp0 = blk0 + 8u + ib * 16u + j0;
+            float4 w0l = float4(float(KVALUES_IQ4NL[qp0[0] & 0xFu]), float(KVALUES_IQ4NL[qp0[1] & 0xFu]),
+                                float(KVALUES_IQ4NL[qp0[2] & 0xFu]), float(KVALUES_IQ4NL[qp0[3] & 0xFu]));
+            float4 w0h = float4(float(KVALUES_IQ4NL[qp0[0] >> 4u]), float(KVALUES_IQ4NL[qp0[1] >> 4u]),
+                                float(KVALUES_IQ4NL[qp0[2] >> 4u]), float(KVALUES_IQ4NL[qp0[3] >> 4u]));
+            acc0 += dl0 * (dot(w0l, xl) + dot(w0h, xh));
+
+            if (has_r1) {
+                const device uchar* blk1 = wr1 + b * 136u;
+                float d1  = gguf_load_f16_unaligned(blk1);
+                uint sh1  = uint(blk1[2]) | (uint(blk1[3]) << 8u);
+                uint sl1  = (blk1[4u + (ib >> 1)] >> (4u * (ib & 1u))) & 0xFu;
+                float dl1 = d1 * float(int(sl1 | (((sh1 >> (2u * ib)) & 3u) << 4u)) - 32);
+                const device uchar* qp1 = blk1 + 8u + ib * 16u + j0;
+                float4 w1l = float4(float(KVALUES_IQ4NL[qp1[0] & 0xFu]), float(KVALUES_IQ4NL[qp1[1] & 0xFu]),
+                                    float(KVALUES_IQ4NL[qp1[2] & 0xFu]), float(KVALUES_IQ4NL[qp1[3] & 0xFu]));
+                float4 w1h = float4(float(KVALUES_IQ4NL[qp1[0] >> 4u]), float(KVALUES_IQ4NL[qp1[1] >> 4u]),
+                                    float(KVALUES_IQ4NL[qp1[2] >> 4u]), float(KVALUES_IQ4NL[qp1[3] >> 4u]));
+                acc1 += dl1 * (dot(w1l, xl) + dot(w1h, xh));
+            }
+        }
     } else if (gtype == 20u) {
         // High-bandwidth IQ4_NL: 4 lanes/block (8 blocks in parallel!), 8 weights/lane sharing float4 x!
         uint n_b = in_dim >> 5;
@@ -6120,6 +6420,60 @@ kernel void qmm_simd_gguf(
                 for (uint j = 0u; j < 8u; ++j) {
                     float gv = float((grid >> (8u * j)) & 0xFFul);
                     sh_W[w_dst + j] = half(((signs & (1u << j)) != 0u) ? (-db * gv) : (db * gv));
+                }
+            } else if (a.gguf_type == 6u) {
+                // Fast 8-weight Q5_0 decode (1 scale + 1 qh load for all 8 weights!)
+                const device uchar* blk = wr + (k0 >> 5) * 22u;
+                float d = gguf_load_f16_unaligned(blk);
+                uint qh = uint(blk[2]) | (uint(blk[3]) << 8u) | (uint(blk[4]) << 16u) | (uint(blk[5]) << 24u);
+                uint r = k0 & 31u;
+                uint j0 = r & 15u;
+                const device uchar* qp = blk + 6u + j0;
+                if (r < 16u) {
+                    for (uint j = 0u; j < 8u; ++j) {
+                        uint lo = uint(qp[j] & 0xFu);
+                        uint hi = ((qh >> (j0 + j)) << 4u) & 0x10u;
+                        sh_W[w_dst + j] = half(float(int(lo | hi) - 16) * d);
+                    }
+                } else {
+                    for (uint j = 0u; j < 8u; ++j) {
+                        uint lo = uint(qp[j] >> 4u);
+                        uint hi = (qh >> (j0 + j + 12u)) & 0x10u;
+                        sh_W[w_dst + j] = half(float(int(lo | hi) - 16) * d);
+                    }
+                }
+            } else if (a.gguf_type == 17u) {
+                // Fast 8-weight sub-vector IQ2_XS decode (1 scale + 1 grid lookup for all 8 weights!)
+                const device uchar* blk = wr + (k0 >> 8) * 74u;
+                float d = gguf_load_f16_unaligned(blk);
+                uint r = k0 & 255u;
+                uint ib32 = r >> 5;
+                uint l = (r & 31u) >> 3;
+                uchar sc = blk[66u + ib32];
+                float db = d * (0.5f + float((l < 2u) ? (sc & 0xFu) : (sc >> 4u))) * 0.25f;
+                uint qoff = 2u + 2u * (4u * ib32 + l);
+                uint q16 = uint(blk[qoff]) | (uint(blk[qoff + 1u]) << 8u);
+                ulong grid = IQ2XS_GRID[q16 & 511u];
+                uchar signs = KSIGNS_IQ2XS[q16 >> 9u];
+                for (uint j = 0u; j < 8u; ++j) {
+                    float gv = float((grid >> (8u * j)) & 0xFFul);
+                    sh_W[w_dst + j] = half(((signs & (1u << j)) != 0u) ? (-db * gv) : (db * gv));
+                }
+            } else if (a.gguf_type == 23u) {
+                // Fast 8-weight sub-block IQ4_XS decode (1 scale load for all 8 weights!)
+                const device uchar* blk = wr + (k0 >> 8) * 136u;
+                float d = gguf_load_f16_unaligned(blk);
+                uint sh = uint(blk[2]) | (uint(blk[3]) << 8u);
+                uint r = k0 & 255u;
+                uint ib = r >> 5;
+                uint sl = (blk[4u + (ib >> 1)] >> (4u * (ib & 1u))) & 0xFu;
+                float dl = d * float(int(sl | (((sh >> (2u * ib)) & 3u) << 4u)) - 32);
+                uint in32 = r & 31u;
+                const device uchar* qp = blk + 8u + ib * 16u + (in32 & 15u);
+                if (in32 < 16u) {
+                    for (uint j = 0u; j < 8u; ++j) sh_W[w_dst + j] = half(dl * float(KVALUES_IQ4NL[qp[j] & 0xFu]));
+                } else {
+                    for (uint j = 0u; j < 8u; ++j) sh_W[w_dst + j] = half(dl * float(KVALUES_IQ4NL[qp[j] >> 4u]));
                 }
             } else if (a.gguf_type == 20u) {
                 // Fast 8-weight sub-block IQ4_NL decode (1 f16 scale load for all 8 weights, FP32 mul!)
@@ -9983,5 +10337,142 @@ kernel void mla_csa2_attn(
             val = fma(sh_acc[s * 1024u + r], w_sg[s], val);
         }
         out_h[r] = val * inv_l;
+    }
+}
+
+// ============================================================================
+// 27. Native Zero-Conversion GGUF MoE Switch Kernels (ALL 20 GGML/OCP Formats)
+//     Supports BOTH Resident 3D `*_exps.weight` buffers AND Zero-Copy NVMe LRU
+//     slot arenas, mixed quant types per projection/layer, 3-proj SwiGLU/GeGLU
+//     & 2-proj ReLU^2, single-token decode AND batched prefill!
+// ============================================================================
+
+struct SwitchGgufArgs {
+    ulong gate_stride;
+    ulong up_stride;
+    ulong down_stride;
+    uint  gate_off;
+    uint  up_off;
+    uint  down_off;
+    uint  hidden_size;
+    uint  moe_inter;
+    uint  top_k;
+    uint  batch;
+    uint  gate_type; // 0 = 2-proj ReLU^2 (no gate projection)
+    uint  up_type;
+    uint  down_type;
+    uint  flags;     // bit0=has_shared, bit1=has_shared_gate, bit2=overwrite_dst, bit3=use_geglu
+    uint  _p0;
+};
+
+// Fused Gate+Up+Activation for Native GGUF MoE (decode & batched prefill).
+// Grid: (ceil(moe_inter / 8), batch * top_k, 1), TG: (128, 1, 1) -> 8 output rows/TG (2 rows/SG)
+kernel void switch_gguf_gate_up_act(
+    const device uchar*  gate_buf [[buffer(0)]],
+    const device uchar*  up_buf   [[buffer(1)]],
+    const device float*  x        [[buffer(2)]], // [batch, hidden_size]
+    const device uint*   slot_ids [[buffer(3)]], // [batch * top_k]
+    device float*        mid_out  [[buffer(4)]], // [batch * top_k, moe_inter]
+    constant SwitchGgufArgs& a    [[buffer(5)]],
+    uint2 tg_pos                  [[threadgroup_position_in_grid]],
+    uint2 tid2                    [[thread_position_in_threadgroup]]
+) {
+    uint tid   = tid2.x;
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint pair  = tg_pos.y;
+    if (pair >= a.batch * a.top_k) return;
+    uint row0  = (tg_pos.x << 3) + (sg_id << 1);
+    if (row0 >= a.moe_inter) return;
+    bool has_r1 = (row0 + 1u) < a.moe_inter;
+
+    uint b    = pair / a.top_k;
+    uint slot = slot_ids[pair];
+    const device float* xr = x + ulong(b) * ulong(a.hidden_size);
+
+    uint u_rb = gguf_row_bytes(a.hidden_size, a.up_type);
+    const device uchar* ur0 = up_buf + ulong(slot) * a.up_stride + ulong(a.up_off) + ulong(row0) * ulong(u_rb);
+    const device uchar* ur1 = has_r1 ? (ur0 + u_rb) : ur0;
+    float u0, u1;
+    gguf_dot_2rows(ur0, ur1, has_r1, xr, a.hidden_size, a.up_type, lane, u0, u1);
+
+    float y0, y1;
+    if (a.gate_type != 0u) {
+        uint g_rb = gguf_row_bytes(a.hidden_size, a.gate_type);
+        const device uchar* gr0 = gate_buf + ulong(slot) * a.gate_stride + ulong(a.gate_off) + ulong(row0) * ulong(g_rb);
+        const device uchar* gr1 = has_r1 ? (gr0 + g_rb) : gr0;
+        float g0, g1;
+        gguf_dot_2rows(gr0, gr1, has_r1, xr, a.hidden_size, a.gate_type, lane, g0, g1);
+        uint use_geglu = (a.flags >> 3u) & 1u;
+        y0 = apply_gated_act(g0, u0, use_geglu);
+        y1 = apply_gated_act(g1, u1, use_geglu);
+    } else {
+        float r0 = max(u0, 0.0f);
+        float r1 = max(u1, 0.0f);
+        y0 = r0 * r0;
+        y1 = r1 * r1;
+    }
+
+    if (lane == 0u) {
+        ulong ob = ulong(pair) * ulong(a.moe_inter);
+        mid_out[ob + row0] = y0;
+        if (has_r1) mid_out[ob + row0 + 1u] = y1;
+    }
+}
+
+// Weighted Down Projection + Shared Expert Merge + Residual Accumulate for Native GGUF MoE.
+// Grid: (ceil(hidden_size / 8), batch, 1), TG: (128, 1, 1) -> ZERO atomics!
+kernel void switch_gguf_down_accum(
+    const device uchar*  down_buf    [[buffer(0)]],
+    const device float*  mid_in      [[buffer(1)]], // [batch * top_k, moe_inter]
+    const device uint*   slot_ids    [[buffer(2)]], // [batch * top_k]
+    const device float*  top_w       [[buffer(3)]], // [batch * top_k]
+    const device float*  sh_out      [[buffer(4)]], // [batch, hidden_size]
+    const device float*  sh_gate_val [[buffer(5)]], // [batch]
+    device float*        dst         [[buffer(6)]], // [batch, hidden_size]
+    constant SwitchGgufArgs& a       [[buffer(7)]],
+    uint2 tg_pos                     [[threadgroup_position_in_grid]],
+    uint2 tid2                       [[thread_position_in_threadgroup]]
+) {
+    uint tid   = tid2.x;
+    uint sg_id = tid >> 5;
+    uint lane  = tid & 31u;
+    uint b     = tg_pos.y;
+    if (b >= a.batch) return;
+    uint row0  = (tg_pos.x << 3) + (sg_id << 1);
+    if (row0 >= a.hidden_size) return;
+    bool has_r1 = (row0 + 1u) < a.hidden_size;
+
+    uint d_rb = gguf_row_bytes(a.moe_inter, a.down_type);
+    float tot0 = 0.0f;
+    float tot1 = 0.0f;
+
+    for (uint k = 0u; k < a.top_k; ++k) {
+        uint pair = b * a.top_k + k;
+        uint slot = slot_ids[pair];
+        float wt  = top_w[pair];
+        const device uchar* dr0 = down_buf + ulong(slot) * a.down_stride + ulong(a.down_off) + ulong(row0) * ulong(d_rb);
+        const device uchar* dr1 = has_r1 ? (dr0 + d_rb) : dr0;
+        const device float* mr  = mid_in + ulong(pair) * ulong(a.moe_inter);
+        float a0, a1;
+        gguf_dot_2rows(dr0, dr1, has_r1, mr, a.moe_inter, a.down_type, lane, a0, a1);
+        tot0 = fma(wt, a0, tot0);
+        tot1 = fma(wt, a1, tot1);
+    }
+
+    if (lane == 0u) {
+        ulong hb = ulong(b) * ulong(a.hidden_size);
+        if ((a.flags & 1u) != 0u) {
+            float sg = ((a.flags & 2u) != 0u) ? (1.0f / (1.0f + exp(-sh_gate_val[b]))) : 1.0f;
+            tot0 = fma(sg, sh_out[hb + row0], tot0);
+            if (has_r1) tot1 = fma(sg, sh_out[hb + row0 + 1u], tot1);
+        }
+        if ((a.flags & 4u) != 0u) {
+            dst[hb + row0] = tot0;
+            if (has_r1) dst[hb + row0 + 1u] = tot1;
+        } else {
+            dst[hb + row0] += tot0;
+            if (has_r1) dst[hb + row0 + 1u] += tot1;
+        }
     }
 }

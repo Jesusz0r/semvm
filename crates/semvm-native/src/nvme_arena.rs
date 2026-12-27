@@ -19,6 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::compiler::{dequant_expert_matrix, quantize_matrix_affine};
+use crate::gguf::GgufFile;
 use crate::json::Json;
 use crate::metal::{MetalBuf, MetalCtx};
 use crate::safetensors::{DType, SafetensorsStore};
@@ -567,6 +568,45 @@ impl DirectExpertMap {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum GgufExpertLoc {
+    Stacked { fd: i32, base_off: usize, per_e_bytes: usize },
+    PerExpert { experts: Vec<(i32, usize, usize)> },
+}
+
+#[derive(Debug, Clone)]
+pub struct GgufMoeLayerSource {
+    pub gate: Option<GgufExpertLoc>,
+    pub up: GgufExpertLoc,
+    pub down: GgufExpertLoc,
+    pub gate_off: u32,
+    pub up_off: u32,
+    pub down_off: u32,
+    pub record_bytes: usize,
+}
+
+impl GgufMoeLayerSource {
+    fn read_loc(loc: &GgufExpertLoc, eid: usize, dst: *mut u8) -> Result<(), String> {
+        let (fd, off, len) = match loc {
+            GgufExpertLoc::Stacked { fd, base_off, per_e_bytes } => (*fd, *base_off + eid * *per_e_bytes, *per_e_bytes),
+            GgufExpertLoc::PerExpert { experts } => experts[eid],
+        };
+        pread_exact_raw(fd, dst, len, off as i64)
+    }
+
+    fn read_expert(&self, eid: u32, dst: *mut u8) -> Result<(), String> {
+        let e = eid as usize;
+        unsafe {
+            if let Some(ref g) = self.gate {
+                Self::read_loc(g, e, dst.add(self.gate_off as usize))?;
+            }
+            Self::read_loc(&self.up, e, dst.add(self.up_off as usize))?;
+            Self::read_loc(&self.down, e, dst.add(self.down_off as usize))?;
+        }
+        Ok(())
+    }
+}
+
 enum ReadSource {
     SlabFile {
         _file: File,
@@ -580,6 +620,10 @@ enum ReadSource {
         map: DirectExpertMap,
         dst_offs: [u32; 9],
     },
+    DirectGguf {
+        _gguf: Arc<GgufFile>,
+        layers: Vec<Option<GgufMoeLayerSource>>,
+    },
     ResidentOnly,
 }
 
@@ -587,6 +631,16 @@ unsafe impl Send for ReadSource {}
 unsafe impl Sync for ReadSource {}
 
 impl ReadSource {
+    fn layer_record_bytes(&self, layer: usize, default_rec: usize) -> usize {
+        match self {
+            ReadSource::DirectGguf { layers, .. } => layers
+                .get(layer)
+                .and_then(|opt| opt.as_ref().map(|s| s.record_bytes))
+                .unwrap_or(default_rec),
+            _ => default_rec,
+        }
+    }
+
     fn read_expert(&self, layer: usize, eid: u32, dst: *mut u8) -> Result<(), String> {
         match self {
             ReadSource::SlabFile { fd, rec_stride, n_experts, rec_bytes, .. } => {
@@ -595,6 +649,12 @@ impl ReadSource {
             }
             ReadSource::DirectSafetensors { map, dst_offs, .. } => {
                 map.read_q4_expert(layer, eid, dst, dst_offs)
+            }
+            ReadSource::DirectGguf { layers, .. } => {
+                let Some(ref src) = layers[layer] else {
+                    return Ok(());
+                };
+                src.read_expert(eid, dst)
             }
             ReadSource::ResidentOnly => Err("read_expert called on ResidentOnly arena".into()),
         }
@@ -1031,7 +1091,8 @@ impl MetalSlabArena {
                             let guard = lock.lock().unwrap();
                             guard.layers[j.layer].buf_ptr
                         };
-                        let dst = unsafe { (buf_ptr as *mut u8).add(j.slot as usize * rec_bytes) };
+                        let layer_rec = src.layer_record_bytes(j.layer, rec_bytes);
+                        let dst = unsafe { (buf_ptr as *mut u8).add(j.slot as usize * layer_rec) };
                         let read_res = src.read_expert(j.layer, j.expert_id, dst);
 
                         let (lock, cvar) = &*st;
@@ -1039,9 +1100,9 @@ impl MetalSlabArena {
                         match read_res {
                             Ok(()) => {
                                 if j.is_prefetch {
-                                    pb_ctr.fetch_add(rec_bytes as u64, Ordering::Relaxed);
+                                    pb_ctr.fetch_add(layer_rec as u64, Ordering::Relaxed);
                                 } else {
-                                    db_ctr.fetch_add(rec_bytes as u64, Ordering::Relaxed);
+                                    db_ctr.fetch_add(layer_rec as u64, Ordering::Relaxed);
                                 }
                                 guard.layers[j.layer].slot_state[j.slot as usize] = SlotState::Ready;
                                 guard.layers[j.layer].slot_error[j.slot as usize] = None;
@@ -1074,6 +1135,75 @@ impl MetalSlabArena {
             nvme_ns: AtomicU64::new(0),
             stop_flag,
         })
+    }
+
+    /// ZERO-DISK-DUPLICATION native GGUF MoE streaming directly from single or multi-shard `.gguf` files!
+    /// Streams raw GGML/OCP expert slices (`gate`, `up`, `down` — supporting per-layer mixed quant types!)
+    /// straight into per-layer LRU `MTLBuffer` slots with Lookahead Prefetch and zero repacking.
+    pub fn open_direct_gguf_streaming(
+        ctx: &MetalCtx,
+        gguf: Arc<GgufFile>,
+        layers: Vec<Option<GgufMoeLayerSource>>,
+        num_experts: usize,
+        hidden_size: usize,
+        moe_inter: usize,
+        cap_slots: usize,
+        min_slots: usize,
+        num_io_threads: usize,
+    ) -> Result<Self, String> {
+        let num_layers = layers.len();
+        let cap = cap_slots.clamp(min_slots.max(1).min(num_experts), num_experts);
+        let max_rec = layers
+            .iter()
+            .filter_map(|o| o.as_ref().map(|s| s.record_bytes))
+            .max()
+            .unwrap_or(64);
+        let has_gate = layers
+            .iter()
+            .any(|o| o.as_ref().map(|s| s.gate.is_some()).unwrap_or(false));
+        let manifest = SlabManifest {
+            mode: "gguf_direct".into(),
+            num_layers,
+            num_experts,
+            hidden_size,
+            moe_intermediate_size: moe_inter,
+            bits: 4,
+            rht_block_size: 0,
+            record_bytes: max_rec,
+            record_stride: max_rec,
+            is_bf16: false,
+            has_gate,
+            slab_filename: String::new(),
+            gate_w_off: 0,
+            gate_s_off: 0,
+            gate_b_off: 0,
+            up_w_off: 0,
+            up_s_off: 0,
+            up_b_off: 0,
+            down_w_off: 0,
+            down_s_off: 0,
+            down_b_off: 0,
+        };
+        let mut layer_bufs = Vec::with_capacity(num_layers);
+        let mut lrus = Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            if let Some(ref src) = layers[l] {
+                let layer_bytes = cap
+                    .checked_mul(src.record_bytes)
+                    .ok_or("direct GGUF arena layer buffer overflow")?;
+                let buf = ctx.alloc_uninit(layer_bytes)?;
+                let ptr = buf.as_mut_ptr_shared() as usize;
+                lrus.push(LayerLru::new(num_experts, cap, ptr));
+                layer_bufs.push(buf);
+            } else {
+                let buf = ctx.alloc(16)?;
+                let ptr = buf.as_mut_ptr_shared() as usize;
+                lrus.push(LayerLru::new(num_experts, 0, ptr));
+                layer_bufs.push(buf);
+            }
+        }
+        let source = Arc::new(ReadSource::DirectGguf { _gguf: gguf, layers });
+        Self::finish_streaming_arena(manifest, cap, layer_bufs, lrus, source, num_io_threads)
     }
 
     /// ZERO-DISK-DUPLICATION streaming directly from original `.safetensors` shards (Q4 g=64)!
@@ -1631,7 +1761,7 @@ impl MetalSlabArena {
         let mut first_err: Option<String> = None;
 
         if !to_read.is_empty() {
-            let rec_bytes = self.manifest.record_bytes;
+            let rec_bytes = self.source.layer_record_bytes(layer, self.manifest.record_bytes);
 
             // Push misses 1..N to the FRONT of the persistent worker queue
             if to_read.len() > 1 {
