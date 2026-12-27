@@ -2899,6 +2899,29 @@ struct UniversalPipes {
     mla_csa2_attn: LazyPipe,
     switch_gguf_gate_up_act: LazyPipe,
     switch_gguf_down_accum: LazyPipe,
+    switch_gguf_gate_up_act_mma: [LazyPipe; 16],
+    switch_gguf_down_mma: [LazyPipe; 16],
+}
+
+fn gguf_mma_slot(gtype: u32) -> usize {
+    match gtype {
+        2 => 1,
+        6 => 2,
+        8 => 3,
+        10 => 4,
+        12 => 5,
+        13 => 6,
+        14 => 7,
+        16 => 8,
+        17 => 9,
+        18 => 10,
+        20 => 11,
+        21 => 12,
+        23 => 13,
+        39 => 14,
+        44 => 15,
+        _ => 0,
+    }
 }
 
 impl UniversalPipes {
@@ -3042,6 +3065,42 @@ impl UniversalPipes {
             mla_csa2_attn: LazyPipe::new("mla_csa2_attn"),
             switch_gguf_gate_up_act: LazyPipe::new("switch_gguf_gate_up_act"),
             switch_gguf_down_accum: LazyPipe::new("switch_gguf_down_accum"),
+            switch_gguf_gate_up_act_mma: [
+                LazyPipe::new("switch_gguf_gate_up_act_mma"),
+                LazyPipe::new("switch_gguf_gate_up_act_mma_q4_0"),
+                LazyPipe::new("switch_gguf_gate_up_act_mma_q5_0"),
+                LazyPipe::new("switch_gguf_gate_up_act_mma_q8_0"),
+                LazyPipe::new("switch_gguf_gate_up_act_mma_q2_k"),
+                LazyPipe::new("switch_gguf_gate_up_act_mma_q4_k"),
+                LazyPipe::new("switch_gguf_gate_up_act_mma_q5_k"),
+                LazyPipe::new("switch_gguf_gate_up_act_mma_q6_k"),
+                LazyPipe::new("switch_gguf_gate_up_act_mma_iq2_xxs"),
+                LazyPipe::new("switch_gguf_gate_up_act_mma_iq2_xs"),
+                LazyPipe::new("switch_gguf_gate_up_act_mma_iq3_xxs"),
+                LazyPipe::new("switch_gguf_gate_up_act_mma_iq4_nl"),
+                LazyPipe::new("switch_gguf_gate_up_act_mma_iq3_s"),
+                LazyPipe::new("switch_gguf_gate_up_act_mma_iq4_xs"),
+                LazyPipe::new("switch_gguf_gate_up_act_mma_mxfp4"),
+                LazyPipe::new("switch_gguf_gate_up_act_mma_mxfp8"),
+            ],
+            switch_gguf_down_mma: [
+                LazyPipe::new("switch_gguf_down_mma"),
+                LazyPipe::new("switch_gguf_down_mma_q4_0"),
+                LazyPipe::new("switch_gguf_down_mma_q5_0"),
+                LazyPipe::new("switch_gguf_down_mma_q8_0"),
+                LazyPipe::new("switch_gguf_down_mma_q2_k"),
+                LazyPipe::new("switch_gguf_down_mma_q4_k"),
+                LazyPipe::new("switch_gguf_down_mma_q5_k"),
+                LazyPipe::new("switch_gguf_down_mma_q6_k"),
+                LazyPipe::new("switch_gguf_down_mma_iq2_xxs"),
+                LazyPipe::new("switch_gguf_down_mma_iq2_xs"),
+                LazyPipe::new("switch_gguf_down_mma_iq3_xxs"),
+                LazyPipe::new("switch_gguf_down_mma_iq4_nl"),
+                LazyPipe::new("switch_gguf_down_mma_iq3_s"),
+                LazyPipe::new("switch_gguf_down_mma_iq4_xs"),
+                LazyPipe::new("switch_gguf_down_mma_mxfp4"),
+                LazyPipe::new("switch_gguf_down_mma_mxfp8"),
+            ],
         }
     }
 }
@@ -10002,21 +10061,115 @@ impl UniversalEngine {
                         flags,
                         _p0: 0,
                     };
-                    cmd.dispatch(
-                        self.pipes.switch_gguf_gate_up_act.get(&self.ctx),
-                        (((self.spec.moe_intermediate_size + 7) / 8) as u32, (batch * self.spec.top_k) as u32, 1),
-                        (128, 1, 1),
-                        &[g_buf, u_buf, &sc.norm_b, &sc.top_ids_b, &sc.moe_mid_b],
-                        &sw_args,
-                    );
                     let dst_buf = if is_hc_ffn { &sc.sub_out_b } else { &sc.h_b };
-                    cmd.dispatch(
-                        self.pipes.switch_gguf_down_accum.get(&self.ctx),
-                        (((self.spec.hidden_size + 7) / 8) as u32, batch as u32, 1),
-                        (128, 1, 1),
-                        &[d_buf, &sc.moe_mid_b, &sc.top_ids_b, &sc.top_w_b, &sc.sh_out_b, &sc.sh_gate_val_b, dst_buf],
-                        &sw_args,
-                    );
+                    let use_grouped_mma = batch >= 8
+                        && self.spec.num_experts <= 512
+                        && std::env::var_os("SEMVM_NO_MOE_MMA").is_none();
+                    if use_grouped_mma {
+                        let g_args = MoeGroupArgs {
+                            num_experts: self.spec.num_experts as u32,
+                            top_k: self.spec.top_k as u32,
+                            batch: batch as u32,
+                            _p0: 0,
+                        };
+                        cmd.dispatch(
+                            self.pipes.moe_group_tokens_by_expert.get(&self.ctx),
+                            (1, 1, 1),
+                            (256, 1, 1),
+                            &[
+                                &sc.top_ids_b,
+                                &sc.expert_offsets_b,
+                                &sc.active_experts_b,
+                                &sc.active_count_b,
+                                &sc.grouped_pairs_b,
+                            ],
+                            &g_args,
+                        );
+                        let max_active = self.spec.num_experts.min(batch * self.spec.top_k) as u32;
+                        let gu_slot = if *gate_type == 0 || *gate_type == *up_type {
+                            gguf_mma_slot(*up_type)
+                        } else {
+                            0
+                        };
+                        let dn_slot = gguf_mma_slot(*down_type);
+                        cmd.dispatch(
+                            self.pipes.switch_gguf_gate_up_act_mma[gu_slot].get(&self.ctx),
+                            (((self.spec.moe_intermediate_size + 31) / 32) as u32, max_active, 1),
+                            (128, 1, 1),
+                            &[
+                                g_buf,
+                                u_buf,
+                                &sc.norm_b,
+                                &sc.expert_offsets_b,
+                                &sc.active_experts_b,
+                                &sc.active_count_b,
+                                &sc.grouped_pairs_b,
+                                &sc.moe_mid_b,
+                            ],
+                            &sw_args,
+                        );
+                        cmd.dispatch(
+                            self.pipes.switch_gguf_down_mma[dn_slot].get(&self.ctx),
+                            (((self.spec.hidden_size + 31) / 32) as u32, max_active, 1),
+                            (128, 1, 1),
+                            &[
+                                d_buf,
+                                &sc.moe_mid_b,
+                                &sc.expert_offsets_b,
+                                &sc.active_experts_b,
+                                &sc.active_count_b,
+                                &sc.grouped_pairs_b,
+                                &sc.moe_down_tmp_b,
+                            ],
+                            &sw_args,
+                        );
+                        let red_args = SwitchArgs {
+                            record_bytes: 0,
+                            gate_w_off: 0,
+                            gate_s_off: 0,
+                            gate_b_off: 0,
+                            up_w_off: 0,
+                            up_s_off: 0,
+                            up_b_off: 0,
+                            down_w_off: 0,
+                            down_s_off: 0,
+                            down_b_off: 0,
+                            hidden_size: h_dim,
+                            moe_inter: self.spec.moe_intermediate_size as u32,
+                            bits: 0,
+                            is_bf16: 0,
+                            top_k: self.spec.top_k as u32,
+                            _pad: flags & 7u32,
+                        };
+                        cmd.dispatch(
+                            self.pipes.moe_reduce_tokens_batch.get(&self.ctx),
+                            (((h_dim + 255) / 256) as u32, batch as u32, 1),
+                            (256, 1, 1),
+                            &[
+                                &sc.moe_down_tmp_b,
+                                &sc.top_w_b,
+                                &sc.sh_out_b,
+                                &sc.sh_gate_val_b,
+                                dst_buf,
+                            ],
+                            &red_args,
+                        );
+                    } else {
+                        cmd.dispatch(
+                            self.pipes.switch_gguf_gate_up_act.get(&self.ctx),
+                            (((self.spec.moe_intermediate_size + 7) / 8) as u32, (batch * self.spec.top_k) as u32, 1),
+                            (128, 1, 1),
+                            &[g_buf, u_buf, &sc.norm_b, &sc.top_ids_b, &sc.moe_mid_b],
+                            &sw_args,
+                        );
+                        cmd.dispatch(
+                            self.pipes.switch_gguf_down_accum.get(&self.ctx),
+                            (((self.spec.hidden_size + 7) / 8) as u32, batch as u32, 1),
+                            (128, 1, 1),
+                            &[d_buf, &sc.moe_mid_b, &sc.top_ids_b, &sc.top_w_b, &sc.sh_out_b, &sc.sh_gate_val_b, dst_buf],
+                            &sw_args,
+                        );
+                    }
                     if is_hc_ffn {
                         self.encode_hc_inject_batch(&mut cmd, sc, batch);
                     }
@@ -13337,6 +13490,203 @@ mod speculative_and_splitk_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metal_gguf_moe_grouped_mma_multi_tile_parity() {
+        use crate::gguf::{
+            GGML_IQ2_XS, GGML_IQ4_NL, GGML_MXFP4, GGML_MXFP8, GGML_Q4_0, GGML_Q4_K, GGML_Q5_0,
+            GGML_Q6_K, GGML_Q8_0,
+        };
+        let ctx = MetalCtx::new().expect("MetalCtx");
+        let pipe_group = ctx.pipeline("moe_group_tokens_by_expert").unwrap();
+        let pipe_gu_ref = ctx.pipeline("switch_gguf_gate_up_act").unwrap();
+        let pipe_dn_ref = ctx.pipeline("switch_gguf_down_accum").unwrap();
+        let pipe_red = ctx.pipeline("moe_reduce_tokens_batch").unwrap();
+        let pipes = UniversalPipes::new();
+
+        let make_quant_weights = |n_exp: usize, rows: usize, cols: usize, gtype: u32, seed0: u64| -> (MetalBuf, usize) {
+            let (blk_elems, blk_bytes) = match gtype {
+                GGML_Q4_0 | GGML_IQ4_NL => (32usize, 18usize),
+                GGML_Q5_0 => (32, 22),
+                GGML_Q8_0 => (32, 34),
+                GGML_Q4_K => (256, 144),
+                GGML_Q6_K => (256, 210),
+                GGML_IQ2_XS => (256, 74),
+                GGML_MXFP4 => (32, 17),
+                GGML_MXFP8 => (32, 33),
+                _ => panic!("unexpected gtype {}", gtype),
+            };
+            let rb = (cols / blk_elems) * blk_bytes;
+            let per_e = rows * rb;
+            let mut raw = vec![0u8; n_exp * per_e];
+            // Populate deterministic valid blocks (valid f16 scales, non-NaN payloads)
+            let mut st = seed0 ^ 0x9e37_79b9_7f4a_7c15;
+            let mut next_u8 = || -> u8 {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (st >> 56) as u8
+            };
+            let f16_small = match gtype {
+                GGML_Q4_K | GGML_Q6_K | GGML_IQ2_XS => f32_to_f16(0.0005f32).to_le_bytes(),
+                GGML_Q8_0 => f32_to_f16(0.002f32).to_le_bytes(),
+                _ => f32_to_f16(0.01f32).to_le_bytes(),
+            };
+            for b in raw.chunks_exact_mut(blk_bytes) {
+                for x in b.iter_mut() {
+                    *x = next_u8();
+                }
+                match gtype {
+                    GGML_Q4_0 | GGML_IQ4_NL | GGML_Q5_0 | GGML_Q8_0 | GGML_IQ2_XS => {
+                        b[0] = f16_small[0];
+                        b[1] = f16_small[1];
+                    }
+                    GGML_Q4_K => {
+                        b[0] = f16_small[0];
+                        b[1] = f16_small[1];
+                        b[2] = f16_small[0];
+                        b[3] = f16_small[1];
+                    }
+                    GGML_Q6_K => {
+                        b[208] = f16_small[0];
+                        b[209] = f16_small[1];
+                    }
+                    GGML_MXFP4 | GGML_MXFP8 => {
+                        b[0] = 122u8; // e8m0 = 2^-5 = 0.03125
+                        if gtype == GGML_MXFP8 {
+                            for x in &mut b[1..] {
+                                *x &= 0x77; // keep finite FP8 E4M3FN
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let buf = ctx.alloc_from_slice(&raw).unwrap();
+            (buf, per_e)
+        };
+
+        // 1. Multi-tile correctness across skewed counts (0, 4, 11, 25 tokens/expert -> tests pb+=16, has_hi=false/true!)
+        let cases: &[(u32, u32, u32, u32, &str)] = &[
+            (GGML_Q4_K, GGML_Q6_K, GGML_Q5_0, 0, "3-proj SwiGLU mixed Q4_K+Q6_K+Q5_0"),
+            (GGML_Q4_K, GGML_Q4_K, GGML_Q5_0, 0, "3-proj SwiGLU spec Q4_K+Q4_K+Q5_0"),
+            (GGML_IQ2_XS, GGML_IQ2_XS, GGML_Q8_0, 8, "3-proj GeGLU spec IQ2_XS+Q8_0"),
+            (0, GGML_IQ4_NL, GGML_MXFP8, 0, "2-proj ReLU2 spec IQ4_NL+MXFP8"),
+            (GGML_MXFP4, GGML_MXFP4, GGML_IQ4_NL, 4, "3-proj SwiGLU overwrite spec MXFP4+IQ4_NL"),
+            (GGML_Q4_0, GGML_Q4_0, GGML_Q6_K, 0, "3-proj SwiGLU spec Q4_0+Q6_K"),
+        ];
+
+        let h_dim = 256usize;
+        let moe_inter = 256usize;
+        let n_exp = 8usize;
+        let top_k = 2usize;
+        let batch = 40usize;
+        let dummy = ctx.alloc(64).unwrap();
+        let x_vec: Vec<f32> = (0..batch * h_dim)
+            .map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.02)
+            .collect();
+        let x_buf = ctx.alloc_from_slice(&x_vec).unwrap();
+
+        // Skewed routing: expert 0 gets 25 tokens (>16!), expert 1 gets 11 (9..16), expert 2 gets 4 (1..8), etc.
+        let mut top_ids = vec![0u32; batch * top_k];
+        let mut top_w = vec![0.0f32; batch * top_k];
+        for t in 0..batch {
+            let e0 = if t < 25 { 0 } else if t < 36 { 1 } else { 2 };
+            let e1 = if t < 19 { 3 } else if t < 30 { 4 } else { 5 };
+            top_ids[t * top_k] = e0;
+            top_ids[t * top_k + 1] = e1;
+            top_w[t * top_k] = 0.65;
+            top_w[t * top_k + 1] = 0.35;
+        }
+        let ids_buf = ctx.alloc_from_slice(&top_ids).unwrap();
+        let w_buf = ctx.alloc_from_slice(&top_w).unwrap();
+        let sh_out_vec: Vec<f32> = (0..batch * h_dim).map(|i| ((i % 29) as f32 - 14.0) * 0.01).collect();
+        let sh_out_buf = ctx.alloc_from_slice(&sh_out_vec).unwrap();
+        let sh_gate_buf = ctx.alloc_from_slice(&vec![0.4f32; batch]).unwrap();
+
+        let expert_offsets = ctx.alloc((n_exp + 1) * 4).unwrap();
+        let active_experts = ctx.alloc(n_exp * 4).unwrap();
+        let active_count = ctx.alloc(4).unwrap();
+        let grouped_pairs = ctx.alloc(batch * top_k * 4).unwrap();
+        let mid_ref = ctx.alloc(batch * top_k * moe_inter * 4).unwrap();
+        let mid_mma = ctx.alloc(batch * top_k * moe_inter * 4).unwrap();
+        let down_tmp = ctx.alloc(batch * top_k * h_dim * 4).unwrap();
+
+        for &(gt, ut, dt, extra_flags, label) in cases {
+            let (g_buf, g_eb) = if gt != 0 { make_quant_weights(n_exp, moe_inter, h_dim, gt, 101) } else { (ctx.alloc(64).unwrap(), 0) };
+            let (u_buf, u_eb) = make_quant_weights(n_exp, moe_inter, h_dim, ut, 202);
+            let (d_buf, d_eb) = make_quant_weights(n_exp, h_dim, moe_inter, dt, 303);
+            let flags = extra_flags | 3u32; // shared + shared_gate!
+            let init_dst: Vec<f32> = (0..batch * h_dim).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+            let dst_ref = ctx.alloc_from_slice(&init_dst).unwrap();
+            let dst_mma = ctx.alloc_from_slice(&init_dst).unwrap();
+
+            let sw_args = SwitchGgufArgs {
+                gate_stride: g_eb as u64,
+                up_stride: u_eb as u64,
+                down_stride: d_eb as u64,
+                gate_off: 0,
+                up_off: 0,
+                down_off: 0,
+                hidden_size: h_dim as u32,
+                moe_inter: moe_inter as u32,
+                top_k: top_k as u32,
+                batch: batch as u32,
+                gate_type: gt,
+                up_type: ut,
+                down_type: dt,
+                flags,
+                _p0: 0,
+            };
+
+            // Reference per-pair execution
+            {
+                let mut cmd = ctx.begin_cmd().unwrap();
+                cmd.dispatch(&pipe_gu_ref, (((moe_inter + 7) / 8) as u32, (batch * top_k) as u32, 1), (128, 1, 1),
+                    &[&g_buf, &u_buf, &x_buf, &ids_buf, &mid_ref], &sw_args);
+                cmd.dispatch(&pipe_dn_ref, (((h_dim + 7) / 8) as u32, batch as u32, 1), (128, 1, 1),
+                    &[&d_buf, &mid_ref, &ids_buf, &w_buf, &sh_out_buf, &sh_gate_buf, &dst_ref], &sw_args);
+                cmd.commit_and_wait().unwrap();
+            }
+
+            // Grouped MMA execution (dispatches specialized template when gate==up or gate==0, generic <0u> when mixed!)
+            {
+                let g_args = MoeGroupArgs { num_experts: n_exp as u32, top_k: top_k as u32, batch: batch as u32, _p0: 0 };
+                let red_args = SwitchArgs {
+                    record_bytes: 0, gate_w_off: 0, gate_s_off: 0, gate_b_off: 0,
+                    up_w_off: 0, up_s_off: 0, up_b_off: 0, down_w_off: 0, down_s_off: 0, down_b_off: 0,
+                    hidden_size: h_dim as u32, moe_inter: moe_inter as u32, bits: 0, is_bf16: 0,
+                    top_k: top_k as u32, _pad: flags & 7u32,
+                };
+                let max_act = n_exp.min(batch * top_k) as u32;
+                let gu_slot = if gt == 0 || gt == ut { gguf_mma_slot(ut) } else { 0 };
+                let dn_slot = gguf_mma_slot(dt);
+                let mut cmd = ctx.begin_cmd().unwrap();
+                cmd.dispatch(&pipe_group, (1, 1, 1), (256, 1, 1),
+                    &[&ids_buf, &expert_offsets, &active_experts, &active_count, &grouped_pairs], &g_args);
+                cmd.dispatch(pipes.switch_gguf_gate_up_act_mma[gu_slot].get(&ctx), (((moe_inter + 31) / 32) as u32, max_act, 1), (128, 1, 1),
+                    &[&g_buf, &u_buf, &x_buf, &expert_offsets, &active_experts, &active_count, &grouped_pairs, &mid_mma], &sw_args);
+                cmd.dispatch(pipes.switch_gguf_down_mma[dn_slot].get(&ctx), (((h_dim + 31) / 32) as u32, max_act, 1), (128, 1, 1),
+                    &[&d_buf, &mid_mma, &expert_offsets, &active_experts, &active_count, &grouped_pairs, &down_tmp], &sw_args);
+                cmd.dispatch(&pipe_red, (((h_dim + 255) / 256) as u32, batch as u32, 1), (256, 1, 1),
+                    &[&down_tmp, &w_buf, &sh_out_buf, &sh_gate_buf, &dst_mma], &red_args);
+                cmd.commit_and_wait().unwrap();
+            }
+
+            let out_ref = dst_ref.as_slice::<f32>(batch * h_dim);
+            let out_mma = dst_mma.as_slice::<f32>(batch * h_dim);
+            let max_abs: f32 = out_ref.iter().map(|v| v.abs()).fold(0.0, f32::max);
+            let max_err: f32 = out_ref.iter().zip(out_mma).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            let rel_err = max_err / max_abs.max(1.0);
+            assert!(
+                rel_err < 2e-3,
+                "GGUF MoE grouped MMA mismatch for {}: max_abs={:.3} max_err={:.4e} rel_err={:.4e}",
+                label,
+                max_abs,
+                max_err,
+                rel_err
+            );
+        }
+        let _ = &dummy;
     }
 }
 
