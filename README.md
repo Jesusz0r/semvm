@@ -1,10 +1,10 @@
 # `semvm` — Pure Rust + Apple Silicon Metal Local AI Engine
 
-**A `2.0 MB` standalone native binary (`semvm-native`) — 100% model-agnostic, zero Python, zero `.venv`, zero MLX, zero `llama.cpp`, zero external Rust crates — built from first principles to break the physical ceilings of local LLM inference on Apple Silicon.**
+**A `2.7 MB` standalone native binary (`semvm-native`) — 100% model-agnostic, zero Python, zero `.venv`, zero MLX, zero `llama.cpp`, zero external Rust crates — built from first principles to break the physical ceilings of local LLM inference on Apple Silicon.**
 
 Validated on an **Apple M4 (24 GB unified RAM, `17.76 GB` Metal recommended working set, ~120 GB/s memory bandwidth, ~3.5 GB/s NVMe SSD)** — and designed with a **hardware-relative memory planner** so the exact same architecture scales from 30B–57B (`32.18 GB` checkpoints) on a 24 GB Mac to 200B–670B+ on a 128 GB+ Mac.
 
-Runs **BOTH** HuggingFace/MLX `.safetensors` checkpoints **AND** standalone `.gguf` files (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q3_K`, `IQ4_XS`, `Q8_0`, `Q4_0`, `F16`/`BF16`/`F32`) directly with **zero conversion, zero `config.json`, and zero `tokenizer.json`**.
+Runs **BOTH** HuggingFace/MLX `.safetensors` checkpoints **AND** single/multi-shard `.gguf` files (dense **and** MoE, across **22 native GGML & OCP Microscaling quant formats**: `F32`/`F16`/`BF16`, `Q4_0`/`Q5_0`/`Q8_0`, `Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`, `IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S`/`IQ4_NL`/`IQ4_XS`, `MXFP4`/`NVFP4`/`F8_E4M3`/`MXFP8`) directly with **zero conversion, zero `config.json`, and zero `tokenizer.json`**.
 
 ---
 
@@ -16,14 +16,14 @@ Local AI on consumer unified-memory hardware hits three hard walls:
 2. **The Memory-Bandwidth Wall (Autoregressive Decode = DRAM-Bound):** Single-token decoding reads billions of weights per token (`lm_head` alone reads `122 MB–672 MB` per token on 150k–248k vocabularies; dense SwiGLU FFNs waste ~55% of memory traffic on near-zero activations).
 3. **The Reliability & Memory Wall:** Long contexts blow up KV-cache linearly in RAM, and small/quantized local models hallucinate schemas, swap units/arguments, and produce invalid SQL/tool calls even when they "know" the logic.
 
-`semvm` attacks all three walls natively in a **single `2.0 MB` model-agnostic Rust + Objective-C++/Metal binary** with a built-in **OpenAI + Ollama compatible HTTP server** (verified with coding agents like **Pi** and **OpenCode**).
+`semvm` attacks all three walls natively in a **single `2.7 MB` model-agnostic Rust + Objective-C++/Metal binary** with a built-in **OpenAI + Ollama compatible HTTP server** (verified with coding agents like **Pi** and **OpenCode**).
 
 ```mermaid
 flowchart LR
-    Client["OpenAI / Ollama / Pi / OpenCode / CLI"] --> Server["semvm-native serve (HTTP + SSE Keepalive/Cancel + Recurrent Prefix Snapshots)"]
-    Server --> Engine["Universal Composable Metal Engine (FP16/BF16, Q2-Q8 MLX & GGUF, GatedDeltaNet, HyperConnection, Zero-RAM PLE)"]
-    Engine --> BeyondRAM["Beyond-RAM Engine: Zero-Disk GPU RHT-64 Q2/Q3 (MoE & Dense) + Single-CmdBuf MTLSharedEvent NVMe Arena"]
-    Engine --> KV["Causal Sink-Anchored Centered-RHT-KV (k_mu = k[0]) + Ring-Buffer SW"]
+    Client["OpenAI / Ollama / Pi / OpenCode / CLI"] --> Server["semvm-native serve (HTTP + SSE Keepalive/Cancel + Persistent Sessions + DRY Anti-Loop)"]
+    Server --> Engine["Universal Composable Metal Engine (Safetensors + 22-Quant Multi-Shard GGUF, GQA/MLA/CSA2+YaRN, CED, GDN, Mamba-2, HyperConnection, Disk Engram/PLE)"]
+    Engine --> BeyondRAM["Beyond-RAM Engine: Zero-Disk GPU RHT-64 Q2/Q3 + Single-CmdBuf MTLSharedEvent NVMe Arena (Safetensors & Native GGUF MoE)"]
+    Engine --> KV["Causal Sink-Anchored Centered-RHT-KV (k_mu = k[0]) + MLA Latent KV + Ring-Buffer SW"]
     Engine --> Layer1["Layer 1: Adaptive-RMS Sparse SwiGLU + SpectralLMHead (Strided-Bucket Top-3)"]
     Engine --> Layer2["Layer 2: Persistent O(1) Sherman-Morrison RLS Parametric Memory (v2)"]
     Engine --> Layer3["Layer 3: Rust CSR TokenTrie + Algebraic Effects & Capabilities + Byte-Level DFA Refinements + DefCache"]
@@ -72,9 +72,10 @@ Every component in `semvm` went through a strict scientific cycle: **Mathematica
      - **`Ornith-1.5-9B-MLX-4bit` (`exact`):** `23.54 →` **`105.55 t/s`** (41 tok) and **`156.8–162.8 t/s`** @ 1K ctx (**`6.7×`–`6.9×`**, `21.89 t/s` decode@1K, exact `PPL = 1.2747`)!
    - **Recurrent Prefix Snapshots (`EngineStateSnapshot`):** Snapshots and restores `GatedDeltaNet` `conv_state` + `rec_state` and `PLE` history/conv state in `< 1 ms`, unlocking instant multi-turn system-prompt and conversation prefix reuse on hybrid models (`Ornith-1.5-9B`, `Qwen4-35B`) alongside early SSE keepalive headers and immediate client-disconnect cancellation.
 
-6. **Universal Composable Engine (Model-Agnostic Mixers, Typed Metal Loaders, `HyperConnection`, GGUF Algebra & Full Pure-Rust Jinja2 AST):**
-   - Zero hardcoded model branches: detects and composes `GatedDeltaNet` (linear recurrent + sigmoid gate with strictly typed `F32`/`BF16`/`F16` tensor loaders), `GQA` / `MHA`, `HyperConnection` multi-stream residual mixing, `PLE` N-grams, sandwich norms, `NoPE`, `Partial-RoPE`, `SwitchGLU` MoE, mixed-precision per-tensor overrides, and native `.gguf` (`F32`/`F16`/`BF16`/`Q4_0`/`Q8_0`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`).
-   - Pure-Rust strict Jinja2 AST evaluator (`src/jinja.rs`, zero crates) executes real 2026 templates including **Qwen4-35B's 227-line template**, **Ornith-1.5-9B's Qwen3.5 template**, **Meta Muse-Glimmer-30B's 290-line macro/namespace template**, `Qwen2.5`, and `Qwen3` GGUF.
+6. **Universal Composable Engine (Multi-Shard 22-Quant GGUF + Native GGUF MoE, MLA/CSA2 + YaRN, CED, Mamba-2 SSD, Disk Engram/PLE & Pure-Rust Jinja2 AST):**
+   - Zero hardcoded model branches: detects and composes `GatedDeltaNet`, **fused FP16-state `Mamba-2` + `simdgroup_half8x8` SSD chunked prefill**, `GQA` / `MHA`, **composable `MLA / CSA2` attention + YaRN RoPE** (`inv_freq` + `mscale`, weight absorption, FP16/FP32 latent KV-cache, Full/Reindex/Reuse sparse top-K indexer, coalesced `half4` `mla_project_v`), **Asymmetric Causal Encoder-Decoder (`CED`)** global latent KV projection, `HyperConnection` multi-stream residual mixing, storage-agnostic disk-backed `Engram / PLE` conditional memory (Safetensors & GGUF), `SwitchGLU` / ReLU² MoE, **persistent cold-resume `--session` checkpoints**, and **model-agnostic DRY n-gram anti-loop + OpenAI frequency/presence penalties**.
+   - **Multi-Shard GGUF + 22 GGML & OCP Microscaling Quants + Zero-Conversion GGUF MoE:** Streams single or multi-shard `.gguf` files directly (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, vectorized `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, vectorized `IQ4_XS`, `MXFP4`, `NVFP4`, `F8_E4M3`, `MXFP8`), executing stacked 3D `*_exps` and per-expert MoE layouts (3-proj SwiGLU/GeGLU & 2-proj ReLU², mixed per-layer/per-projection types) in **BOTH Resident GPU and Zero-Copy NVMe Streaming LRU (`0 B` extra on disk)**!
+   - Pure-Rust strict Jinja2 AST evaluator (`src/jinja.rs`, zero crates) executes real 2026 templates including **Qwen4-35B's 227-line template**, **Ornith-1.5-9B's Qwen3.5 template**, **Nemotron-Cascade-3**, **Meta Muse-Glimmer-30B's 290-line macro/namespace template**, `DeepSeek-V2`, `Qwen2.5`, and `Qwen3` GGUF.
 
 7. **FlashDecoding Split-KV (`eff_len >= 4096`) & Zero-Weight Prompt-Lookup Speculative Decoding (`qmm_simd_q4_bm8` + Exact GPU Recurrent Rollback):**
    - **FlashDecoding Split-KV (`gqa_attn_decode_compressed_splitk` + `gqa_attn_splitk_reduce`):** At long contexts (`>= 4K`), standard 1-TG-per-head decode leaves Apple M4's 10 GPU cores under-utilized and exposes `rht4` LUT ALU latency. Splitting the KV time axis across `split_k = 8` (`16` at `>= 16K`) threadgroups per head with exact log-sum-exp reduction and a single inverse FWHT lifts **`12K`-context decode by `+29.0%` on `fp16` (`39.30 → 50.69 t/s`) and `+51.7%` on `rht4` (`31.29 → 47.47 t/s`)** with **`0.0000` PPL delta** (`PASS/PASS/PASS` NIAH)!
@@ -203,18 +204,38 @@ Partition invariance (`16` vs `8+8` & `4+12` on `Qwen3-1.7B-Q4_K_M.gguf`): **`ma
 
 *(Full structured metrics in [benchmarks/results_flashdecoding_speculative.json](benchmarks/results_flashdecoding_speculative.json).)*
 
+### 7. Native GGUF MoE (Resident + NVMe Streaming), MLA + YaRN & Dynamic Non-Linear Quants (`ctx=4096`)
+
+**A. `DeepSeek-V2-Lite-Chat` (15.7B MoE, 27L, 64 Experts / Top-6, MLA + YaRN, `121.5 MB` FP16 Latent KV-Cache):**
+
+| Format / Mode | Extra Disk | Cold Load | Metal RAM | Prefill (44 tok) | Decode (128 tok) | Held-Out PPL | Notes |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **MLX Safetensors 4-bit** (Resident) | `0 B` | — | `~9.1 GB` | — | **`45.11 t/s`** | `1.6166` | Weight-absorbed MLA + YaRN |
+| **GGUF `Q4_K_M` Resident** `[64/64]` | **`0 B`** | `4.35 s` | `9.95 GB` | **`90.51 t/s`** | **`37.15 t/s`** (`37.62` chat) | **`1.5513`** | Native mixed `Q4_K`/`Q5_0`/`Q6_K`/`Q8_0` (beats MLX 4-bit PPL!) |
+| **GGUF `Q4_K_M` NVMe Stream** `[32/64]` | **`0 B`** | **`0.40 s`** | **`5.41 GB`** (`-45.6%`) | `10.21 t/s` | `7.48 t/s` | **`1.5513`** *(bit-exact!)* | `86.1%` arena hit, **`7.35 GB/s`** effective NVMe resolve, heterogeneous per-layer `record_bytes` |
+
+**B. Native GGUF Dynamic & Non-Linear Quants (Dense Qwen3, `ctx=4096`):**
+
+| Model / Quant Format | Mode | Decode | Effective DRAM BW | Held-Out PPL |
+|---|---|---:|---:|---:|
+| **`Qwen3-4B-Instruct-2507-IQ4_NL.gguf`** (`IQ4_NL`) | `gguf-resident` | **`37.76 t/s`** | `~85 GB/s` | **`1.4912`** |
+| **`Qwen3-4B-Instruct-2507-UD-IQ2_XXS.gguf`** (Dynamic mixed ultra-low-bit) | `gguf-resident` | **`35.44 t/s`** | — | `2.7317` |
+| **`Qwen3-8B-IQ4_NL.gguf`** (`IQ4_NL`) | `gguf-resident` | **`20.99 t/s`** | **`93.6 GB/s`** *(78% of M4 peak!)* | **`1.5863`** |
+
+*(Full structured metrics in [benchmarks/results_gguf_quants_mla_moe.json](benchmarks/results_gguf_quants_mla_moe.json).)*
+
 ---
 
 ## Feature & Architecture Comparison (`semvm-native` vs `mlx-lm` vs `Ollama` / `llama.cpp`)
 
 | Capability | `semvm-native` | `mlx-lm` | `Ollama` (`llama.cpp`) |
 |---|---|---|---|
-| **Runtime Footprint** | **`2.0 MB` single binary** (0 Python, 0 `.venv`, 0 crates) | Python 3.12 + `.venv` + MLX (~400+ MB) | Go daemon + C++ runtime (~80+ MB) |
+| **Runtime Footprint** | **`2.7 MB` single binary** (0 Python, 0 `.venv`, 0 crates) | Python 3.12 + `.venv` + MLX (~400+ MB) | Go daemon + C++ runtime (~80+ MB) |
 | **Cold Start (1.5B)** | **`170–560 ms`** | `~2,500 ms` | `~600–1,200 ms` (daemon) |
-| **Weight Format** | **BOTH** HuggingFace/MLX `.safetensors` (mixed `FP16`/`BF16` + `Q2`–`Q8`) **AND** native `.gguf` (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q3_K`, `IQ4_XS`, `Q8_0`, `Q4_0`) | Native MLX `.safetensors` | Requires GGUF conversion |
-| **Prefill Engine** | **100% Composable `B=64` MMA GEMM + FlashAttention (`hd<=256`) + Hybrid `GatedDeltaNet` + `HyperConnection`/`PLE` + GPU Expert-Grouped `SwitchGLU`** (`861 t/s` @ 1K dense, `163 t/s` @ 1K 9B hybrid, `72 t/s` @ 1K 35B MoE) | Batched GEMM (`900 t/s` @ 1K) | Batched GEMM + FlashAttention |
-| **KV-Cache Compression** | **Causal Sink-Anchored `Centered-RHT-Q4` (`3.87×`, beats FP16/Q8 PPL) & `RHT-Q2` (`7.5×`)** + Ring-Buffer SW + Recurrent Snapshots | Uniform Q8 / Q4 | Uniform Q8 / Q4 |
-| **Beyond-RAM 35B/57B (`32.18 GB`) on 24 GB** | **`28.9 t/s` (`RHT-Q2`, `11.09 GB`, `72 t/s` prefill), `26.9 t/s` (`RHT-Q3`, `14.84 GB`, `49 t/s` prefill), `5.2 t/s` exact Q4 in `5.54 GB`** — **Zero-Disk (`0 B` extra)** + Zero-RAM PLE | OOM / `< 1 t/s` (macOS swap thrash) | OS `mmap` paging (~1–4 t/s under heavy swap) |
+| **Weight Format** | **BOTH** HuggingFace/MLX `.safetensors` (mixed `FP16`/`BF16` + `Q2`–`Q8`) **AND** single/multi-shard `.gguf` dense & MoE across **22 GGML & OCP quants** (`Q2_K`–`Q6_K`, `Q5_0`, `IQ2_XXS`/`XS`/`S`, `IQ3_XXS`/`S`, `IQ4_NL`/`XS`, `MXFP4`, `NVFP4`, `F8_E4M3`, `MXFP8`) | Native MLX `.safetensors` | Requires GGUF conversion |
+| **Prefill Engine** | **100% Composable `B=64` MMA GEMM + FlashAttention (`hd<=256`) + MLA/CSA2 + Mamba-2 SSD Chunked Scan + `GatedDeltaNet` + `HyperConnection`/`PLE` + GPU Expert-Grouped `SwitchGLU` MMA** (`861 t/s` @ 1K dense, `163 t/s` @ 1K 9B hybrid, `72 t/s` @ 1K 35B MoE) | Batched GEMM (`900 t/s` @ 1K) | Batched GEMM + FlashAttention |
+| **KV-Cache Compression** | **Causal Sink-Anchored `Centered-RHT-Q4` (`3.87×`, beats FP16/Q8 PPL) & `RHT-Q2` (`7.5×`)** + MLA/CSA2 Latent KV + Ring-Buffer SW + Persistent `--session` Snapshots | Uniform Q8 / Q4 | Uniform Q8 / Q4 |
+| **Beyond-RAM MoE (Safetensors & GGUF) on 24 GB** | **`28.9 t/s` (`RHT-Q2`, `11.09 GB`), `26.9 t/s` (`RHT-Q3`, `14.84 GB`), `5.2–7.5 t/s` Zero-Copy NVMe Streaming (Safetensors Q4 & Native GGUF MoE in `5.4–5.5 GB`, `0.40 s` load, exact PPL)** — **Zero-Disk (`0 B` extra)** + Zero-RAM Engram/PLE | OOM / `< 1 t/s` (macOS swap thrash) | OS `mmap` paging (~1–4 t/s under heavy swap) |
 | **Vocabulary, FFN & Speculative Acceleration** | Built-in **`SpectralLMHead`** (`4.5×–9×`) + **`Adaptive-RMS`** + Zero-Disk GPU `RHT-Q3` dense MLPs + **Zero-Weight Prompt-Lookup Speculative Decoding (`qmm_simd_q4_bm8` + `< 1.5 ms` GPU Hybrid GDN/PLE Rollback: `1.22×–1.85×` bit-exact)** + **FlashDecoding Split-KV (`+51.7%` @ 12K `rht4`)** | Draft-model speculative | Draft-model / n-gram speculative |
 | **Persistent $O(1)$ Memory** | Built-in **Sherman-Morrison RLS v2** (`.safetensors`, `1.5 ms` reload, zero KV growth) | External RAG | External RAG |
 | **Semantic Execution VM** | Built-in Rust **`TypedPipeVM` + live `SqlVM` + OpenAI `ToolCallVM`** (algebraic effects, capability policies, byte-level DFA refinements, `DefCache`, `O(1)` `kv_rewind`) | External grammar only | GBNF syntax grammar only |
@@ -314,7 +335,7 @@ curl http://127.0.0.1:8080/api/chat \
 ## Verification Suite
 
 ```bash
-# 100% pure-Rust unit, integration & live Metal GPU regression suite (69/69 passing, 0 warnings)
+# 100% pure-Rust unit, integration & live Metal GPU regression suite (92/92 passing, 0 warnings)
 CARGO_HOME=.cargo_home cargo test --workspace --offline -- --test-threads=1
 
 # End-to-end SemVM Tool-Calling verification (Safetensors + Native GGUF, 0 Python)
@@ -326,7 +347,7 @@ CARGO_HOME=.cargo_home cargo test --workspace --offline -- --test-threads=1
 
 ## Repository Layout
 
-- [`crates/semvm-native/`](crates/semvm-native/) — Standalone `2.0 MB` model-agnostic Rust + Metal binary (`metal_bridge.mm`, `kernels.metal`, `universal.rs`, `gguf.rs`, `jinja.rs`, `json.rs`, `nvme_arena.rs`, `compiler.rs`, `server.rs`, `sampler.rs`, `tokenizer.rs`, `safetensors.rs`, `memory.rs`, `sqlite.rs`).
+- [`crates/semvm-native/`](crates/semvm-native/) — Standalone `2.7 MB` model-agnostic Rust + Metal binary (`metal_bridge.mm`, `kernels.metal`, `universal.rs`, `gguf.rs`, `jinja.rs`, `json.rs`, `nvme_arena.rs`, `compiler.rs`, `server.rs`, `sampler.rs`, `tokenizer.rs`, `safetensors.rs`, `memory.rs`, `sqlite.rs`).
 - [`crates/semvm-core/`](crates/semvm-core/) — Zero-dependency pure-Rust CSR `TokenTrie`, `TypedPipeVM`, `SqlVM`, `ToolCallVM`, `effects.rs` (algebraic effects, capability policies, byte-level DFA refinements, `DefCache`), `SearchController` (EGTS + `SemVM-Burst`), `SlabReader`, and `ZeroCopyArena`.
-- [`benchmarks/`](benchmarks/) — Raw verified hardware benchmark logs and JSON result tables (including `Qwen4-35B-A3B-4bit`, `Ornith-1.5-9B-MLX-4bit`, `Muse-Glimmer-1.5-30B-4bit`, `Qwen3-1.7B-Q4_K_M.gguf`, and `Qwen2.5-Coder-1.5B-4bit`).
+- [`benchmarks/`](benchmarks/) — Raw verified hardware benchmark logs and JSON result tables (including `Qwen4-35B-A3B-4bit`, `DeepSeek-V2-Lite-Chat` MLX & GGUF Resident/Streaming, `Qwen3-4B/8B` `IQ4_NL`/`UD-IQ2_XXS`, `Ornith-1.5-9B-MLX-4bit`, `Muse-Glimmer-1.5-30B-4bit`, `Qwen3-1.7B-Q4_K_M.gguf`, and `Qwen2.5-Coder-1.5B-4bit`).
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — Deep architectural specification.

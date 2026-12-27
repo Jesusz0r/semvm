@@ -1,0 +1,93 @@
+{
+  "hardware": {
+    "chip": "Apple M4",
+    "ram_gb": 24,
+    "metal_working_set_gb": 17.76,
+    "dram_bandwidth_gbs": 120,
+    "gpu_cores": 10
+  },
+  "commits": {
+    "quants_mla_ced_engram": "877b4df",
+    "gguf_moe_resident_and_streaming": "87ac4dc"
+  },
+  "models": [
+    {
+      "model": "DeepSeek-V2-Lite-Chat",
+      "architecture": "deepseek2 (15.7B MoE, 27L, 64 experts, top-6, MLA + YaRN)",
+      "format": "MLX Safetensors 4-bit",
+      "mode": "resident",
+      "ctx_size": 4096,
+      "kv_cache_mb": 121.5,
+      "kv_mode": "fp16 (MLA latent)",
+      "decode_tok_s": 45.11,
+      "held_out_ppl": 1.6166
+    },
+    {
+      "model": "DeepSeek-V2-Lite-Chat.Q4_K_M.gguf",
+      "architecture": "gguf:deepseek2 (15.7B MoE, 27L, 64 experts, top-6, MLA + YaRN, mixed Q4_K/Q5_0/Q6_K/Q8_0)",
+      "format": "Native GGUF",
+      "mode": "gguf-moe-resident [64/64 experts]",
+      "extra_disk_bytes": 0,
+      "ctx_size": 4096,
+      "cold_load_s": 4.35,
+      "metal_allocated_gb": 9.95,
+      "peak_rss_gb": 6.14,
+      "kv_cache_mb": 121.5,
+      "kv_mode": "fp16 (MLA latent)",
+      "prefill_tok_s": 90.51,
+      "decode_tok_s": 37.15,
+      "chat_decode_tok_s": 37.62,
+      "held_out_ppl": 1.5513
+    },
+    {
+      "model": "DeepSeek-V2-Lite-Chat.Q4_K_M.gguf",
+      "architecture": "gguf:deepseek2 (15.7B MoE, 27L, 64 experts, top-6, MLA + YaRN, heterogeneous per-layer record_bytes)",
+      "format": "Native GGUF",
+      "mode": "gguf-nvme-stream [32/64 slots]",
+      "extra_disk_bytes": 0,
+      "ctx_size": 4096,
+      "cold_load_s": 0.40,
+      "metal_allocated_gb": 5.41,
+      "peak_rss_gb": 5.48,
+      "kv_cache_mb": 121.5,
+      "kv_mode": "fp16 (MLA latent)",
+      "prefill_tok_s": 10.21,
+      "decode_tok_s": 7.48,
+      "arena_cache_hit_pct": 86.1,
+      "arena_hits": 17058,
+      "arena_misses": 2754,
+      "arena_prefetch_ready": 4896,
+      "arena_prefetch_inflight": 993,
+      "eff_resolve_rate_gbs": 7.35,
+      "held_out_ppl": 1.5513
+    },
+    {
+      "model": "Qwen3-4B-Instruct-2507-IQ4_NL.gguf",
+      "architecture": "gguf:qwen3 (4B dense, QK-Norm)",
+      "format": "Native GGUF (IQ4_NL)",
+      "mode": "gguf-resident",
+      "ctx_size": 4096,
+      "decode_tok_s": 37.76,
+      "held_out_ppl": 1.4912
+    },
+    {
+      "model": "Qwen3-4B-Instruct-2507-UD-IQ2_XXS.gguf",
+      "architecture": "gguf:qwen3 (4B dense, dynamic mixed ultra-low-bit quants)",
+      "format": "Native GGUF (UD-IQ2_XXS)",
+      "mode": "gguf-resident",
+      "ctx_size": 4096,
+      "decode_tok_s": 35.44,
+      "held_out_ppl": 2.7317
+    },
+    {
+      "model": "Qwen3-8B-IQ4_NL.gguf",
+      "architecture": "gguf:qwen3 (8B dense, QK-Norm)",
+      "format": "Native GGUF (IQ4_NL)",
+      "mode": "gguf-resident",
+      "ctx_size": 4096,
+      "decode_tok_s": 20.99,
+      "effective_dram_gbs": 93.6,
+      "held_out_ppl": 1.5863
+    }
+  ]
+}
