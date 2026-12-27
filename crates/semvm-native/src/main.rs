@@ -80,7 +80,7 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 }
 
 fn detect_model_type(path: &Path) -> Result<String, String> {
-    if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("gguf") {
+    if crate::gguf::GgufFile::is_gguf_path(path) {
         let gf = crate::gguf::GgufFile::open(path)?;
         return Ok(format!("gguf:{}", gf.arch()));
     }
@@ -115,7 +115,11 @@ fn cmd_inspect(model_dir: Option<&Path>) -> Result<(), String> {
     if let Some(dir) = model_dir {
         let mtype = detect_model_type(dir)?;
         let mut total_bytes = 0u64;
-        if dir.is_file() {
+        if crate::gguf::GgufFile::is_gguf_path(dir) {
+            if let Ok(gf) = crate::gguf::GgufFile::open(dir) {
+                total_bytes = gf.total_bytes() as u64;
+            }
+        } else if dir.is_file() {
             total_bytes = dir.metadata().map(|m| m.len()).unwrap_or(0);
         } else if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
@@ -1485,9 +1489,26 @@ mod tests {
             ngram_vocab_size_base: 0,
             ple_embed_dim: 0,
             ple_conv_kernel_size: 4,
+            ple_conv_dilation: 1,
             ple_seed: 1234,
             ple_eos_token_id: 0,
             ple_layer_ids: Vec::new(),
+            q_lora_rank: 0,
+            kv_lora_rank: 0,
+            qk_nope_head_dim: 0,
+            qk_rope_head_dim: 0,
+            v_head_dim: 128,
+            csa2_topk: 0,
+            csa2_local_window: 0,
+            layer_csa2_mode: vec![crate::universal::Csa2Mode::Full; 2],
+            rope_scaling_type: String::new(),
+            rope_yarn_factor: 1.0,
+            rope_yarn_orig_max_pos: 4096,
+            rope_yarn_beta_fast: 32.0,
+            rope_yarn_beta_slow: 1.0,
+            rope_yarn_mscale: 1.0,
+            rope_yarn_mscale_all_dim: 0.0,
+            ced_encoder_layers: 0,
         };
         assert!(spec.validate(1024).is_err(), "non-divisible GQA must fail validation");
         spec.num_attention_heads = 8;

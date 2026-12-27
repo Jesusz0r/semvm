@@ -159,7 +159,7 @@ fn detect_mode(json: &Json) -> (TokenizerMode, bool) {
 
 impl BpeTokenizer {
     pub fn from_path(path: &Path) -> Result<Self, String> {
-        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("gguf") {
+        if crate::gguf::GgufFile::is_gguf_path(path) {
             let gf = crate::gguf::GgufFile::open(path)?;
             return gf.build_tokenizer();
         }

@@ -1785,7 +1785,7 @@ pub fn run_server(model_dir: &Path, cfg: ServeConfig) -> Result<(), String> {
         .and_then(|s| s.to_str())
         .unwrap_or("semvm-model")
         .to_string();
-    let is_gguf = model_dir.is_file() && model_dir.extension().and_then(|s| s.to_str()) == Some("gguf");
+    let is_gguf = crate::gguf::GgufFile::is_gguf_path(model_dir);
     let model_type = if is_gguf {
         let gf = crate::gguf::GgufFile::open(model_dir)?;
         format!("gguf:{}", gf.arch())
