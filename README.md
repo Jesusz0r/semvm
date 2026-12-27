@@ -206,7 +206,15 @@ Partition invariance (`16` vs `8+8` & `4+12` on `Qwen3-1.7B-Q4_K_M.gguf`): **`ma
 
 ### 7. Native GGUF MoE (Resident + NVMe Streaming), MLA + YaRN & Dynamic Non-Linear Quants (`ctx=4096`)
 
-**A. `DeepSeek-V2-Lite-Chat` (15.7B MoE, 27L, 64 Experts / Top-6, MLA + YaRN, `121.5 MB` FP16 Latent KV-Cache):**
+**A. `Qwen3-30B-A3B-UD-IQ2_XXS.gguf` (30.5B MoE, 48L, 128 Experts / Top-8, QK-Norm, 10 Mixed GGML Types incl. `IQ2_XXS`/`IQ2_XS`/`IQ3_XXS`/`IQ3_S`/`IQ4_XS`/`Q2_K`–`Q6_K`, `9.65 GiB`):**
+
+| Mode | KV-Cache | Extra Disk | Cold Load | Metal RAM | Prefill (40 tok) | Decode (128 tok) | Held-Out PPL | Notes |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **Resident** `[128/128]` | `fp16` (`384.0 MB`) | **`0 B`** | `4.96 s` | `10.07 GB` (`1.12 GB` RSS) | `74.62 t/s` | **`38.41 t/s`** | **`1.5836`** | Clean Dijkstra code; 1.83× faster than 8B dense at matching PPL! |
+| **Resident** `[128/128]` | `rht4` (`99.1 MB`, `3.87×`) | **`0 B`** | `4.78 s` | **`9.79 GB`** | **`74.82 t/s`** | `37.84 t/s` (`36.69` chat) | `1.6503` | `3.87×` smaller KV cache |
+| **NVMe Stream** `[64/128]` | `rht4` (`99.1 MB`) | **`0 B`** | **`0.41 s`** | **`5.38 GB`** (`-45%`) | `10.90 t/s` | **`12.84 t/s`** | **`1.6503`** *(bit-exact!)* | **`97.3%` arena hit** (`47,454` hits / `1,314` misses), **`5.07 GB/s`** NVMe |
+
+**B. `DeepSeek-V2-Lite-Chat` (15.7B MoE, 27L, 64 Experts / Top-6, MLA + YaRN, `121.5 MB` FP16 Latent KV-Cache):**
 
 | Format / Mode | Extra Disk | Cold Load | Metal RAM | Prefill (44 tok) | Decode (128 tok) | Held-Out PPL | Notes |
 |---|---:|---:|---:|---:|---:|---:|---|
@@ -214,7 +222,7 @@ Partition invariance (`16` vs `8+8` & `4+12` on `Qwen3-1.7B-Q4_K_M.gguf`): **`ma
 | **GGUF `Q4_K_M` Resident** `[64/64]` | **`0 B`** | `4.35 s` | `9.95 GB` | **`90.51 t/s`** | **`37.15 t/s`** (`37.62` chat) | **`1.5513`** | Native mixed `Q4_K`/`Q5_0`/`Q6_K`/`Q8_0` (beats MLX 4-bit PPL!) |
 | **GGUF `Q4_K_M` NVMe Stream** `[32/64]` | **`0 B`** | **`0.40 s`** | **`5.41 GB`** (`-45.6%`) | `10.21 t/s` | `7.48 t/s` | **`1.5513`** *(bit-exact!)* | `86.1%` arena hit, **`7.35 GB/s`** effective NVMe resolve, heterogeneous per-layer `record_bytes` |
 
-**B. Native GGUF Dynamic & Non-Linear Quants (Dense Qwen3, `ctx=4096`):**
+**C. Native GGUF Dynamic & Non-Linear Quants (Dense Qwen3, `ctx=4096`):**
 
 | Model / Quant Format | Mode | Decode | Effective DRAM BW | Held-Out PPL |
 |---|---|---:|---:|---:|
@@ -235,7 +243,7 @@ Partition invariance (`16` vs `8+8` & `4+12` on `Qwen3-1.7B-Q4_K_M.gguf`): **`ma
 | **Weight Format** | **BOTH** HuggingFace/MLX `.safetensors` (mixed `FP16`/`BF16` + `Q2`–`Q8`) **AND** single/multi-shard `.gguf` dense & MoE across **22 GGML & OCP quants** (`Q2_K`–`Q6_K`, `Q5_0`, `IQ2_XXS`/`XS`/`S`, `IQ3_XXS`/`S`, `IQ4_NL`/`XS`, `MXFP4`, `NVFP4`, `F8_E4M3`, `MXFP8`) | Native MLX `.safetensors` | Requires GGUF conversion |
 | **Prefill Engine** | **100% Composable `B=64` MMA GEMM + FlashAttention (`hd<=256`) + MLA/CSA2 + Mamba-2 SSD Chunked Scan + `GatedDeltaNet` + `HyperConnection`/`PLE` + GPU Expert-Grouped `SwitchGLU` MMA** (`861 t/s` @ 1K dense, `163 t/s` @ 1K 9B hybrid, `72 t/s` @ 1K 35B MoE) | Batched GEMM (`900 t/s` @ 1K) | Batched GEMM + FlashAttention |
 | **KV-Cache Compression** | **Causal Sink-Anchored `Centered-RHT-Q4` (`3.87×`, beats FP16/Q8 PPL) & `RHT-Q2` (`7.5×`)** + MLA/CSA2 Latent KV + Ring-Buffer SW + Persistent `--session` Snapshots | Uniform Q8 / Q4 | Uniform Q8 / Q4 |
-| **Beyond-RAM MoE (Safetensors & GGUF) on 24 GB** | **`28.9 t/s` (`RHT-Q2`, `11.09 GB`), `26.9 t/s` (`RHT-Q3`, `14.84 GB`), `5.2–7.5 t/s` Zero-Copy NVMe Streaming (Safetensors Q4 & Native GGUF MoE in `5.4–5.5 GB`, `0.40 s` load, exact PPL)** — **Zero-Disk (`0 B` extra)** + Zero-RAM Engram/PLE | OOM / `< 1 t/s` (macOS swap thrash) | OS `mmap` paging (~1–4 t/s under heavy swap) |
+| **Beyond-RAM MoE (Safetensors & GGUF) on 24 GB** | **`38.4 t/s` (`Qwen3-30B-A3B UD-IQ2_XXS`, `10.1 GB`), `28.9 t/s` (`Qwen4-35B RHT-Q2`, `11.1 GB`), `5.2–12.8 t/s` Zero-Copy NVMe Streaming (Safetensors Q4 & Native GGUF MoE in `5.4–5.5 GB`, `0.40 s` load, exact PPL)** — **Zero-Disk (`0 B` extra)** + Zero-RAM Engram/PLE | OOM / `< 1 t/s` (macOS swap thrash) | OS `mmap` paging (~1–4 t/s under heavy swap) |
 | **Vocabulary, FFN & Speculative Acceleration** | Built-in **`SpectralLMHead`** (`4.5×–9×`) + **`Adaptive-RMS`** + Zero-Disk GPU `RHT-Q3` dense MLPs + **Zero-Weight Prompt-Lookup Speculative Decoding (`qmm_simd_q4_bm8` + `< 1.5 ms` GPU Hybrid GDN/PLE Rollback: `1.22×–1.85×` bit-exact)** + **FlashDecoding Split-KV (`+51.7%` @ 12K `rht4`)** | Draft-model speculative | Draft-model / n-gram speculative |
 | **Persistent $O(1)$ Memory** | Built-in **Sherman-Morrison RLS v2** (`.safetensors`, `1.5 ms` reload, zero KV growth) | External RAG | External RAG |
 | **Semantic Execution VM** | Built-in Rust **`TypedPipeVM` + live `SqlVM` + OpenAI `ToolCallVM`** (algebraic effects, capability policies, byte-level DFA refinements, `DefCache`, `O(1)` `kv_rewind`) | External grammar only | GBNF syntax grammar only |
