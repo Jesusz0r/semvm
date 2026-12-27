@@ -11417,3 +11417,121 @@ template [[host_name("switch_gguf_down_mma_iq3_s")]]   kernel void switch_gguf_d
 template [[host_name("switch_gguf_down_mma_iq4_xs")]]  kernel void switch_gguf_down_mma_tmpl<23u>(const device uchar*, const device float*, const device uint*, const device uint*, const device uint*, const device uint*, device float*, constant SwitchGgufArgs&, uint2, uint2);
 template [[host_name("switch_gguf_down_mma_mxfp4")]]   kernel void switch_gguf_down_mma_tmpl<39u>(const device uchar*, const device float*, const device uint*, const device uint*, const device uint*, const device uint*, device float*, constant SwitchGgufArgs&, uint2, uint2);
 template [[host_name("switch_gguf_down_mma_mxfp8")]]   kernel void switch_gguf_down_mma_tmpl<44u>(const device uchar*, const device float*, const device uint*, const device uint*, const device uint*, const device uint*, device float*, constant SwitchGgufArgs&, uint2, uint2);
+
+// ============================================================================
+// Small-Batch Hardware MMA GGUF GEMM (`1 <= batch <= 8`) for Speculative Verify
+// Tile: BM=8, BN=32, BK=64 (ONLY 5.3 KB SRAM -> high occupancy on Apple Silicon!).
+// Uses compile-time specialized 16-weight vectorized dequantization (`half4` stores),
+// 100% coalesced `float4` X loads (all 128 threads active), overlaid `sh_C` onto `sh_W`,
+// and only 8 hardware `simdgroup_half8x8` MMAs per BK=64 (4x fewer MMAs than `qmm_simd_gguf`).
+// Grid: (ceil(out_dim / 32), 1, 1), TG: (128, 1, 1).
+// ============================================================================
+template <uint GTYPE>
+kernel void qmm_simd_gguf_bm8_tmpl(
+    const device uchar*  w    [[buffer(0)]],
+    const device float*  x    [[buffer(1)]],
+    const device ushort* bias [[buffer(2)]],
+    device float*        out  [[buffer(3)]],
+    constant QmmGgufArgs& a   [[buffer(4)]],
+    uint2 tg_pos              [[threadgroup_position_in_grid]],
+    uint2 tid2                [[thread_position_in_threadgroup]]
+) {
+    uint tid    = tid2.x;
+    uint sg_id  = tid >> 5;
+    uint sg_n   = sg_id * 8u;
+    uint n_base = tg_pos.x * 32u;
+    if (n_base >= a.out_dim) return;
+
+    constexpr uint STRIDE = 68u;
+    threadgroup half sh_X[8u * STRIDE];      // 1,088 B
+    threadgroup uint sh_W_raw[32u * 34u];    // 4,352 B (overlaid with sh_C[8 * 32] = 1,024 B in epilogue!)
+    threadgroup half* sh_W = (threadgroup half*)sh_W_raw;
+
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint x_r     = tid >> 4;          // 0..7
+    uint x_k0    = (tid & 15u) << 2;  // 0, 4, ..., 60 (4 floats/thread, all 128 threads active!)
+    bool valid_x = (x_r < a.batch);
+    bool x_aligned = ((a.in_dim & 3u) == 0u);
+
+    uint r_loc   = tid >> 2;          // 0..31
+    uint loc_k0  = (tid & 3u) << 4;   // 0, 16, 32, 48
+    uint w_row   = n_base + r_loc;
+    bool valid_w = (w_row < a.out_dim);
+    uint eff_type = (GTYPE != 0u) ? GTYPE : a.gguf_type;
+    uint rb = gguf_row_bytes(a.in_dim, eff_type);
+    const device uchar* wr = valid_w ? (w + ulong(w_row) * ulong(rb)) : w;
+
+    for (uint k_base = 0u; k_base < a.in_dim; k_base += 64u) {
+        // 1. Load X tile [8, 64] -> half (all 128 threads, 4 floats each)
+        uint x_dst = x_r * STRIDE + x_k0;
+        if (valid_x && x_aligned && (k_base + x_k0 + 3u < a.in_dim)) {
+            const device float* xp = x + ulong(x_r) * ulong(a.in_dim) + k_base + x_k0;
+            *(threadgroup half4*)(sh_X + x_dst) = half4(*(const device float4*)(xp));
+        } else {
+            for (uint j = 0u; j < 4u; ++j) {
+                uint kg = k_base + x_k0 + j;
+                sh_X[x_dst + j] = (valid_x && kg < a.in_dim)
+                    ? half(x[ulong(x_r) * ulong(a.in_dim) + kg])
+                    : half(0.0h);
+            }
+        }
+
+        // 2. Cooperative dequantize W tile [32, 64] -> half ONCE (all 128 threads, 16 weights each)
+        threadgroup half* w_dst = sh_W + r_loc * STRIDE + loc_k0;
+        if (valid_w && (k_base + loc_k0 < a.in_dim)) {
+            gguf_dequant_16_to_sh_t<GTYPE>(wr, k_base + loc_k0, a.in_dim, a.gguf_type, w_dst);
+        } else {
+            *(threadgroup half4*)(w_dst +  0u) = half4(0.0h);
+            *(threadgroup half4*)(w_dst +  4u) = half4(0.0h);
+            *(threadgroup half4*)(w_dst +  8u) = half4(0.0h);
+            *(threadgroup half4*)(w_dst + 12u) = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Hardware simdgroup_half8x8 MMA: 8 instructions per BK=64
+        #pragma unroll
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 A, B;
+            simdgroup_load(A, &sh_X[kk], STRIDE);
+            simdgroup_load(B, &sh_W[sg_n * STRIDE + kk], STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc, A, B, acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 4. Epilogue: overlay sh_C[8, 32] onto sh_W_raw and write out [batch, out_dim]
+    threadgroup float* sh_C = (threadgroup float*)sh_W_raw;
+    simdgroup_store(acc, &sh_C[sg_n], 32u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < a.batch * 32u; idx += 128u) {
+        uint m   = idx >> 5;
+        uint c   = idx & 31u;
+        uint row = n_base + c;
+        if (row < a.out_dim) {
+            float v = sh_C[idx];
+            if ((a.flags & 1u) != 0u) v += load_sb(bias, row, (a.flags >> 2u) & 1u);
+            ulong dst = ulong(m) * ulong(a.out_dim) + row;
+            if ((a.flags & 2u) != 0u) out[dst] += v;
+            else out[dst] = v;
+        }
+    }
+}
+
+template [[host_name("qmm_simd_gguf_bm8")]]        kernel void qmm_simd_gguf_bm8_tmpl<0u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);
+template [[host_name("qmm_simd_gguf_bm8_q4_0")]]   kernel void qmm_simd_gguf_bm8_tmpl<2u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);
+template [[host_name("qmm_simd_gguf_bm8_q5_0")]]   kernel void qmm_simd_gguf_bm8_tmpl<6u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);
+template [[host_name("qmm_simd_gguf_bm8_q8_0")]]   kernel void qmm_simd_gguf_bm8_tmpl<8u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);
+template [[host_name("qmm_simd_gguf_bm8_q2_k")]]   kernel void qmm_simd_gguf_bm8_tmpl<10u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);
+template [[host_name("qmm_simd_gguf_bm8_q4_k")]]   kernel void qmm_simd_gguf_bm8_tmpl<12u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);
+template [[host_name("qmm_simd_gguf_bm8_q5_k")]]   kernel void qmm_simd_gguf_bm8_tmpl<13u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);
+template [[host_name("qmm_simd_gguf_bm8_q6_k")]]   kernel void qmm_simd_gguf_bm8_tmpl<14u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);
+template [[host_name("qmm_simd_gguf_bm8_iq2_xxs")]] kernel void qmm_simd_gguf_bm8_tmpl<16u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);
+template [[host_name("qmm_simd_gguf_bm8_iq2_xs")]]  kernel void qmm_simd_gguf_bm8_tmpl<17u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);
+template [[host_name("qmm_simd_gguf_bm8_iq3_xxs")]] kernel void qmm_simd_gguf_bm8_tmpl<18u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);
+template [[host_name("qmm_simd_gguf_bm8_iq4_nl")]]  kernel void qmm_simd_gguf_bm8_tmpl<20u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);
+template [[host_name("qmm_simd_gguf_bm8_iq3_s")]]   kernel void qmm_simd_gguf_bm8_tmpl<21u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);
+template [[host_name("qmm_simd_gguf_bm8_iq4_xs")]]  kernel void qmm_simd_gguf_bm8_tmpl<23u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);
+template [[host_name("qmm_simd_gguf_bm8_mxfp4")]]   kernel void qmm_simd_gguf_bm8_tmpl<39u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);
+template [[host_name("qmm_simd_gguf_bm8_mxfp8")]]   kernel void qmm_simd_gguf_bm8_tmpl<44u>(const device uchar*, const device float*, const device ushort*, device float*, constant QmmGgufArgs&, uint2, uint2);

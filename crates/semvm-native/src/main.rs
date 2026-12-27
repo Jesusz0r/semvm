@@ -261,6 +261,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         KvCacheMode::Auto
     };
     let use_spectral = !has_flag(args, "--no-spectral");
+    let use_spec = !has_flag(args, "--no-spec") && std::env::var_os("SEMVM_NO_SPEC").is_none();
     let use_chat = has_flag(args, "--chat");
     let session_dir = arg_val(args, "--session").map(PathBuf::from);
 
@@ -311,18 +312,56 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     engine.reset_arena_stats();
     let td = Instant::now();
+    let mut history = committed_ids.clone();
+    let mut greedy_sampler = crate::sampler::Sampler::new(crate::sampler::SamplingParams {
+        temperature: 0.0,
+        ..Default::default()
+    });
     let mut next_tok = engine.current_greedy()?;
     let mut out_ids = vec![next_tok];
-    for _ in 1..max_tokens {
+    history.push(next_tok);
+    let mut spec_proposed = 0usize;
+    let mut spec_accepted = 0usize;
+    while out_ids.len() < max_tokens {
         if tok.is_eos(next_tok) {
             break;
         }
-        next_tok = engine.step_greedy(next_tok)?;
-        out_ids.push(next_tok);
+        let rem = max_tokens.saturating_sub(out_ids.len());
+        let draft = if use_spec && rem >= 4 {
+            crate::sampler::propose_prompt_lookup_min(&history, 3, (rem - 1).min(7), |id| {
+                tok.is_eos(id) || tok.is_special(id)
+            })
+        } else {
+            Vec::new()
+        };
+        if draft.len() >= 3 && engine.can_speculative_verify(1 + draft.len()) {
+            spec_proposed += draft.len();
+            let (emitted, acc) =
+                engine.verify_draft_batch(next_tok, &draft, &mut greedy_sampler, &history)?;
+            spec_accepted += acc;
+            committed_ids.push(next_tok);
+            committed_ids.extend_from_slice(&draft[..acc]);
+            for &t in &emitted {
+                if out_ids.len() >= max_tokens {
+                    break;
+                }
+                out_ids.push(t);
+                history.push(t);
+                next_tok = t;
+                if tok.is_eos(t) {
+                    break;
+                }
+            }
+        } else {
+            let prev = next_tok;
+            next_tok = engine.step_greedy(prev)?;
+            committed_ids.push(prev);
+            out_ids.push(next_tok);
+            history.push(next_tok);
+        }
     }
     let dec_s = td.elapsed().as_secs_f64();
     if let Some(ref sdir) = session_dir {
-        committed_ids.extend_from_slice(&out_ids[..out_ids.len().saturating_sub(1)]);
         engine.save_session(sdir, &committed_ids)?;
         eprintln!(
             "[semvm-session] dir={} | saved={} tok | cold_resume={:.1}ms",
@@ -334,7 +373,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     println!("{}", tok.decode(&out_ids, true));
     let (ple_calls, ple_bytes, ple_nanos, ple_hits, ple_misses) = engine.ple_read_stats();
     eprintln!(
-        "\n[semvm-native] type={} | profile={} | kv={} ({:.1}MB) | load={:.1}ms | prefill={} tok ({:.1}ms, {:.1} t/s) | decode={} tok ({:.2} t/s) | spectral={} | sparse_a={:.2} | metal={:.1}MB | rss={:.1}MB | ple={} reads {}B {:.1}ms (hits={} misses={}) | total={:.2}s",
+        "\n[semvm-native] type={} | profile={} | kv={} ({:.1}MB) | load={:.1}ms | prefill={} tok ({:.1}ms, {:.1} t/s) | decode={} tok ({:.2} t/s) | spec={}/{} | spectral={} | sparse_a={:.2} | metal={:.1}MB | rss={:.1}MB | ple={} reads {}B {:.1}ms (hits={} misses={}) | total={:.2}s",
         engine.spec.model_type,
         engine.active_profile,
         engine.active_kv_mode.name(),
@@ -345,6 +384,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         ids.len() as f64 / (prefill_ms / 1000.0).max(1e-6),
         out_ids.len(),
         out_ids.len() as f64 / dec_s.max(1e-6),
+        spec_accepted,
+        spec_proposed,
         engine.has_spectral(),
         sparse_alpha,
         engine.ctx.allocated_bytes() as f64 / (1024.0 * 1024.0),

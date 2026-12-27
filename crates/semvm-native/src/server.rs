@@ -27,7 +27,7 @@ use semvm_core::trie::TokenTrie;
 
 use crate::json::Json;
 use crate::metal::process_rss_bytes;
-use crate::sampler::{propose_prompt_lookup, Sampler, SamplingParams};
+use crate::sampler::{propose_prompt_lookup_min, Sampler, SamplingParams};
 use crate::tokenizer::BpeTokenizer;
 use crate::universal::{EngineStateSnapshot, KvCacheMode, ToolGenStatus, UniversalEngine, UniversalOptions};
 
@@ -1507,7 +1507,7 @@ fn handle_generate_request(
             // Fill the hardware BM=8 simdgroup_half8x8 tile (1 prev + up to 7 draft tokens);
             // require >= 3 draft tokens so expected accepted tokens comfortably beat the ~2.5x batch cost.
             let draft = if spec_enabled && rem_budget >= 4 {
-                propose_prompt_lookup(&history, (rem_budget - 1).min(7), |id| {
+                propose_prompt_lookup_min(&history, 3, (rem_budget - 1).min(7), |id| {
                     state.tok.is_eos(id) || state.tok.is_special(id)
                 })
             } else {

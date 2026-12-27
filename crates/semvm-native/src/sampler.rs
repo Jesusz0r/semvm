@@ -507,30 +507,44 @@ impl Sampler {
     }
 }
 
-/// Zero-Weight Prompt-Lookup / Suffix-Match draft proposer (`O(W)` backwards scan, `< 5 us` in Rust).
-/// Finds the most recent exact 4-gram (fallback 3-gram) match of the trailing history in the prompt/context
-/// and proposes up to `max_draft` continuation tokens (stopping before special/EOS tokens).
-pub fn propose_prompt_lookup<F>(history: &[u32], max_draft: usize, is_stop: F) -> Vec<u32>
+/// Zero-Weight Prompt-Lookup / Suffix-Match draft proposer (`O(W)` backwards scan, `< 15 us` in Rust).
+/// Scans longer high-confidence n-grams first (`[8, 6, 5, 4, 3]`) and skips matches shorter than
+/// `min_draft` so short trailing stubs never shadow a longer earlier continuation.
+pub fn propose_prompt_lookup_min<F>(
+    history: &[u32],
+    min_draft: usize,
+    max_draft: usize,
+    is_stop: F,
+) -> Vec<u32>
 where
     F: Fn(u32) -> bool,
 {
     let n = history.len();
-    if n < 12 || max_draft == 0 {
+    let req = min_draft.max(1);
+    if n < 12 || max_draft < req {
         return Vec::new();
     }
     let window_start = n.saturating_sub(32_768);
-    for ngram in [4usize, 3usize] {
-        if n <= ngram + 2 {
+    for ngram in [8usize, 6usize, 5usize, 4usize, 3usize] {
+        if n <= ngram + req {
             continue;
         }
         let needle = &history[n - ngram..n];
+        let first = needle[0];
+        let last = needle[ngram - 1];
         let search_end = n - ngram;
         let mut i = search_end;
         while i > window_start {
             i -= 1;
-            if &history[i..i + ngram] == needle {
+            if history[i] == first
+                && history[i + ngram - 1] == last
+                && &history[i..i + ngram] == needle
+            {
                 let start = i + ngram;
                 let avail = (search_end.saturating_sub(start)).min(max_draft);
+                if avail < req {
+                    continue;
+                }
                 let mut out = Vec::with_capacity(avail);
                 for &tok in &history[start..start + avail] {
                     if is_stop(tok) {
@@ -538,13 +552,22 @@ where
                     }
                     out.push(tok);
                 }
-                if out.len() >= 2 {
+                if out.len() >= req {
                     return out;
                 }
             }
         }
     }
     Vec::new()
+}
+
+/// Zero-Weight Prompt-Lookup / Suffix-Match draft proposer (default `min_draft = 2`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn propose_prompt_lookup<F>(history: &[u32], max_draft: usize, is_stop: F) -> Vec<u32>
+where
+    F: Fn(u32) -> bool,
+{
+    propose_prompt_lookup_min(history, 2, max_draft, is_stop)
 }
 
 #[cfg(test)]

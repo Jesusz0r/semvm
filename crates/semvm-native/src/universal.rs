@@ -2901,6 +2901,7 @@ struct UniversalPipes {
     switch_gguf_down_accum: LazyPipe,
     switch_gguf_gate_up_act_mma: [LazyPipe; 16],
     switch_gguf_down_mma: [LazyPipe; 16],
+    qmm_simd_gguf_bm8: [LazyPipe; 16],
 }
 
 fn gguf_mma_slot(gtype: u32) -> usize {
@@ -3100,6 +3101,24 @@ impl UniversalPipes {
                 LazyPipe::new("switch_gguf_down_mma_iq4_xs"),
                 LazyPipe::new("switch_gguf_down_mma_mxfp4"),
                 LazyPipe::new("switch_gguf_down_mma_mxfp8"),
+            ],
+            qmm_simd_gguf_bm8: [
+                LazyPipe::new("qmm_simd_gguf_bm8"),
+                LazyPipe::new("qmm_simd_gguf_bm8_q4_0"),
+                LazyPipe::new("qmm_simd_gguf_bm8_q5_0"),
+                LazyPipe::new("qmm_simd_gguf_bm8_q8_0"),
+                LazyPipe::new("qmm_simd_gguf_bm8_q2_k"),
+                LazyPipe::new("qmm_simd_gguf_bm8_q4_k"),
+                LazyPipe::new("qmm_simd_gguf_bm8_q5_k"),
+                LazyPipe::new("qmm_simd_gguf_bm8_q6_k"),
+                LazyPipe::new("qmm_simd_gguf_bm8_iq2_xxs"),
+                LazyPipe::new("qmm_simd_gguf_bm8_iq2_xs"),
+                LazyPipe::new("qmm_simd_gguf_bm8_iq3_xxs"),
+                LazyPipe::new("qmm_simd_gguf_bm8_iq4_nl"),
+                LazyPipe::new("qmm_simd_gguf_bm8_iq3_s"),
+                LazyPipe::new("qmm_simd_gguf_bm8_iq4_xs"),
+                LazyPipe::new("qmm_simd_gguf_bm8_mxfp4"),
+                LazyPipe::new("qmm_simd_gguf_bm8_mxfp8"),
             ],
         }
     }
@@ -8359,13 +8378,24 @@ impl UniversalEngine {
                 _p1: 0,
                 _p2: 0,
             };
-            cmd.dispatch(
-                self.pipes.qmm_simd_gguf.get(&self.ctx),
-                (((lin.out_dim + 31) / 32) as u32, ((batch + 31) / 32) as u32, 1),
-                (128, 1, 1),
-                &[&lin.w, x, bias_buf, out],
-                &args,
-            );
+            if batch <= 8 {
+                let slot = gguf_mma_slot(lin.gguf_type);
+                cmd.dispatch(
+                    self.pipes.qmm_simd_gguf_bm8[slot].get(&self.ctx),
+                    (((lin.out_dim + 31) / 32) as u32, 1, 1),
+                    (128, 1, 1),
+                    &[&lin.w, x, bias_buf, out],
+                    &args,
+                );
+            } else {
+                cmd.dispatch(
+                    self.pipes.qmm_simd_gguf.get(&self.ctx),
+                    (((lin.out_dim + 31) / 32) as u32, ((batch + 31) / 32) as u32, 1),
+                    (128, 1, 1),
+                    &[&lin.w, x, bias_buf, out],
+                    &args,
+                );
+            }
             return;
         }
         let args = QmmSimdArgs {
@@ -8548,6 +8578,14 @@ impl UniversalEngine {
             || self.kv_len + batch > self.opts.max_seq
         {
             return false;
+        }
+        if let Some(ref ced) = self.ced {
+            let worst_oldest = ced
+                .oldest_resident
+                .max((self.kv_len + batch).saturating_sub(ced.kv_cap));
+            if worst_oldest > self.kv_len + 1 {
+                return false;
+            }
         }
         // Ensure rewinding to `kv_len + 1` after advancing by `batch` never crosses any
         // Attention layer's sliding-window / ring-buffer eviction frontier.
@@ -10062,7 +10100,12 @@ impl UniversalEngine {
                         _p0: 0,
                     };
                     let dst_buf = if is_hc_ffn { &sc.sub_out_b } else { &sc.h_b };
-                    let use_grouped_mma = batch >= 8
+                    // Grouped MMA beats high-bandwidth 2-row per-pair (`gguf_dot_2rows`) once average
+                    // tokens/expert >= ~2.5 (prefill chunks), whereas small speculative verify batches
+                    // (`B <= 8`, `avg_n_tok ~ 1.6-1.8`) are 1.6x-2.2x faster on per-pair + L2 cache.
+                    let use_grouped_mma = !capture_spec
+                        && batch >= 24
+                        && batch * self.spec.top_k >= 2 * self.spec.num_experts
                         && self.spec.num_experts <= 512
                         && std::env::var_os("SEMVM_NO_MOE_MMA").is_none();
                     if use_grouped_mma {
@@ -13687,6 +13730,246 @@ mod speculative_and_splitk_tests {
             );
         }
         let _ = &dummy;
+    }
+
+    #[test]
+    fn metal_gguf_bm8_parity() {
+        let ctx = MetalCtx::new().expect("MetalCtx");
+        let pipes = UniversalPipes::new();
+        let pipe_ref = pipes.qmm_simd_gguf.get(&ctx);
+        let row_bytes = |cols: usize, gtype: u32| -> usize {
+            match gtype {
+                1 => cols * 2,
+                2 | 20 => (cols / 32) * 18,
+                6 => (cols / 32) * 22,
+                8 => (cols / 32) * 34,
+                12 => (cols / 256) * 144,
+                14 => (cols / 256) * 210,
+                16 => (cols / 256) * 66,
+                17 => (cols / 256) * 74,
+                23 => (cols / 256) * 136,
+                39 => (cols / 32) * 17,
+                44 => (cols / 32) * 33,
+                _ => panic!("unexpected gtype {}", gtype),
+            }
+        };
+
+        let f16_bits = |v: f32| -> [u8; 2] {
+            let bits = v.to_bits();
+            let sign = (bits >> 16) & 0x8000;
+            let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+            let mant = (bits >> 13) & 0x3FF;
+            let h = if exp <= 0 {
+                sign
+            } else if exp >= 31 {
+                sign | 0x7C00
+            } else {
+                sign | ((exp as u32) << 10) | mant
+            };
+            (h as u16).to_le_bytes()
+        };
+        let make_weights = |rows: usize, cols: usize, gtype: u32, seed: u32| -> Vec<u8> {
+            let rb = row_bytes(cols, gtype);
+            let mut buf = vec![0u8; rows * rb];
+            let mut s = seed.wrapping_add(0x9E37_79B9);
+            let mut next_u8 = || -> u8 {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                (s >> 24) as u8
+            };
+            for r in 0..rows {
+                let row = &mut buf[r * rb..(r + 1) * rb];
+                match gtype {
+                    12 => {
+                        for b in 0..(cols / 256) {
+                            let blk = &mut row[b * 144..(b + 1) * 144];
+                            blk[0..2].copy_from_slice(&f16_bits(0.015));
+                            blk[2..4].copy_from_slice(&f16_bits(0.005));
+                            for byte in &mut blk[4..144] { *byte = next_u8(); }
+                        }
+                    }
+                    14 => {
+                        for b in 0..(cols / 256) {
+                            let blk = &mut row[b * 210..(b + 1) * 210];
+                            for byte in &mut blk[0..208] { *byte = next_u8(); }
+                            blk[208..210].copy_from_slice(&f16_bits(0.01));
+                        }
+                    }
+                    20 | 2 => {
+                        for b in 0..(cols / 32) {
+                            let blk = &mut row[b * 18..(b + 1) * 18];
+                            blk[0..2].copy_from_slice(&f16_bits(0.005));
+                            for byte in &mut blk[2..18] { *byte = next_u8(); }
+                        }
+                    }
+                    6 => {
+                        for b in 0..(cols / 32) {
+                            let blk = &mut row[b * 22..(b + 1) * 22];
+                            blk[0..2].copy_from_slice(&f16_bits(0.01));
+                            for byte in &mut blk[2..22] { *byte = next_u8(); }
+                        }
+                    }
+                    8 => {
+                        for b in 0..(cols / 32) {
+                            let blk = &mut row[b * 34..(b + 1) * 34];
+                            blk[0..2].copy_from_slice(&f16_bits(0.004));
+                            for byte in &mut blk[2..34] { *byte = next_u8(); }
+                        }
+                    }
+                    16 => {
+                        for b in 0..(cols / 256) {
+                            let blk = &mut row[b * 66..(b + 1) * 66];
+                            blk[0..2].copy_from_slice(&f16_bits(0.02));
+                            for byte in &mut blk[2..66] { *byte = next_u8(); }
+                        }
+                    }
+                    17 => {
+                        for b in 0..(cols / 256) {
+                            let blk = &mut row[b * 74..(b + 1) * 74];
+                            blk[0..2].copy_from_slice(&f16_bits(0.02));
+                            for byte in &mut blk[2..74] { *byte = next_u8(); }
+                        }
+                    }
+                    23 => {
+                        for b in 0..(cols / 256) {
+                            let blk = &mut row[b * 136..(b + 1) * 136];
+                            blk[0..2].copy_from_slice(&f16_bits(0.002));
+                            for byte in &mut blk[2..136] { *byte = next_u8(); }
+                        }
+                    }
+                    39 => {
+                        for b in 0..(cols / 32) {
+                            let blk = &mut row[b * 17..(b + 1) * 17];
+                            blk[0] = 122;
+                            for byte in &mut blk[1..17] { *byte = next_u8(); }
+                        }
+                    }
+                    44 => {
+                        for b in 0..(cols / 32) {
+                            let blk = &mut row[b * 33..(b + 1) * 33];
+                            blk[0] = 122;
+                            for byte in &mut blk[1..33] { *byte = next_u8() & 0x77; }
+                        }
+                    }
+                    1 => {
+                        for c in 0..cols {
+                            let v = ((next_u8() as i32 - 128) as f32) * 0.004;
+                            row[c * 2..c * 2 + 2].copy_from_slice(&f16_bits(v));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            buf
+        };
+
+        let cases: &[(&str, u32, usize, usize, usize, u32)] = &[
+            ("Q4_K B=8 res+bias", 12, 8, 256, 96, 3),
+            ("Q6_K B=5 bias",     14, 5, 256, 77, 1),
+            ("IQ4_NL B=7",        20, 7, 256, 64, 0),
+            ("Q5_0 B=4 res",       6, 4, 256, 64, 2),
+            ("Q8_0 B=8",           8, 8, 256, 64, 0),
+            ("IQ2_XXS B=6",       16, 6, 256, 64, 0),
+            ("IQ2_XS B=4",        17, 4, 256, 64, 0),
+            ("IQ4_XS B=8",        23, 8, 256, 64, 0),
+            ("Q4_0 B=1",           2, 1, 256, 64, 0),
+            ("MXFP4 B=7",         39, 7, 256, 64, 0),
+            ("MXFP8 B=5",         44, 5, 256, 64, 0),
+            ("F16 generic0 B=8",   1, 8, 256, 64, 1),
+        ];
+
+        for (ci, &(label, gtype, batch, in_dim, out_dim, flags)) in cases.iter().enumerate() {
+            let w_bytes = make_weights(out_dim, in_dim, gtype, 100 + ci as u32);
+            let w_buf = ctx.alloc_from_slice(&w_bytes).unwrap();
+            let x_data: Vec<f32> = (0..batch * in_dim)
+                .map(|i| (((i * 37 + ci * 13) % 97) as f32 - 48.0) * 0.02)
+                .collect();
+            let x_buf = ctx.alloc_from_slice(&x_data).unwrap();
+            let bias_u16: Vec<u16> = (0..out_dim)
+                .map(|i| u16::from_le_bytes(f16_bits(((i % 19) as f32 - 9.0) * 0.05)))
+                .collect();
+            let bias_buf = ctx.alloc_from_slice(&bias_u16).unwrap();
+            let init_out: Vec<f32> = (0..batch * out_dim).map(|i| (i % 11) as f32 * 0.1).collect();
+            let out_ref = ctx.alloc_from_slice(&init_out).unwrap();
+            let out_bm8 = ctx.alloc_from_slice(&init_out).unwrap();
+
+            let args = QmmGgufArgs {
+                out_dim: out_dim as u32,
+                in_dim: in_dim as u32,
+                batch: batch as u32,
+                gguf_type: gtype,
+                flags,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+            };
+            let slot = gguf_mma_slot(gtype);
+            let mut cmd = ctx.begin_cmd().unwrap();
+            cmd.dispatch(
+                pipe_ref,
+                (((out_dim + 31) / 32) as u32, ((batch + 31) / 32) as u32, 1),
+                (128, 1, 1),
+                &[&w_buf, &x_buf, &bias_buf, &out_ref],
+                &args,
+            );
+            cmd.dispatch(
+                pipes.qmm_simd_gguf_bm8[slot].get(&ctx),
+                (((out_dim + 31) / 32) as u32, 1, 1),
+                (128, 1, 1),
+                &[&w_buf, &x_buf, &bias_buf, &out_bm8],
+                &args,
+            );
+            cmd.commit_and_wait().unwrap();
+
+            let r = out_ref.as_slice::<f32>(batch * out_dim);
+            let b = out_bm8.as_slice::<f32>(batch * out_dim);
+            let max_abs: f32 = r.iter().map(|v| v.abs()).fold(0.0, f32::max);
+            let max_err: f32 = r.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+            let rel_err = max_err / max_abs.max(1.0);
+            assert!(
+                rel_err < 2e-3,
+                "qmm_simd_gguf_bm8 mismatch for {}: max_abs={:.3} max_err={:.4e} rel_err={:.4e}",
+                label,
+                max_abs,
+                max_err,
+                rel_err
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_lookup_min_prefers_longer_ngram_and_skips_short_stubs() {
+        // Earlier occurrence has an exact 6-gram match with 5 continuation tokens;
+        // a later 4-gram match only has 2 tokens before the needle (stub < min_draft=3).
+        let hist = vec![
+            10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, // 6-gram [10..15] -> [20,21,22,23,24]
+            99, 98, 97,
+            12, 13, 14, 15, 70, 71, // shorter 4-gram [12..15] -> only [70,71] before tail
+            10, 11, 12, 13, 14, 15,
+        ];
+        let draft = crate::sampler::propose_prompt_lookup_min(&hist, 3, 5, |_| false);
+        assert_eq!(draft, vec![20, 21, 22, 23, 24]);
+
+        // Even when only 4-gram matches exist, skip a trailing 2-token stub to find an earlier >=3 match.
+        let hist2 = vec![
+            1, 2, 3, 4, 30, 31, 32, 33, // earlier 4-gram -> [30,31,32,33]
+            88, 89,
+            1, 2, 3, 4, 40, 41, 99,     // more recent 4-gram stopped at EOS=99 after only 2 tokens!
+            77, 78,
+            1, 2, 3, 4,
+        ];
+        let draft2 = crate::sampler::propose_prompt_lookup_min(&hist2, 3, 5, |id| id == 99);
+        assert_eq!(draft2, vec![30, 31, 32, 33, 88]);
+    }
+
+    #[test]
+    fn metal_gguf_speculative_verify_end_to_end_parity() {
+        // Verify bit-exact greedy parity (full accept, partial rollback, and rejection) on real GGUF
+        // using the new `qmm_simd_gguf_bm8` hardware MMA path if `Qwen3-1.7B-Q4_K_M.gguf` is present.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/gguf/Qwen3-1.7B-Q4_K_M.gguf");
+        if !path.exists() {
+            return;
+        }
+        verify_speculative_parity_for_model(&path, KvCacheMode::Fp16);
     }
 }
 
